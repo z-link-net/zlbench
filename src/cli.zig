@@ -1,0 +1,245 @@
+const std = @import("std");
+
+pub const Protocol = enum {
+    h1,
+    h2,
+    h3,
+    auto,
+
+    pub fn parse(s: []const u8) ?Protocol {
+        if (std.ascii.eqlIgnoreCase(s, "h1") or std.ascii.eqlIgnoreCase(s, "http1") or std.ascii.eqlIgnoreCase(s, "http/1.1")) return .h1;
+        if (std.ascii.eqlIgnoreCase(s, "h2") or std.ascii.eqlIgnoreCase(s, "http2") or std.ascii.eqlIgnoreCase(s, "http/2")) return .h2;
+        if (std.ascii.eqlIgnoreCase(s, "h3") or std.ascii.eqlIgnoreCase(s, "http3") or std.ascii.eqlIgnoreCase(s, "http/3")) return .h3;
+        if (std.ascii.eqlIgnoreCase(s, "auto")) return .auto;
+        return null;
+    }
+};
+
+pub const ParsedUrl = struct {
+    scheme: []const u8,
+    host: []const u8,
+    port: u16,
+    path: []const u8,
+    is_tls: bool,
+
+    pub fn parse(url: []const u8) !ParsedUrl {
+        var scheme: []const u8 = "http";
+        var rest = url;
+        var is_tls = false;
+
+        if (std.mem.startsWith(u8, url, "https://")) {
+            scheme = "https";
+            rest = url["https://".len..];
+            is_tls = true;
+        } else if (std.mem.startsWith(u8, url, "http://")) {
+            scheme = "http";
+            rest = url["http://".len..];
+            is_tls = false;
+        }
+
+        var host: []const u8 = "";
+        var port: u16 = if (is_tls) 443 else 80;
+        var path: []const u8 = "/";
+
+        if (std.mem.indexOfScalar(u8, rest, '/')) |path_idx| {
+            host = rest[0..path_idx];
+            path = rest[path_idx..];
+        } else {
+            host = rest;
+            path = "/";
+        }
+
+        if (std.mem.indexOfScalar(u8, host, ':')) |colon_idx| {
+            const port_str = host[colon_idx + 1 ..];
+            port = try std.fmt.parseInt(u16, port_str, 10);
+            host = host[0..colon_idx];
+        }
+
+        return ParsedUrl{
+            .scheme = scheme,
+            .host = host,
+            .port = port,
+            .path = path,
+            .is_tls = is_tls,
+        };
+    }
+};
+
+pub const Config = struct {
+    url: ParsedUrl,
+    raw_url: []const u8,
+    connections: usize = 100,
+    streams: usize = 1,
+    threads: usize = 4,
+    duration_s: f64 = 10.0,
+    bind_ip: ?[]const u8 = null,
+    pipeline: usize = 1,
+    proto: Protocol = .auto,
+    rate_limit: u32 = 0,
+    show_latency: bool = false,
+    json_output: bool = false,
+
+    pub fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) !Config {
+        _ = allocator;
+        var config = Config{
+            .url = undefined,
+            .raw_url = "",
+            .threads = @max(1, std.Thread.getCpuCount() catch 4),
+        };
+
+        var i: usize = 1;
+        var raw_url: ?[]const u8 = null;
+
+        while (i < args.len) : (i += 1) {
+            const arg = args[i];
+
+            if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+                printHelp();
+                std.process.exit(0);
+            } else if (std.mem.eql(u8, arg, "-c") or std.mem.eql(u8, arg, "--connections")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.connections = try std.fmt.parseInt(usize, args[i], 10);
+            } else if (std.mem.eql(u8, arg, "-s") or std.mem.eql(u8, arg, "--streams")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.streams = try std.fmt.parseInt(usize, args[i], 10);
+            } else if (std.mem.eql(u8, arg, "-P") or std.mem.eql(u8, arg, "--pipeline")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.pipeline = try std.fmt.parseInt(usize, args[i], 10);
+            } else if (std.mem.eql(u8, arg, "-t") or std.mem.eql(u8, arg, "--threads")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.threads = try std.fmt.parseInt(usize, args[i], 10);
+            } else if (std.mem.eql(u8, arg, "-d") or std.mem.eql(u8, arg, "--duration")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.duration_s = try parseDuration(args[i]);
+            } else if (std.mem.eql(u8, arg, "-b") or std.mem.eql(u8, arg, "--bind")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.bind_ip = args[i];
+            } else if (std.mem.eql(u8, arg, "-p") or std.mem.eql(u8, arg, "--proto")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.proto = Protocol.parse(args[i]) orelse return error.InvalidProtocol;
+            } else if (std.mem.eql(u8, arg, "-r") or std.mem.eql(u8, arg, "--rate")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.rate_limit = try std.fmt.parseInt(u32, args[i], 10);
+            } else if (std.mem.eql(u8, arg, "--latency")) {
+                config.show_latency = true;
+            } else if (std.mem.eql(u8, arg, "--json")) {
+                config.json_output = true;
+            } else if (std.mem.eql(u8, arg, "--h1")) {
+                config.proto = .h1;
+            } else if (std.mem.eql(u8, arg, "--h2")) {
+                config.proto = .h2;
+            } else if (std.mem.eql(u8, arg, "--h3")) {
+                config.proto = .h3;
+            } else if (raw_url == null and !std.mem.startsWith(u8, arg, "-")) {
+                raw_url = arg;
+            } else {
+                std.debug.print("Error: Unknown argument '{s}'\n", .{arg});
+                return error.InvalidArgument;
+            }
+        }
+
+        if (raw_url == null) {
+            printHelp();
+            return error.MissingUrl;
+        }
+
+        config.raw_url = raw_url.?;
+        config.url = try ParsedUrl.parse(raw_url.?);
+
+        // 如果未指定协议，按 URL 推断
+        if (config.proto == .auto) {
+            if (config.url.is_tls) {
+                // 默认 TLS 端口 8443 若未指定，优先试 h3/h2
+                config.proto = .h3;
+            } else {
+                config.proto = .h1;
+            }
+        }
+
+        return config;
+    }
+
+    fn parseDuration(s: []const u8) !f64 {
+        if (s.len == 0) return error.InvalidDuration;
+        if (std.mem.endsWith(u8, s, "ms")) {
+            const v = try std.fmt.parseFloat(f64, s[0 .. s.len - 2]);
+            return v / 1000.0;
+        } else if (std.mem.endsWith(u8, s, "s")) {
+            return try std.fmt.parseFloat(f64, s[0 .. s.len - 1]);
+        } else if (std.mem.endsWith(u8, s, "m")) {
+            const v = try std.fmt.parseFloat(f64, s[0 .. s.len - 1]);
+            return v * 60.0;
+        } else {
+            return try std.fmt.parseFloat(f64, s);
+        }
+    }
+
+    pub fn printHelp() void {
+        const help_text =
+            \\zlbench - High-Performance HTTP/1.1, HTTP/2, HTTP/3 Benchmarking Tool
+            \\
+            \\Usage: zlbench [options] <url>
+            \\
+            \\Options:
+            \\  -c, --connections <int>    Total concurrent connections (default: 100)
+            \\  -s, --streams <int>        Concurrent streams per connection (H2 & H3, default: 1)
+            \\  -P, --pipeline <int>       Pipelined in-flight requests per conn (H1, default: 1)
+            \\  -t, --threads <int>        Number of worker threads (default: CPU cores)
+            \\  -d, --duration <time>      Benchmark duration, e.g. 10s, 30s, 2m (default: 10s)
+            \\  -b, --bind <ip>            Source IPv4 address to bind (for multi-IP routing)
+            \\  -p, --proto <h1|h2|h3>     Explicit protocol (default: auto from scheme/port)
+            \\      --h1                   Shorthand for --proto h1
+            \\      --h2                   Shorthand for --proto h2
+            \\      --h3                   Shorthand for --proto h3
+            \\  -r, --rate <int>           Rate limit in QPS (0 = unlimited / full blast)
+            \\      --latency              Print detailed percentile latency table
+            \\      --json                 Output machine-readable JSON metrics report
+            \\  -h, --help                 Display this help message
+            \\
+            \\Examples:
+            \\  zlbench -c 1000 -d 30s http://192.168.2.148:8080/
+            \\  zlbench -c 1000 -s 10 -t 4 -d 30s --h2 https://192.168.2.148:8443/
+            \\  zlbench -c 1000 -s 50 -t 4 -d 30s --bind 192.168.2.31 --h3 https://192.168.2.148:8443/
+            \\
+        ;
+        std.debug.print("{s}", .{help_text});
+    }
+};
+
+test "ParsedUrl with port and path" {
+    const u = try ParsedUrl.parse("https://192.168.2.148:8443/api/test");
+    try std.testing.expectEqualStrings("https", u.scheme);
+    try std.testing.expectEqualStrings("192.168.2.148", u.host);
+    try std.testing.expectEqual(@as(u16, 8443), u.port);
+    try std.testing.expectEqualStrings("/api/test", u.path);
+    try std.testing.expect(u.is_tls);
+}
+
+test "Config argument parsing" {
+    const args = [_][]const u8{
+        "zlbench",
+        "-c", "500",
+        "-s", "20",
+        "-t", "2",
+        "-d", "15s",
+        "-b", "192.168.2.31",
+        "--h3",
+        "https://192.168.2.148:8443/",
+    };
+    const cfg = try Config.parseArgs(std.testing.allocator, &args);
+    try std.testing.expectEqual(@as(usize, 500), cfg.connections);
+    try std.testing.expectEqual(@as(usize, 20), cfg.streams);
+    try std.testing.expectEqual(@as(usize, 2), cfg.threads);
+    try std.testing.expectEqual(@as(f64, 15.0), cfg.duration_s);
+    try std.testing.expectEqualStrings("192.168.2.31", cfg.bind_ip.?);
+    try std.testing.expectEqual(Protocol.h3, cfg.proto);
+    try std.testing.expectEqual(@as(u16, 8443), cfg.url.port);
+}

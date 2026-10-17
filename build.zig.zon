@@ -1,0 +1,20 @@
+.{
+    .name = .zlbench,
+    .version = "0.1.0",
+    .fingerprint = 0xab88b020594a57c,
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{
+        .zlcore = .{
+            .path = "../zlcore",
+        },
+        .zlquic = .{
+            .path = "../zlquic",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "README.md",
+    },
+}
