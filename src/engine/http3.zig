@@ -49,6 +49,7 @@ pub const Http3Conn = struct {
     next_stream_id: i64 = 0,
     active_stream_count: usize = 0,
     stream_slots: []StreamSlot,
+    awaiting_rate: bool = false,
 
     qpack_req_buf: [256]u8 = undefined,
     qpack_req_len: usize = 0,
@@ -119,6 +120,10 @@ pub const Http3Conn = struct {
 
     pub fn startConnect(self: *Http3Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) anyerror!void {
         self.metrics = m;
+        if (self.awaiting_rate) {
+            self.awaiting_rate = false;
+            m.awaiting_rate_count -= 1;
+        }
         self.cleanup(epoll_fd);
 
         const sock = c.socket(c.AF_INET, c.SOCK_DGRAM | c.SOCK_NONBLOCK, 0);
@@ -367,6 +372,17 @@ pub const Http3Conn = struct {
 
         for (self.stream_slots) |*slot| {
             if (!slot.active and self.active_stream_count < self.max_streams) {
+                if (!m.tryAcquireRequest()) {
+                    if (!self.awaiting_rate) {
+                        self.awaiting_rate = true;
+                        m.awaiting_rate_count += 1;
+                    }
+                    break;
+                }
+                if (self.awaiting_rate) {
+                    self.awaiting_rate = false;
+                    m.awaiting_rate_count -= 1;
+                }
                 var stream_id: i64 = -1;
                 if (c.ngtcp2_conn_open_bidi_stream(self.conn.?, &stream_id, null) != 0) {
                     break;
@@ -536,6 +552,14 @@ pub const Http3Conn = struct {
         }
     }
 
+    /// 空闲时由 Worker 调用，retry 因限速挂起的流填充
+    pub fn tick(self: *Http3Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) void {
+        if (self.awaiting_rate and self.state == .active and self.conn != null) {
+            self.fillStreams(m);
+            self.driveSend(epoll_fd, m) catch {};
+        }
+    }
+
     pub fn handleEvent(self: *Http3Conn, epoll_fd: c_int, events: u32, m: *metrics.WorkerMetrics) anyerror!void {
         self.metrics = m;
         if ((events & (c.EPOLLERR | c.EPOLLHUP)) != 0) {
@@ -570,7 +594,7 @@ pub const Http3Conn = struct {
 
                 const lat = now - slot.start_ns;
                 const status = qpack.Qpack.parseStatus(data);
-                m.recordCompletion(status, lat, data.len);
+                m.recordCompletion(status, lat);
                 return;
             }
         }
@@ -843,16 +867,47 @@ fn updateKeyCallback(
     user_data: ?*anyopaque,
 ) callconv(.c) c_int {
     _ = conn;
-    _ = rx_secret;
-    _ = tx_secret;
-    _ = rx_aead_ctx;
-    _ = rx_iv;
-    _ = tx_aead_ctx;
-    _ = tx_iv;
-    _ = current_rx_secret;
-    _ = current_tx_secret;
-    _ = secretlen;
-    _ = user_data;
+    if (user_data == null) return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    const self: *Http3Conn = @ptrCast(@alignCast(user_data.?));
+    const provider = self.crypto_prov.provider();
+
+    if (rx_secret == null or tx_secret == null or
+        current_rx_secret == null or current_tx_secret == null or secretlen != 32)
+    {
+        return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+
+    const cur_rx_sec = current_rx_secret[0..secretlen];
+    const cur_tx_sec = current_tx_secret[0..secretlen];
+    const new_rx_sec = rx_secret[0..secretlen];
+    const new_tx_sec = tx_secret[0..secretlen];
+
+    // RFC 9001 §6.1: Next Secret = HKDF-Expand-Label(secret, "quic ku", "", secretlen)
+    cp.hkdfExpandLabel(provider, new_rx_sec, cur_rx_sec, "quic ku", "") catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    cp.hkdfExpandLabel(provider, new_tx_sec, cur_tx_sec, "quic ku", "") catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+
+    // 派生新的 Key 与 IV
+    var new_rx_key: [16]u8 = undefined;
+    var new_tx_key: [16]u8 = undefined;
+    cp.hkdfExpandLabel(provider, &new_rx_key, new_rx_sec, "quic key", "") catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    cp.hkdfExpandLabel(provider, &new_tx_key, new_tx_sec, "quic key", "") catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+
+    if (rx_iv != null) {
+        cp.hkdfExpandLabel(provider, rx_iv[0..cp.IV_LEN], new_rx_sec, "quic iv", "") catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+    if (tx_iv != null) {
+        cp.hkdfExpandLabel(provider, tx_iv[0..cp.IV_LEN], new_tx_sec, "quic iv", "") catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+
+    if (rx_aead_ctx != null) {
+        const wrap = ngtcp2_crypto.createAeadCtx(provider, &new_rx_key, false) orelse return c.NGTCP2_ERR_CALLBACK_FAILURE;
+        rx_aead_ctx.* = wrap;
+    }
+    if (tx_aead_ctx != null) {
+        const wrap = ngtcp2_crypto.createAeadCtx(provider, &new_tx_key, true) orelse return c.NGTCP2_ERR_CALLBACK_FAILURE;
+        tx_aead_ctx.* = wrap;
+    }
+
     return 0;
 }
 

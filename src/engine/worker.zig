@@ -30,6 +30,13 @@ pub const Worker = struct {
             .allocator = allocator,
         };
 
+        // 令牌桶限速：总 QPS 在各 Worker 间均分
+        if (config.rate_limit > 0) {
+            const per_worker = @as(f64, @floatFromInt(config.rate_limit)) / @as(f64, @floatFromInt(config.threads));
+            w.metrics.rate_limit_per_worker = per_worker;
+            w.metrics.rate_tokens = per_worker;
+        }
+
         // 如果是 TLS 连接 (HTTP/1 或 HTTP/2)，初始化 OpenSSL CTX
         if (config.url.is_tls and config.proto != .h3) {
             const method = c.TLS_client_method();
@@ -37,6 +44,9 @@ pub const Worker = struct {
             if (ctx == null) return error.SslCtxInitFailed;
             c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_NONE, null);
             _ = c.SSL_CTX_set_min_proto_version(ctx, c.TLS1_3_VERSION);
+            // 启用客户端会话缓存：TLS 1.3 下 OpenSSL 自动复用 ticket，重连握手省 1 RTT
+            _ = c.SSL_CTX_set_session_cache_mode(ctx, c.SSL_SESS_CACHE_CLIENT);
+            _ = c.SSL_CTX_sess_set_cache_size(ctx, 1024);
             w.ssl_ctx = ctx;
         }
 
@@ -155,13 +165,28 @@ pub const Worker = struct {
         }
 
         var events: [256]c.epoll_event = undefined;
+        var idle_streak: u32 = 0;
 
         while (!stop.load(.acquire)) {
-            const n = c.epoll_wait(self.epoll_fd, &events, events.len, 10);
+            const rate_limited = self.metrics.rate_limit_per_worker > 0;
+            const any_awaiting = self.metrics.awaiting_rate_count > 0;
+            const timeout: c_int = blk: {
+                if (rate_limited and any_awaiting) break :blk 1;
+                if (idle_streak > 5) break :blk 50;
+                break :blk 10;
+            };
+
+            const n = c.epoll_wait(self.epoll_fd, &events, events.len, timeout);
             if (n < 0) {
                 const err = std.c._errno().*;
                 if (err == c.EINTR) continue;
                 break;
+            }
+
+            if (n == 0) {
+                idle_streak += 1;
+            } else {
+                idle_streak = 0;
             }
 
             for (0..@intCast(n)) |i| {
@@ -187,6 +212,21 @@ pub const Worker = struct {
                     }
                 }
             }
+
+            // 空闲且存在限速挂起连接：主动 retry（ET epoll 不会重复投递，需 Worker 自驱动）
+            if (n == 0 and any_awaiting) {
+                self.tickAwaitingConns();
+            }
+        }
+    }
+
+    fn tickAwaitingConns(self: *Worker) void {
+        if (self.http3_conns) |conns| {
+            for (conns) |*conn| conn.tick(self.epoll_fd, &self.metrics);
+        } else if (self.http2_conns) |conns| {
+            for (conns) |*conn| conn.tick(self.epoll_fd, &self.metrics);
+        } else if (self.http1_conns) |conns| {
+            for (conns) |*conn| conn.tick(self.epoll_fd, &self.metrics);
         }
     }
 };

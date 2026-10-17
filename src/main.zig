@@ -58,6 +58,23 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
 
     // 主线程监控循环：每 1 秒输出动态看板，直到压测时长到达
+    // Warmup：先运行 warmup_s 秒让连接建立与握手稳定，再清零指标正式计时
+    if (config.warmup_s > 0.0) {
+        if (!config.json_output) {
+            std.debug.print("Warmup: running for {d:.1}s (not counted)...\n", .{config.warmup_s});
+        }
+        const warmup_end_ns = time.nanoTimestamp() + @as(u64, @intFromFloat(config.warmup_s * 1_000_000_000.0));
+        while (true) {
+            const now = time.nanoTimestamp();
+            if (now >= warmup_end_ns) break;
+            const rem = warmup_end_ns - now;
+            time.sleepNs(@min(1_000_000_000, rem));
+        }
+        for (workers) |w| {
+            w.metrics.resetForWarmup();
+        }
+    }
+
     const duration_ns: u64 = @intFromFloat(config.duration_s * 1_000_000_000.0);
     const start_time = time.nanoTimestamp();
     const end_time = start_time + duration_ns;

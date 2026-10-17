@@ -1,4 +1,5 @@
 const std = @import("std");
+const time = @import("time.zig");
 
 /// 纳秒级高精度延迟直方图与基准指标统计器
 /// 采用对数分级桶，范围覆盖 1μs 至 60s，内存占用固定，热路径无锁零堆分配。
@@ -118,9 +119,64 @@ pub const WorkerMetrics = struct {
 
     latency: LatencyHistogram = .{},
 
-    pub fn recordCompletion(self: *WorkerMetrics, status: u16, latency_ns: u64, bytes: usize) void {
+    // 令牌桶限速（Worker 私有，无需锁）。rate_limit_per_worker == 0 表示不限速。
+    rate_limit_per_worker: f64 = 0,
+    rate_tokens: f64 = 0,
+    rate_last_ns: u64 = 0,
+    // 处于"等待令牌"状态的连接数，供 Worker 空闲时主动 retry
+    awaiting_rate_count: u64 = 0,
+
+    /// 补充令牌桶（按自上次调用以来的墙钟时间线性补充，1s 突发上限）
+    pub fn refillRateTokens(self: *WorkerMetrics) void {
+        if (self.rate_limit_per_worker == 0) return;
+        const now = time.nanoTimestamp();
+        if (self.rate_last_ns == 0) {
+            self.rate_last_ns = now;
+            return;
+        }
+        if (now <= self.rate_last_ns) return;
+        const elapsed_s = @as(f64, @floatFromInt(now - self.rate_last_ns)) / 1_000_000_000.0;
+        self.rate_tokens += elapsed_s * self.rate_limit_per_worker;
+        const burst = self.rate_limit_per_worker;
+        if (self.rate_tokens > burst) self.rate_tokens = burst;
+        self.rate_last_ns = now;
+    }
+
+    /// 尝试获取 1 个请求令牌；成功返回 true 并扣减。不限速时恒为 true。
+    pub fn tryAcquireRequest(self: *WorkerMetrics) bool {
+        if (self.rate_limit_per_worker == 0) return true;
+        self.refillRateTokens();
+        if (self.rate_tokens >= 1.0) {
+            self.rate_tokens -= 1.0;
+            return true;
+        }
+        return false;
+    }
+
+    /// 重置所有度量（用于 warmup 结束后清零再正式计时）。保留限速配置。
+    pub fn resetForWarmup(self: *WorkerMetrics) void {
+        self.requests_sent = 0;
+        self.requests_completed = 0;
+        self.status_2xx = 0;
+        self.status_3xx = 0;
+        self.status_4xx = 0;
+        self.status_5xx = 0;
+        self.status_other = 0;
+        self.errors_connect = 0;
+        self.errors_timeout = 0;
+        self.errors_read_write = 0;
+        self.bytes_received = 0;
+        self.bytes_sent = 0;
+        self.handshake_time_ns_sum = 0;
+        self.handshake_count = 0;
+        self.latency = .{};
+        // 给满突发令牌，避免 warmup 后首请求被卡一拍
+        self.rate_tokens = self.rate_limit_per_worker;
+        self.rate_last_ns = 0;
+    }
+
+    pub fn recordCompletion(self: *WorkerMetrics, status: u16, latency_ns: u64) void {
         self.requests_completed += 1;
-        self.bytes_received += bytes;
         self.latency.record(latency_ns);
 
         if (status >= 200 and status < 300) {

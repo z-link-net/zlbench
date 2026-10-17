@@ -20,6 +20,8 @@ pub const StreamSlot = struct {
     stream_id: u32 = 0,
     start_ns: u64 = 0,
     active: bool = false,
+    last_status: u16 = 0,
+    wu_pending: u64 = 0, // 该流已消费但尚未回 WINDOW_UPDATE 的 DATA 字节
 };
 
 pub const Http2Conn = struct {
@@ -39,6 +41,7 @@ pub const Http2Conn = struct {
     next_stream_id: u32 = 1,
     active_stream_count: usize = 0,
     stream_slots: []StreamSlot,
+    awaiting_rate: bool = false,
 
     // 缓冲区
     hpack_req_buf: [256]u8 = undefined,
@@ -50,6 +53,15 @@ pub const Http2Conn = struct {
 
     recv_buf: [32768]u8 = undefined,
     recv_len: usize = 0,
+
+    // HEADERS/CONTINUATION 跨帧拼接缓冲（RFC 7540 §6.10：同一连接同一时刻至多一个未完成头块）
+    pending_hdr_buf: [16384]u8 = undefined,
+    pending_hdr_len: usize = 0,
+    pending_hdr_stream: u32 = 0,
+    pending_hdr_end_stream: bool = false,
+
+    // 连接级 flow control 已消费未回 WINDOW_UPDATE 的 DATA 字节
+    conn_wu_pending: u64 = 0,
 
     hs_start_ns: u64 = 0,
     hs_done: bool = false,
@@ -102,6 +114,10 @@ pub const Http2Conn = struct {
     }
 
     pub fn startConnect(self: *Http2Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) anyerror!void {
+        if (self.awaiting_rate) {
+            self.awaiting_rate = false;
+            m.awaiting_rate_count -= 1;
+        }
         self.cleanup(epoll_fd);
 
         const sock = c.socket(c.AF_INET, c.SOCK_STREAM | c.SOCK_NONBLOCK, 0);
@@ -243,6 +259,17 @@ pub const Http2Conn = struct {
         const now = time.nanoTimestamp();
         for (self.stream_slots) |*slot| {
             if (!slot.active and self.active_stream_count < self.max_streams) {
+                if (!m.tryAcquireRequest()) {
+                    if (!self.awaiting_rate) {
+                        self.awaiting_rate = true;
+                        m.awaiting_rate_count += 1;
+                    }
+                    break;
+                }
+                if (self.awaiting_rate) {
+                    self.awaiting_rate = false;
+                    m.awaiting_rate_count -= 1;
+                }
                 // 空间足够容纳 HEADERS 帧 (9B frame header + hpack payload)
                 if (self.send_len + 9 + self.hpack_req_len > self.send_buf.len) break;
 
@@ -289,14 +316,18 @@ pub const Http2Conn = struct {
                     self.fillStreams(m);
                 },
                 .active => {
-                    // 1. 发送缓冲队列中的帧（HEADERS / SETTINGS ACK）
+                    // 1. 发送缓冲队列中的帧（HEADERS / SETTINGS ACK / WINDOW_UPDATE）
                     const flushed = try self.flushSend(epoll_fd, m);
-                    // 2. 接收对端数据并处理 HTTP/2 帧
+                    // 2. 接收对端数据并处理 HTTP/2 帧（可能累计 WU pending）
                     const read_active = try self.driveRead(epoll_fd, m);
-                    // 3. 如果有流完结，补充新流
+                    // 3. 尝试回扩 flow control 窗口（send_buf 可能刚腾出空间）
+                    self.trySendWindowUpdates();
+                    // 4. 如果有流完结，补充新流
                     self.fillStreams(m);
+                    // 5. 发送本轮新排队的 WU / HEADERS
+                    const flushed2 = try self.flushSend(epoll_fd, m);
 
-                    if (!flushed or !read_active) {
+                    if (!flushed or !read_active or !flushed2) {
                         // 注册 epoll 事件驱动
                         var ev_mask: u32 = c.EPOLLIN | c.EPOLLERR | c.EPOLLHUP | c.EPOLLET;
                         if (self.send_pos < self.send_len) {
@@ -418,8 +449,88 @@ pub const Http2Conn = struct {
                         }
                     }
                 },
-                0x01, 0x00 => {
-                    // HEADERS (0x01) 或 DATA (0x00) 帧
+                0x06 => {
+                    // PING 帧：非 ACK 时必须回 PING ACK（回显 8B payload）
+                    if ((flags & 0x01) == 0 and length == 8) {
+                        if (self.send_len + 9 + 8 <= self.send_buf.len) {
+                            self.send_buf[self.send_len + 0] = 0x00;
+                            self.send_buf[self.send_len + 1] = 0x00;
+                            self.send_buf[self.send_len + 2] = 0x08;
+                            self.send_buf[self.send_len + 3] = 0x06; // PING
+                            self.send_buf[self.send_len + 4] = 0x01; // ACK
+                            self.send_buf[self.send_len + 5] = 0x00;
+                            self.send_buf[self.send_len + 6] = 0x00;
+                            self.send_buf[self.send_len + 7] = 0x00;
+                            self.send_buf[self.send_len + 8] = 0x00;
+                            @memcpy(self.send_buf[self.send_len + 9 .. self.send_len + 17], payload[0..8]);
+                            self.send_len += 17;
+                        }
+                    }
+                },
+                0x03 => {
+                    // RST_STREAM：流被重置，释放槽位并计为完成（状态码 0 → other）
+                    self.completeStream(stream_id, &.{}, m);
+                },
+                0x08 => {
+                    // WINDOW_UPDATE：接受但不主动扩窗（压测响应体通常远小于初始窗口）
+                },
+                0x01 => {
+                    // HEADERS 帧
+                    const end_headers = (flags & 0x04) != 0;
+                    const end_stream = (flags & 0x01) != 0;
+                    if (!end_headers) {
+                        // 头块未完成，缓冲等待 CONTINUATION
+                        if (self.pending_hdr_len == 0 and
+                            self.pending_hdr_len + payload.len <= self.pending_hdr_buf.len)
+                        {
+                            @memcpy(self.pending_hdr_buf[0..payload.len], payload);
+                            self.pending_hdr_len = payload.len;
+                            self.pending_hdr_stream = stream_id;
+                            self.pending_hdr_end_stream = end_stream;
+                        }
+                    } else {
+                        var hdr_payload = payload;
+                        // 若存在前序拼接，合并 CONTINUATION 数据
+                        if (self.pending_hdr_len > 0 and self.pending_hdr_stream == stream_id) {
+                            if (self.pending_hdr_len + payload.len <= self.pending_hdr_buf.len) {
+                                @memcpy(self.pending_hdr_buf[self.pending_hdr_len .. self.pending_hdr_len + payload.len], payload);
+                                self.pending_hdr_len += payload.len;
+                                hdr_payload = self.pending_hdr_buf[0..self.pending_hdr_len];
+                            }
+                            self.pending_hdr_len = 0;
+                            self.pending_hdr_stream = 0;
+                        }
+                        self.setStreamStatus(stream_id, hpack.Hpack.parseStatus(hdr_payload));
+                        if (end_stream) {
+                            self.completeStream(stream_id, hdr_payload, m);
+                        }
+                    }
+                },
+                0x09 => {
+                    // CONTINUATION 帧：追加到挂起的头块
+                    if (self.pending_hdr_len > 0 and self.pending_hdr_stream == stream_id) {
+                        if (self.pending_hdr_len + payload.len <= self.pending_hdr_buf.len) {
+                            @memcpy(self.pending_hdr_buf[self.pending_hdr_len .. self.pending_hdr_len + payload.len], payload);
+                            self.pending_hdr_len += payload.len;
+                        }
+                        if ((flags & 0x04) != 0) {
+                            // 头块完成
+                            const combined = self.pending_hdr_buf[0..self.pending_hdr_len];
+                            self.setStreamStatus(self.pending_hdr_stream, hpack.Hpack.parseStatus(combined));
+                            if (self.pending_hdr_end_stream) {
+                                self.completeStream(self.pending_hdr_stream, combined, m);
+                            }
+                            self.pending_hdr_len = 0;
+                            self.pending_hdr_stream = 0;
+                            self.pending_hdr_end_stream = false;
+                        }
+                    }
+                },
+                0x00 => {
+                    // DATA 帧：累计 flow control 已消费字节并尝试回扩窗口
+                    self.conn_wu_pending += length;
+                    self.addStreamWindowConsumed(stream_id, length);
+                    self.trySendWindowUpdates();
                     // 检查 END_STREAM 标志位 (0x01)
                     if ((flags & 0x01) != 0) {
                         // 该流完整收包！
@@ -444,6 +555,15 @@ pub const Http2Conn = struct {
         }
     }
 
+    fn setStreamStatus(self: *Http2Conn, stream_id: u32, status: u16) void {
+        for (self.stream_slots) |*slot| {
+            if (slot.active and slot.stream_id == stream_id) {
+                slot.last_status = status;
+                return;
+            }
+        }
+    }
+
     fn completeStream(self: *Http2Conn, stream_id: u32, payload: []const u8, m: *metrics.WorkerMetrics) void {
         const now = time.nanoTimestamp();
         for (self.stream_slots) |*slot| {
@@ -452,10 +572,69 @@ pub const Http2Conn = struct {
                 self.active_stream_count -= 1;
 
                 const lat = now - slot.start_ns;
-                const status = hpack.Hpack.parseStatus(payload);
-                m.recordCompletion(status, lat, payload.len);
+                // 优先用 HEADERS 解析的状态码；缺失则回退到 payload 探测
+                const status = if (slot.last_status != 0) slot.last_status else hpack.Hpack.parseStatus(payload);
+                slot.last_status = 0;
+                slot.wu_pending = 0; // 流关闭，无需再扩该流窗口
+                m.recordCompletion(status, lat);
                 return;
             }
+        }
+    }
+
+    /// 累计某流已消费的 DATA 字节（用于流级 flow control 回扩）
+    fn addStreamWindowConsumed(self: *Http2Conn, stream_id: u32, n: usize) void {
+        for (self.stream_slots) |*slot| {
+            if (slot.active and slot.stream_id == stream_id) {
+                slot.wu_pending += n;
+                return;
+            }
+        }
+    }
+
+    /// 将一个 WINDOW_UPDATE 帧写入 send_buf；空间不足返回 false（保留 pending 以待重试）
+    fn queueWindowUpdate(self: *Http2Conn, stream_id: u32, increment: u64) bool {
+        if (increment == 0) return true;
+        if (self.send_len + 13 > self.send_buf.len) return false;
+        const inc: u32 = @intCast(@min(increment, @as(u64, 0x7FFFFFFF)));
+        self.send_buf[self.send_len + 0] = 0x00;
+        self.send_buf[self.send_len + 1] = 0x00;
+        self.send_buf[self.send_len + 2] = 0x04; // Length: 4
+        self.send_buf[self.send_len + 3] = 0x08; // Type: WINDOW_UPDATE
+        self.send_buf[self.send_len + 4] = 0x00; // Flags: 0
+        self.send_buf[self.send_len + 5] = @intCast((stream_id >> 24) & 0x7F);
+        self.send_buf[self.send_len + 6] = @intCast((stream_id >> 16) & 0xFF);
+        self.send_buf[self.send_len + 7] = @intCast((stream_id >> 8) & 0xFF);
+        self.send_buf[self.send_len + 8] = @intCast(stream_id & 0xFF);
+        self.send_buf[self.send_len + 9] = @intCast((inc >> 24) & 0x7F);
+        self.send_buf[self.send_len + 10] = @intCast((inc >> 16) & 0xFF);
+        self.send_buf[self.send_len + 11] = @intCast((inc >> 8) & 0xFF);
+        self.send_buf[self.send_len + 12] = @intCast(inc & 0xFF);
+        self.send_len += 13;
+        return true;
+    }
+
+    /// 超过阈值时回扩连接级与流级窗口（RFC 7540 §6.9.1/§6.9.2），防止大响应体阻塞
+    fn trySendWindowUpdates(self: *Http2Conn) void {
+        const THRESHOLD: u64 = 32768;
+        if (self.conn_wu_pending >= THRESHOLD) {
+            if (self.queueWindowUpdate(0, self.conn_wu_pending)) {
+                self.conn_wu_pending = 0;
+            }
+        }
+        for (self.stream_slots) |*slot| {
+            if (slot.active and slot.wu_pending >= THRESHOLD) {
+                if (self.queueWindowUpdate(slot.stream_id, slot.wu_pending)) {
+                    slot.wu_pending = 0;
+                }
+            }
+        }
+    }
+
+    /// 空闲时由 Worker 调用，retry 因限速挂起的流填充
+    pub fn tick(self: *Http2Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) void {
+        if (self.awaiting_rate and self.state == .active) {
+            self.driveLoop(epoll_fd, m) catch {};
         }
     }
 
@@ -507,8 +686,47 @@ pub const Http2Conn = struct {
         self.state = .closed;
         self.active_stream_count = 0;
         self.next_stream_id = 1;
+        self.pending_hdr_len = 0;
+        self.pending_hdr_stream = 0;
+        self.pending_hdr_end_stream = false;
+        self.conn_wu_pending = 0;
         for (self.stream_slots) |*slot| {
             slot.active = false;
+            slot.last_status = 0;
+            slot.wu_pending = 0;
         }
     }
 };
+
+test "H2 WINDOW_UPDATE queued at threshold" {
+    var conn = try Http2Conn.init(std.testing.allocator, 0, "127.0.0.1", 80, null, null, "/", "127.0.0.1", 1);
+    defer conn.deinit();
+    conn.stream_slots[0].active = true;
+    conn.stream_slots[0].stream_id = 1;
+    conn.send_len = 0;
+    conn.conn_wu_pending = 32768;
+    conn.addStreamWindowConsumed(1, 32768);
+    conn.trySendWindowUpdates();
+    // 连接级(stream 0) + 流级(stream 1) 各 13 字节 = 26
+    try std.testing.expectEqual(@as(usize, 26), conn.send_len);
+    // 连接级 WU 帧校验
+    try std.testing.expectEqual(@as(u8, 0x04), conn.send_buf[2]); // length=4
+    try std.testing.expectEqual(@as(u8, 0x08), conn.send_buf[3]); // type WINDOW_UPDATE
+    try std.testing.expectEqual(@as(u8, 0x00), conn.send_buf[5]); // stream_id=0
+    // increment 32768 = 0x00008000
+    try std.testing.expectEqual(@as(u8, 0x00), conn.send_buf[9]);
+    try std.testing.expectEqual(@as(u8, 0x80), conn.send_buf[11]);
+    try std.testing.expectEqual(@as(u8, 0x00), conn.send_buf[12]);
+    try std.testing.expectEqual(@as(u64, 0), conn.conn_wu_pending);
+    try std.testing.expectEqual(@as(u64, 0), conn.stream_slots[0].wu_pending);
+}
+
+test "H2 WINDOW_UPDATE below threshold not sent" {
+    var conn = try Http2Conn.init(std.testing.allocator, 0, "127.0.0.1", 80, null, null, "/", "127.0.0.1", 1);
+    defer conn.deinit();
+    conn.send_len = 0;
+    conn.conn_wu_pending = 1000;
+    conn.trySendWindowUpdates();
+    try std.testing.expectEqual(@as(usize, 0), conn.send_len);
+    try std.testing.expectEqual(@as(u64, 1000), conn.conn_wu_pending);
+}

@@ -72,6 +72,7 @@ pub const Config = struct {
     streams: usize = 1,
     threads: usize = 4,
     duration_s: f64 = 10.0,
+    warmup_s: f64 = 0.0,
     bind_ip: ?[]const u8 = null,
     pipeline: usize = 1,
     proto: Protocol = .auto,
@@ -116,6 +117,10 @@ pub const Config = struct {
                 i += 1;
                 if (i >= args.len) return error.MissingArgumentValue;
                 config.duration_s = try parseDuration(args[i]);
+            } else if (std.mem.eql(u8, arg, "--warmup")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.warmup_s = try parseDuration(args[i]);
             } else if (std.mem.eql(u8, arg, "-b") or std.mem.eql(u8, arg, "--bind")) {
                 i += 1;
                 if (i >= args.len) return error.MissingArgumentValue;
@@ -194,6 +199,7 @@ pub const Config = struct {
             \\  -P, --pipeline <int>       Pipelined in-flight requests per conn (H1, default: 1)
             \\  -t, --threads <int>        Number of worker threads (default: CPU cores)
             \\  -d, --duration <time>      Benchmark duration, e.g. 10s, 30s, 2m (default: 10s)
+            \\      --warmup <time>       Warmup duration before timed measurement (default: 0)
             \\  -b, --bind <ip>            Source IPv4 address to bind (for multi-IP routing)
             \\  -p, --proto <h1|h2|h3>     Explicit protocol (default: auto from scheme/port)
             \\      --h1                   Shorthand for --proto h1

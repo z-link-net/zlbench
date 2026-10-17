@@ -25,6 +25,16 @@ pub const Http1State = enum {
     closed,
 };
 
+/// HTTP/1.1 响应 body 分帧模式
+pub const BodyMode = enum {
+    headers, // 仍在解析响应头
+    fixed, // Content-Length 分帧
+    chunked, // Transfer-Encoding: chunked
+    until_close, // 无显式分帧，至连接关闭
+};
+
+pub const ChunkState = enum { size, data, crlf };
+
 pub const Http1Conn = struct {
     id: usize,
     fd: c_int = -1,
@@ -41,8 +51,11 @@ pub const Http1Conn = struct {
 
     recv_buf: [16384]u8 = undefined,
     recv_len: usize = 0,
-    content_length: isize = -1,
-    header_end_idx: ?usize = null,
+    // 响应 body 流式分帧状态（支持 Content-Length / chunked / 任意大响应）
+    body_mode: BodyMode = .headers,
+    body_remaining: usize = 0, // fixed 模式剩余 body 字节
+    chunk_remaining: usize = 0, // chunked 当前 chunk 剩余数据字节
+    chunk_state: ChunkState = .size,
 
     start_time_ns: u64 = 0,
     hs_start_ns: u64 = 0,
@@ -50,7 +63,7 @@ pub const Http1Conn = struct {
     pipeline: usize = 1,
     in_flight: usize = 0,
     last_status: u16 = 200,
-    last_resp_bytes: usize = 0,
+    awaiting_rate: bool = false,
 
     pub fn init(
         id: usize,
@@ -88,6 +101,10 @@ pub const Http1Conn = struct {
     }
 
     pub fn startConnect(self: *Http1Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) anyerror!void {
+        if (self.awaiting_rate) {
+            self.awaiting_rate = false;
+            m.awaiting_rate_count -= 1;
+        }
         self.cleanup(epoll_fd);
 
         const sock = c.socket(c.AF_INET, c.SOCK_STREAM | c.SOCK_NONBLOCK, 0);
@@ -198,8 +215,10 @@ pub const Http1Conn = struct {
         self.state = .sending_request;
         self.request_sent = 0;
         self.recv_len = 0;
-        self.content_length = -1;
-        self.header_end_idx = null;
+        self.body_mode = .headers;
+        self.body_remaining = 0;
+        self.chunk_remaining = 0;
+        self.chunk_state = .size;
         self.start_time_ns = time.nanoTimestamp();
     }
 
@@ -209,6 +228,17 @@ pub const Http1Conn = struct {
             switch (self.state) {
                 .sending_request => {
                     while (self.in_flight < self.pipeline) {
+                        if (!m.tryAcquireRequest()) {
+                            if (!self.awaiting_rate) {
+                                self.awaiting_rate = true;
+                                m.awaiting_rate_count += 1;
+                            }
+                            return;
+                        }
+                        if (self.awaiting_rate) {
+                            self.awaiting_rate = false;
+                            m.awaiting_rate_count -= 1;
+                        }
                         const finished = try self.driveSend(epoll_fd, m);
                         if (!finished) return;
                         self.in_flight += 1;
@@ -228,14 +258,16 @@ pub const Http1Conn = struct {
                     // 请求完结，记录指标
                     const now = time.nanoTimestamp();
                     const lat = now - self.start_time_ns;
-                    m.recordCompletion(self.last_status, lat, self.last_resp_bytes);
+                    m.recordCompletion(self.last_status, lat);
 
                     if (self.in_flight > 0) {
                         self.in_flight -= 1;
                     }
                     self.start_time_ns = now;
-                    self.header_end_idx = null;
-                    self.content_length = -1;
+                    self.body_mode = .headers;
+                    self.body_remaining = 0;
+                    self.chunk_remaining = 0;
+                    self.chunk_state = .size;
 
                     if (self.in_flight < self.pipeline) {
                         self.state = .sending_request;
@@ -308,8 +340,15 @@ pub const Http1Conn = struct {
 
     pub fn driveRead(self: *Http1Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) anyerror!bool {
         while (true) {
+            // 先就地解析已缓冲数据（支持 Pipelining 残留与多次 read 合并）
+            if (try self.checkResponseComplete(m)) return true;
+
             if (self.recv_len >= self.recv_buf.len) {
-                self.recv_len = 0;
+                // 缓冲区满但仍未完成响应：响应头过大或 body 分帧异常
+                m.errors_read_write += 1;
+                self.cleanup(epoll_fd);
+                try self.startConnect(epoll_fd, m);
+                return false;
             }
             const space = self.recv_buf.len - self.recv_len;
             const ptr = self.recv_buf[self.recv_len..].ptr;
@@ -342,59 +381,193 @@ pub const Http1Conn = struct {
             }
 
             self.recv_len += @intCast(bytes_read);
+            m.bytes_received += @intCast(bytes_read);
+        }
+    }
 
-            if (try self.checkResponseComplete(m)) {
-                return true;
+    /// 流式消费 recv_buf 前部，按当前 body 分帧模式推进。完成后 recv_buf 起始即为下一响应。
+    fn checkResponseComplete(self: *Http1Conn, m: *metrics.WorkerMetrics) !bool {
+        _ = m;
+        while (true) {
+            switch (self.body_mode) {
+                .headers => {
+                    const data = self.recv_buf[0..self.recv_len];
+                    const idx = std.mem.indexOf(u8, data, "\r\n\r\n") orelse return false;
+                    // 解析状态码与分帧相关头部
+                    self.parseStatusAndHeaders(data[0..idx]);
+                    // 丢弃已处理的 header（含末尾 \r\n\r\n），buffer 起始变为 body
+                    const header_total = idx + 4;
+                    const leftover = self.recv_len - header_total;
+                    if (leftover > 0) {
+                        std.mem.copyForwards(u8, self.recv_buf[0..leftover], self.recv_buf[header_total..self.recv_len]);
+                    }
+                    self.recv_len = leftover;
+                    // 无 body（Content-Length: 0）即完成
+                    if (self.body_mode == .fixed and self.body_remaining == 0) {
+                        self.body_mode = .headers;
+                        return true;
+                    }
+                    // 否则进入 body 消费循环
+                    continue;
+                },
+                .fixed => {
+                    // body 不需保留内容，仅按字节计数推进
+                    if (self.recv_len >= self.body_remaining) {
+                        const excess = self.recv_len - self.body_remaining;
+                        if (excess > 0) {
+                            std.mem.copyForwards(u8, self.recv_buf[0..excess], self.recv_buf[self.body_remaining..self.recv_len]);
+                        }
+                        self.recv_len = excess;
+                        self.body_mode = .headers;
+                        return true;
+                    }
+                    // 当前缓冲全部属于 body，消耗之
+                    self.body_remaining -= self.recv_len;
+                    self.recv_len = 0;
+                    return false;
+                },
+                .chunked => {
+                    if (try self.parseChunk()) {
+                        self.body_mode = .headers;
+                        return true;
+                    }
+                    return false;
+                },
+                .until_close => {
+                    // 无显式分帧，响应仅在连接关闭时完成（由 driveRead 的 r==0 路径处理重连）
+                    return false;
+                },
             }
         }
     }
 
-    fn checkResponseComplete(self: *Http1Conn, m: *metrics.WorkerMetrics) !bool {
-        _ = m;
-        const data = self.recv_buf[0..self.recv_len];
-
-        if (self.header_end_idx == null) {
-            if (std.mem.indexOf(u8, data, "\r\n\r\n")) |idx| {
-                self.header_end_idx = idx + 4;
-
-                // 探测 HTTP 状态码 (例如 "HTTP/1.1 200 OK")
-                if (data.len >= 12 and std.mem.startsWith(u8, data, "HTTP/1.")) {
-                    self.last_status = std.fmt.parseInt(u16, data[9..12], 10) catch 200;
-                } else {
-                    self.last_status = 200;
-                }
-
-                const header_slice = data[0 .. idx + 2];
-                if (std.mem.indexOf(u8, header_slice, "Content-Length:") orelse std.mem.indexOf(u8, header_slice, "content-length:")) |cl_idx| {
-                    const cl_line = header_slice[cl_idx..];
-                    if (std.mem.indexOf(u8, cl_line, "\r\n")) |end_line| {
-                        const trimmed = std.mem.trim(u8, cl_line["Content-Length:".len..end_line], " ");
-                        self.content_length = std.fmt.parseInt(isize, trimmed, 10) catch -1;
-                    }
-                } else {
-                    self.content_length = 0;
-                }
-            } else {
-                return false;
-            }
+    /// 从响应头解析状态码，并据此设定 body 分帧模式
+    fn parseStatusAndHeaders(self: *Http1Conn, headers: []const u8) void {
+        if (headers.len >= 12 and std.mem.startsWith(u8, headers, "HTTP/1.")) {
+            self.last_status = std.fmt.parseInt(u16, headers[9..12], 10) catch 200;
+        } else {
+            self.last_status = 200;
         }
 
-        if (self.header_end_idx) |h_end| {
-            if (self.content_length >= 0) {
-                const required_len = h_end + @as(usize, @intCast(self.content_length));
-                if (self.recv_len >= required_len) {
-                    self.last_resp_bytes = required_len;
-                    const excess = self.recv_len - required_len;
-                    if (excess > 0) {
-                        std.mem.copyForwards(u8, self.recv_buf[0..excess], self.recv_buf[required_len..self.recv_len]);
-                    }
-                    self.recv_len = excess;
-                    return true;
-                }
+        // Transfer-Encoding: chunked 优先于 Content-Length
+        if (findHeaderValue(headers, "transfer-encoding")) |te| {
+            if (containsIgnoreCase(te, "chunked")) {
+                self.body_mode = .chunked;
+                self.chunk_state = .size;
+                return;
             }
         }
+        if (findHeaderValue(headers, "content-length")) |cl_val| {
+            if (std.fmt.parseInt(usize, cl_val, 10)) |cl| {
+                self.body_mode = .fixed;
+                self.body_remaining = cl;
+                return;
+            } else |_| {}
+        }
+        // 无 CL 也非 chunked：按连接关闭分帧（HTTP/1.0 语义或 keep-alive 异常）
+        self.body_mode = .until_close;
+    }
 
+    /// 在头部区按行查找指定头域值（大小写不敏感），返回去除空白后的值切片
+    fn findHeaderValue(headers: []const u8, name: []const u8) ?[]const u8 {
+        // 跳过状态行
+        var rest = headers;
+        if (std.mem.indexOf(u8, rest, "\r\n")) |eol| {
+            rest = rest[eol + 2 ..];
+        } else return null;
+
+        while (rest.len > 0) {
+            const line_end = std.mem.indexOf(u8, rest, "\r\n") orelse rest.len;
+            const line = rest[0..line_end];
+            if (line.len > name.len + 1 and
+                std.ascii.eqlIgnoreCase(line[0..name.len], name) and
+                line[name.len] == ':')
+            {
+                return std.mem.trim(u8, line[name.len + 1 ..], " \t");
+            }
+            if (line_end == rest.len) break;
+            rest = rest[line_end + 2 ..];
+        }
+        return null;
+    }
+
+    fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+        if (needle.len == 0) return true;
+        if (haystack.len < needle.len) return false;
+        var i: usize = 0;
+        while (i + needle.len <= haystack.len) : (i += 1) {
+            if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+        }
         return false;
+    }
+
+    /// chunked 传输编码流式解析：消费 recv_buf 前部 chunk，完成后返回 true
+    fn parseChunk(self: *Http1Conn) !bool {
+        while (true) {
+            switch (self.chunk_state) {
+                .size => {
+                    const data = self.recv_buf[0..self.recv_len];
+                    const eol = std.mem.indexOf(u8, data, "\r\n") orelse return false;
+                    // chunk size 行可能含扩展 (;ext)，仅取 hex 前缀
+                    const semicolon = std.mem.indexOfScalar(u8, data[0..eol], ';') orelse eol;
+                    const size_str = std.mem.trim(u8, data[0..semicolon], " \t");
+                    const chunk_size = std.fmt.parseInt(usize, size_str, 16) catch return error.InvalidChunkSize;
+                    const line_total = eol + 2;
+                    const leftover = self.recv_len - line_total;
+                    if (leftover > 0) {
+                        std.mem.copyForwards(u8, self.recv_buf[0..leftover], self.recv_buf[line_total..self.recv_len]);
+                    }
+                    self.recv_len = leftover;
+
+                    if (chunk_size == 0) {
+                        // 末尾 chunk；跳过可能的 trailer，至空行 \r\n
+                        const tail = self.recv_buf[0..self.recv_len];
+                        if (std.mem.indexOf(u8, tail, "\r\n")) |te| {
+                            const consume = te + 2;
+                            const l2 = self.recv_len - consume;
+                            if (l2 > 0) {
+                                std.mem.copyForwards(u8, self.recv_buf[0..l2], self.recv_buf[consume..self.recv_len]);
+                            }
+                            self.recv_len = l2;
+                            self.chunk_state = .size;
+                            return true;
+                        }
+                        // 仅有 "0\r\n" 后尚无 CRLF；保留状态等待后续数据
+                        self.chunk_remaining = 0;
+                        return false;
+                    }
+                    self.chunk_remaining = chunk_size;
+                    self.chunk_state = .data;
+                },
+                .data => {
+                    if (self.recv_len == 0) return false;
+                    const take = @min(self.recv_len, self.chunk_remaining);
+                    if (take > 0) {
+                        const l = self.recv_len - take;
+                        if (l > 0) {
+                            std.mem.copyForwards(u8, self.recv_buf[0..l], self.recv_buf[take..self.recv_len]);
+                        }
+                        self.recv_len = l;
+                    }
+                    self.chunk_remaining -= take;
+                    if (self.chunk_remaining == 0) {
+                        self.chunk_state = .crlf;
+                    }
+                },
+                .crlf => {
+                    if (self.recv_len < 2) return false;
+                    if (self.recv_buf[0] != '\r' or self.recv_buf[1] != '\n') {
+                        return error.InvalidChunkCrlf;
+                    }
+                    const l = self.recv_len - 2;
+                    if (l > 0) {
+                        std.mem.copyForwards(u8, self.recv_buf[0..l], self.recv_buf[2..self.recv_len]);
+                    }
+                    self.recv_len = l;
+                    self.chunk_state = .size;
+                },
+            }
+        }
     }
 
     pub fn handleEvent(self: *Http1Conn, epoll_fd: c_int, events: u32, m: *metrics.WorkerMetrics) anyerror!void {
@@ -431,6 +604,13 @@ pub const Http1Conn = struct {
         }
     }
 
+    /// 空闲时由 Worker 调用，retry 因限速挂起的请求
+    pub fn tick(self: *Http1Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) void {
+        if (self.awaiting_rate) {
+            self.driveLoop(epoll_fd, m) catch {};
+        }
+    }
+
     pub fn cleanup(self: *Http1Conn, epoll_fd: c_int) void {
         if (self.fd >= 0) {
             _ = c.epoll_ctl(epoll_fd, c.EPOLL_CTL_DEL, self.fd, null);
@@ -446,7 +626,67 @@ pub const Http1Conn = struct {
         self.in_flight = 0;
         self.request_sent = 0;
         self.recv_len = 0;
-        self.header_end_idx = null;
-        self.content_length = -1;
+        self.body_mode = .headers;
+        self.body_remaining = 0;
+        self.chunk_remaining = 0;
+        self.chunk_state = .size;
     }
 };
+
+test "H1 fixed Content-Length response parsed" {
+    var conn = try Http1Conn.init(0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
+    var m: metrics.WorkerMetrics = .{};
+    const resp = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+    @memcpy(conn.recv_buf[0..resp.len], resp);
+    conn.recv_len = resp.len;
+    try std.testing.expect(try conn.checkResponseComplete(&m));
+    try std.testing.expectEqual(@as(u16, 200), conn.last_status);
+    try std.testing.expectEqual(@as(usize, 0), conn.recv_len);
+}
+
+test "H1 large fixed body streamed across reads" {
+    var conn = try Http1Conn.init(0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
+    var m: metrics.WorkerMetrics = .{};
+    const hdr = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n";
+    @memcpy(conn.recv_buf[0..hdr.len], hdr);
+    conn.recv_len = hdr.len;
+    @memcpy(conn.recv_buf[hdr.len .. hdr.len + 3], "abc");
+    conn.recv_len = hdr.len + 3;
+    try std.testing.expect(!(try conn.checkResponseComplete(&m)));
+    try std.testing.expectEqual(@as(usize, 0), conn.recv_len);
+    @memcpy(conn.recv_buf[0..7], "defghij");
+    conn.recv_len = 7;
+    try std.testing.expect(try conn.checkResponseComplete(&m));
+    try std.testing.expectEqual(@as(usize, 0), conn.recv_len);
+}
+
+test "H1 chunked response parsed" {
+    var conn = try Http1Conn.init(0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
+    var m: metrics.WorkerMetrics = .{};
+    const resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+    @memcpy(conn.recv_buf[0..resp.len], resp);
+    conn.recv_len = resp.len;
+    try std.testing.expect(try conn.checkResponseComplete(&m));
+    try std.testing.expectEqual(@as(usize, 0), conn.recv_len);
+}
+
+test "H1 chunked preserves leftover next response" {
+    var conn = try Http1Conn.init(0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
+    var m: metrics.WorkerMetrics = .{};
+    const resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\nHTTP/1.1 204";
+    @memcpy(conn.recv_buf[0..resp.len], resp);
+    conn.recv_len = resp.len;
+    try std.testing.expect(try conn.checkResponseComplete(&m));
+    try std.testing.expectEqual(@as(usize, 12), conn.recv_len);
+    try std.testing.expectEqualStrings("HTTP/1.1 204", conn.recv_buf[0..conn.recv_len]);
+}
+
+test "H1 case-insensitive Content-Length header" {
+    var conn = try Http1Conn.init(0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
+    var m: metrics.WorkerMetrics = .{};
+    const resp = "HTTP/1.1 200 OK\r\nCONTENT-LENGTH: 3\r\n\r\nabc";
+    @memcpy(conn.recv_buf[0..resp.len], resp);
+    conn.recv_len = resp.len;
+    try std.testing.expect(try conn.checkResponseComplete(&m));
+    try std.testing.expectEqual(@as(usize, 0), conn.recv_len);
+}
