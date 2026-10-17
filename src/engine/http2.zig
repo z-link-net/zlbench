@@ -13,6 +13,7 @@ pub const Http2State = enum {
     tls_handshaking,
     sending_preface,
     active,
+    backoff,
     closed,
 };
 
@@ -66,6 +67,10 @@ pub const Http2Conn = struct {
     hs_start_ns: u64 = 0,
     hs_done: bool = false,
     allocator: std.mem.Allocator,
+    // 连接级指数退避与超时检测
+    reconnect_attempts: u32 = 0,
+    next_retry_ns: u64 = 0,
+    last_activity_ns: u64 = 0,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -114,6 +119,17 @@ pub const Http2Conn = struct {
     }
 
     pub fn startConnect(self: *Http2Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) anyerror!void {
+        // 重连退避门
+        if (self.state == .closed) {
+            self.reconnect_attempts += 1;
+            const now = time.nanoTimestamp();
+            const shift: u6 = @intCast(@min(self.reconnect_attempts, @as(u32, 6)));
+            self.next_retry_ns = now + @min(@as(u64, 100_000_000) << shift, 5_000_000_000);
+            if (now < self.next_retry_ns) {
+                self.state = .backoff;
+                return;
+            }
+        }
         if (self.awaiting_rate) {
             self.awaiting_rate = false;
             m.awaiting_rate_count -= 1;
@@ -123,7 +139,8 @@ pub const Http2Conn = struct {
         const sock = c.socket(c.AF_INET, c.SOCK_STREAM | c.SOCK_NONBLOCK, 0);
         if (sock < 0) {
             m.errors_connect += 1;
-            return error.SocketCreationFailed;
+            self.scheduleReconnect(epoll_fd);
+            return;
         }
         self.fd = sock;
 
@@ -149,6 +166,7 @@ pub const Http2Conn = struct {
 
         self.hs_start_ns = time.nanoTimestamp();
         self.hs_done = false;
+        self.last_activity_ns = self.hs_start_ns;
 
         const res = c.connect(self.fd, @ptrCast(&self.target_addr), @sizeOf(c.sockaddr_in));
         if (res == 0) {
@@ -163,12 +181,44 @@ pub const Http2Conn = struct {
                 };
                 if (c.epoll_ctl(epoll_fd, c.EPOLL_CTL_ADD, self.fd, &ev) < 0) {
                     m.errors_connect += 1;
-                    return error.EpollCtlFailed;
+                    self.scheduleReconnect(epoll_fd);
+                    return;
                 }
             } else {
                 m.errors_connect += 1;
-                self.cleanup(epoll_fd);
+                self.scheduleReconnect(epoll_fd);
             }
+        }
+    }
+
+    fn scheduleReconnect(self: *Http2Conn, epoll_fd: c_int) void {
+        self.cleanup(epoll_fd);
+        self.reconnect_attempts += 1;
+        const now = time.nanoTimestamp();
+        const shift: u6 = @intCast(@min(self.reconnect_attempts, @as(u32, 6)));
+        self.next_retry_ns = now + @min(@as(u64, 100_000_000) << shift, 5_000_000_000);
+        self.state = .backoff;
+    }
+
+    pub fn maintain(self: *Http2Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics, now: u64, timeout_ns: u64) void {
+        switch (self.state) {
+            .backoff => {
+                if (now >= self.next_retry_ns) {
+                    self.startConnect(epoll_fd, m) catch {};
+                }
+            },
+            .connecting_tcp, .tls_handshaking, .sending_preface, .active => {
+                const expecting = self.state == .active and self.active_stream_count > 0;
+                const handshake = self.state == .connecting_tcp or
+                    self.state == .tls_handshaking or self.state == .sending_preface;
+                if ((expecting or handshake) and self.last_activity_ns != 0 and
+                    now - self.last_activity_ns > timeout_ns)
+                {
+                    m.errors_timeout += 1;
+                    self.scheduleReconnect(epoll_fd);
+                }
+            },
+            else => {},
         }
     }
 
@@ -190,6 +240,7 @@ pub const Http2Conn = struct {
             // 明文 HTTP/2 (Prior Knowledge, RFC 7540 §3.4 / RFC 9113 §3.4)
             if (!self.hs_done) {
                 self.hs_done = true;
+                self.reconnect_attempts = 0;
                 const now = time.nanoTimestamp();
                 m.recordHandshake(now - self.hs_start_ns);
             }
@@ -202,6 +253,7 @@ pub const Http2Conn = struct {
         if (ret == 1) {
             if (!self.hs_done) {
                 self.hs_done = true;
+                self.reconnect_attempts = 0;
                 const now = time.nanoTimestamp();
                 m.recordHandshake(now - self.hs_start_ns);
             }
@@ -341,7 +393,7 @@ pub const Http2Conn = struct {
                         return;
                     }
                 },
-                .connecting_tcp, .tls_handshaking, .idle, .closed => return,
+                .connecting_tcp, .tls_handshaking, .idle, .backoff, .closed => return,
             }
         }
     }
@@ -639,6 +691,7 @@ pub const Http2Conn = struct {
     }
 
     pub fn handleEvent(self: *Http2Conn, epoll_fd: c_int, events: u32, m: *metrics.WorkerMetrics) anyerror!void {
+        self.last_activity_ns = time.nanoTimestamp();
         if ((events & (c.EPOLLERR | c.EPOLLHUP)) != 0) {
             if (self.state == .connecting_tcp) {
                 m.errors_connect += 1;
@@ -668,7 +721,7 @@ pub const Http2Conn = struct {
             .sending_preface, .active => {
                 try self.driveLoop(epoll_fd, m);
             },
-            .idle, .closed => {},
+            .idle, .backoff, .closed => {},
         }
     }
 
@@ -690,6 +743,7 @@ pub const Http2Conn = struct {
         self.pending_hdr_stream = 0;
         self.pending_hdr_end_stream = false;
         self.conn_wu_pending = 0;
+        self.last_activity_ns = 0;
         for (self.stream_slots) |*slot| {
             slot.active = false;
             slot.last_status = 0;

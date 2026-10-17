@@ -73,6 +73,7 @@ pub const Config = struct {
     threads: usize = 4,
     duration_s: f64 = 10.0,
     warmup_s: f64 = 0.0,
+    timeout_s: f64 = 10.0,
     bind_ip: ?[]const u8 = null,
     pipeline: usize = 1,
     proto: Protocol = .auto,
@@ -121,6 +122,10 @@ pub const Config = struct {
                 i += 1;
                 if (i >= args.len) return error.MissingArgumentValue;
                 config.warmup_s = try parseDuration(args[i]);
+            } else if (std.mem.eql(u8, arg, "--timeout")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.timeout_s = try parseDuration(args[i]);
             } else if (std.mem.eql(u8, arg, "-b") or std.mem.eql(u8, arg, "--bind")) {
                 i += 1;
                 if (i >= args.len) return error.MissingArgumentValue;
@@ -169,6 +174,32 @@ pub const Config = struct {
             }
         }
 
+        // 数值参数校验：fail-closed，避免静默空跑或非法配置
+        if (config.connections == 0) {
+            std.debug.print("Error: --connections must be > 0\n", .{});
+            return error.InvalidArgument;
+        }
+        if (config.threads == 0) {
+            std.debug.print("Error: --threads must be > 0\n", .{});
+            return error.InvalidArgument;
+        }
+        if (config.streams == 0) {
+            std.debug.print("Error: --streams must be > 0\n", .{});
+            return error.InvalidArgument;
+        }
+        if (config.duration_s <= 0.0) {
+            std.debug.print("Error: --duration must be > 0\n", .{});
+            return error.InvalidArgument;
+        }
+        if (config.warmup_s < 0.0) {
+            std.debug.print("Error: --warmup must be >= 0\n", .{});
+            return error.InvalidArgument;
+        }
+        if (config.timeout_s <= 0.0) {
+            std.debug.print("Error: --timeout must be > 0\n", .{});
+            return error.InvalidArgument;
+        }
+
         return config;
     }
 
@@ -177,12 +208,22 @@ pub const Config = struct {
         if (std.mem.endsWith(u8, s, "ms")) {
             const v = try std.fmt.parseFloat(f64, s[0 .. s.len - 2]);
             return v / 1000.0;
+        } else if (std.mem.endsWith(u8, s, "us")) {
+            const v = try std.fmt.parseFloat(f64, s[0 .. s.len - 2]);
+            return v / 1_000_000.0;
         } else if (std.mem.endsWith(u8, s, "s")) {
             return try std.fmt.parseFloat(f64, s[0 .. s.len - 1]);
         } else if (std.mem.endsWith(u8, s, "m")) {
             const v = try std.fmt.parseFloat(f64, s[0 .. s.len - 1]);
             return v * 60.0;
+        } else if (std.mem.endsWith(u8, s, "h")) {
+            const v = try std.fmt.parseFloat(f64, s[0 .. s.len - 1]);
+            return v * 3600.0;
+        } else if (std.mem.endsWith(u8, s, "d")) {
+            const v = try std.fmt.parseFloat(f64, s[0 .. s.len - 1]);
+            return v * 86400.0;
         } else {
+            // 纯数字视为秒（向后兼容）
             return try std.fmt.parseFloat(f64, s);
         }
     }
@@ -198,8 +239,9 @@ pub const Config = struct {
             \\  -s, --streams <int>        Concurrent streams per connection (H2 & H3, default: 1)
             \\  -P, --pipeline <int>       Pipelined in-flight requests per conn (H1, default: 1)
             \\  -t, --threads <int>        Number of worker threads (default: CPU cores)
-            \\  -d, --duration <time>      Benchmark duration, e.g. 10s, 30s, 2m (default: 10s)
+            \\  -d, --duration <time>      Benchmark duration, e.g. 10s, 30s, 2m, 1h (default: 10s)
             \\      --warmup <time>       Warmup duration before timed measurement (default: 0)
+            \\      --timeout <time>      Per-connection inactivity timeout (default: 10s)
             \\  -b, --bind <ip>            Source IPv4 address to bind (for multi-IP routing)
             \\  -p, --proto <h1|h2|h3>     Explicit protocol (default: auto from scheme/port)
             \\      --h1                   Shorthand for --proto h1
@@ -248,4 +290,38 @@ test "Config argument parsing" {
     try std.testing.expectEqualStrings("192.168.2.31", cfg.bind_ip.?);
     try std.testing.expectEqual(Protocol.h3, cfg.proto);
     try std.testing.expectEqual(@as(u16, 8443), cfg.url.port);
+}
+
+test "parseDuration supports h/d/us and bare seconds" {
+    try std.testing.expectEqual(@as(f64, 3600.0), try Config.parseDuration("1h"));
+    try std.testing.expectEqual(@as(f64, 86400.0), try Config.parseDuration("1d"));
+    try std.testing.expectEqual(@as(f64, 90.0), try Config.parseDuration("1.5m"));
+    try std.testing.expectEqual(@as(f64, 30.0), try Config.parseDuration("30"));
+    try std.testing.expectApproxEqAbs(@as(f64, 0.000001), try Config.parseDuration("1us"), 1e-12);
+}
+
+test "Config rejects zero connections" {
+    const args = [_][]const u8{ "zlbench", "-c", "0", "http://127.0.0.1/" };
+    try std.testing.expectError(error.InvalidArgument, Config.parseArgs(std.testing.allocator, &args));
+}
+
+test "Config rejects zero duration" {
+    const args = [_][]const u8{ "zlbench", "-d", "0s", "http://127.0.0.1/" };
+    try std.testing.expectError(error.InvalidArgument, Config.parseArgs(std.testing.allocator, &args));
+}
+
+test "Config rejects zero threads" {
+    const args = [_][]const u8{ "zlbench", "-t", "0", "http://127.0.0.1/" };
+    try std.testing.expectError(error.InvalidArgument, Config.parseArgs(std.testing.allocator, &args));
+}
+
+test "Config rejects zero streams" {
+    const args = [_][]const u8{ "zlbench", "-s", "0", "http://127.0.0.1/" };
+    try std.testing.expectError(error.InvalidArgument, Config.parseArgs(std.testing.allocator, &args));
+}
+
+test "Config accepts --warmup" {
+    const args = [_][]const u8{ "zlbench", "--warmup", "2s", "-d", "10s", "http://127.0.0.1/" };
+    const cfg = try Config.parseArgs(std.testing.allocator, &args);
+    try std.testing.expectEqual(@as(f64, 2.0), cfg.warmup_s);
 }

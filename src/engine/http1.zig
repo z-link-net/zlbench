@@ -22,6 +22,7 @@ pub const Http1State = enum {
     tls_handshaking,
     sending_request,
     reading_response,
+    backoff,
     closed,
 };
 
@@ -64,6 +65,10 @@ pub const Http1Conn = struct {
     in_flight: usize = 0,
     last_status: u16 = 200,
     awaiting_rate: bool = false,
+    // 连接级指数退避与超时检测
+    reconnect_attempts: u32 = 0,
+    next_retry_ns: u64 = 0,
+    last_activity_ns: u64 = 0,
 
     pub fn init(
         id: usize,
@@ -101,6 +106,17 @@ pub const Http1Conn = struct {
     }
 
     pub fn startConnect(self: *Http1Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) anyerror!void {
+        // 重连退避门：错误路径先 cleanup 置 .closed 再调本函数，借此识别"重连"并指数退避，防风暴
+        if (self.state == .closed) {
+            self.reconnect_attempts += 1;
+            const now = time.nanoTimestamp();
+            const shift: u6 = @intCast(@min(self.reconnect_attempts, @as(u32, 6)));
+            self.next_retry_ns = now + @min(@as(u64, 100_000_000) << shift, 5_000_000_000);
+            if (now < self.next_retry_ns) {
+                self.state = .backoff;
+                return;
+            }
+        }
         if (self.awaiting_rate) {
             self.awaiting_rate = false;
             m.awaiting_rate_count -= 1;
@@ -110,7 +126,8 @@ pub const Http1Conn = struct {
         const sock = c.socket(c.AF_INET, c.SOCK_STREAM | c.SOCK_NONBLOCK, 0);
         if (sock < 0) {
             m.errors_connect += 1;
-            return error.SocketCreationFailed;
+            self.scheduleReconnect(epoll_fd);
+            return;
         }
         self.fd = sock;
 
@@ -136,6 +153,7 @@ pub const Http1Conn = struct {
 
         self.hs_start_ns = time.nanoTimestamp();
         self.hs_done = false;
+        self.last_activity_ns = self.hs_start_ns;
 
         const res = c.connect(self.fd, @ptrCast(&self.target_addr), @sizeOf(c.sockaddr_in));
         if (res == 0) {
@@ -150,12 +168,43 @@ pub const Http1Conn = struct {
                 };
                 if (c.epoll_ctl(epoll_fd, c.EPOLL_CTL_ADD, self.fd, &ev) < 0) {
                     m.errors_connect += 1;
-                    return error.EpollCtlFailed;
+                    self.scheduleReconnect(epoll_fd);
+                    return;
                 }
             } else {
                 m.errors_connect += 1;
-                self.cleanup(epoll_fd);
+                self.scheduleReconnect(epoll_fd);
             }
+        }
+    }
+
+    /// 内部失败时安排指数退避重连（cleanup + 退避态）
+    fn scheduleReconnect(self: *Http1Conn, epoll_fd: c_int) void {
+        self.cleanup(epoll_fd);
+        self.reconnect_attempts += 1;
+        const now = time.nanoTimestamp();
+        const shift: u6 = @intCast(@min(self.reconnect_attempts, @as(u32, 6)));
+        self.next_retry_ns = now + @min(@as(u64, 100_000_000) << shift, 5_000_000_000);
+        self.state = .backoff;
+    }
+
+    /// 由 Worker 周期调用：超时检测 + 退避到期重试
+    pub fn maintain(self: *Http1Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics, now: u64, timeout_ns: u64) void {
+        switch (self.state) {
+            .backoff => {
+                if (now >= self.next_retry_ns) {
+                    self.startConnect(epoll_fd, m) catch {};
+                }
+            },
+            .connecting_tcp, .tls_handshaking, .reading_response => {
+                const expecting = (self.state == .reading_response and self.in_flight > 0) or
+                    self.state == .connecting_tcp or self.state == .tls_handshaking;
+                if (expecting and self.last_activity_ns != 0 and now - self.last_activity_ns > timeout_ns) {
+                    m.errors_timeout += 1;
+                    self.scheduleReconnect(epoll_fd);
+                }
+            },
+            else => {},
         }
     }
 
@@ -171,6 +220,7 @@ pub const Http1Conn = struct {
         } else {
             if (!self.hs_done) {
                 self.hs_done = true;
+                self.reconnect_attempts = 0; // 握手成功，清零退避计数
                 const now = time.nanoTimestamp();
                 m.recordHandshake(now - self.hs_start_ns);
             }
@@ -184,6 +234,7 @@ pub const Http1Conn = struct {
         if (ret == 1) {
             if (!self.hs_done) {
                 self.hs_done = true;
+                self.reconnect_attempts = 0; // 握手成功，清零退避计数
                 const now = time.nanoTimestamp();
                 m.recordHandshake(now - self.hs_start_ns);
             }
@@ -282,7 +333,7 @@ pub const Http1Conn = struct {
                         continue;
                     }
                 },
-                .connecting_tcp, .tls_handshaking, .idle, .closed => return,
+                .connecting_tcp, .tls_handshaking, .idle, .backoff, .closed => return,
             }
         }
     }
@@ -571,6 +622,7 @@ pub const Http1Conn = struct {
     }
 
     pub fn handleEvent(self: *Http1Conn, epoll_fd: c_int, events: u32, m: *metrics.WorkerMetrics) anyerror!void {
+        self.last_activity_ns = time.nanoTimestamp();
         if ((events & (c.EPOLLERR | c.EPOLLHUP)) != 0) {
             if (self.state == .connecting_tcp) {
                 m.errors_connect += 1;
@@ -600,7 +652,7 @@ pub const Http1Conn = struct {
             .sending_request, .reading_response => {
                 try self.driveLoop(epoll_fd, m);
             },
-            .idle, .closed => {},
+            .idle, .backoff, .closed => {},
         }
     }
 
@@ -630,6 +682,7 @@ pub const Http1Conn = struct {
         self.body_remaining = 0;
         self.chunk_remaining = 0;
         self.chunk_state = .size;
+        self.last_activity_ns = 0;
     }
 };
 
@@ -689,4 +742,28 @@ test "H1 case-insensitive Content-Length header" {
     conn.recv_len = resp.len;
     try std.testing.expect(try conn.checkResponseComplete(&m));
     try std.testing.expectEqual(@as(usize, 0), conn.recv_len);
+}
+
+test "H1 startConnect applies backoff gate on closed state" {
+    var conn = try Http1Conn.init(0, "127.0.0.1", 9, null, false, null, "/", "127.0.0.1", 1);
+    var m: metrics.WorkerMetrics = .{};
+    conn.state = .closed; // 模拟失败后 cleanup 的状态
+    conn.reconnect_attempts = 0;
+    // startConnect 应被门控拦下，置 .backoff 且不创建 socket
+    try conn.startConnect(0, &m);
+    try std.testing.expectEqual(Http1State.backoff, conn.state);
+    try std.testing.expectEqual(@as(u32, 1), conn.reconnect_attempts);
+    try std.testing.expect(conn.next_retry_ns > 0);
+    try std.testing.expectEqual(@as(c_int, -1), conn.fd);
+}
+
+test "H1 backoff grows across consecutive failures" {
+    var conn = try Http1Conn.init(0, "127.0.0.1", 9, null, false, null, "/", "127.0.0.1", 1);
+    conn.reconnect_attempts = 0;
+    conn.scheduleReconnect(0); // epoll_fd 未用（fd=-1，cleanup 为 no-op）
+    const t1 = conn.next_retry_ns;
+    conn.scheduleReconnect(0);
+    const t2 = conn.next_retry_ns;
+    try std.testing.expect(t2 > t1);
+    try std.testing.expectEqual(@as(u32, 2), conn.reconnect_attempts);
 }

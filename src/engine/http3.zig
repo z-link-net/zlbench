@@ -15,6 +15,7 @@ pub const Http3State = enum {
     idle,
     handshaking,
     active,
+    backoff,
     closed,
 };
 
@@ -50,6 +51,10 @@ pub const Http3Conn = struct {
     active_stream_count: usize = 0,
     stream_slots: []StreamSlot,
     awaiting_rate: bool = false,
+    // fillStreams 批处理暂存：sendmmsg 成功才提交 active/requests_sent，失败回滚流（P0-4）
+    fill_pend_sid: [16]i64 = undefined,
+    fill_pend_slot: [16]?*StreamSlot = undefined,
+    fill_pend_start: [16]u64 = undefined,
 
     qpack_req_buf: [256]u8 = undefined,
     qpack_req_len: usize = 0,
@@ -61,6 +66,10 @@ pub const Http3Conn = struct {
     hs_start_ns: u64 = 0,
     hs_done: bool = false,
     control_streams_opened: bool = false,
+    // 连接级指数退避与超时检测
+    reconnect_attempts: u32 = 0,
+    next_retry_ns: u64 = 0,
+    last_activity_ns: u64 = 0,
 
     allocator: std.mem.Allocator,
 
@@ -120,6 +129,17 @@ pub const Http3Conn = struct {
 
     pub fn startConnect(self: *Http3Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) anyerror!void {
         self.metrics = m;
+        // 重连退避门
+        if (self.state == .closed) {
+            self.reconnect_attempts += 1;
+            const now = time.nanoTimestamp();
+            const shift: u6 = @intCast(@min(self.reconnect_attempts, @as(u32, 6)));
+            self.next_retry_ns = now + @min(@as(u64, 100_000_000) << shift, 5_000_000_000);
+            if (now < self.next_retry_ns) {
+                self.state = .backoff;
+                return;
+            }
+        }
         if (self.awaiting_rate) {
             self.awaiting_rate = false;
             m.awaiting_rate_count -= 1;
@@ -129,7 +149,8 @@ pub const Http3Conn = struct {
         const sock = c.socket(c.AF_INET, c.SOCK_DGRAM | c.SOCK_NONBLOCK, 0);
         if (sock < 0) {
             m.errors_connect += 1;
-            return error.SocketCreationFailed;
+            self.scheduleReconnect(epoll_fd);
+            return;
         }
         self.fd = sock;
 
@@ -155,8 +176,8 @@ pub const Http3Conn = struct {
         // UDP connect 绑定对端，提升收发包内核性能并统一通过 write/read 或 send/recv
         if (c.connect(self.fd, @ptrCast(&self.target_addr), @sizeOf(c.sockaddr_in)) < 0) {
             m.errors_connect += 1;
-            self.cleanup(epoll_fd);
-            return error.ConnectFailed;
+            self.scheduleReconnect(epoll_fd);
+            return;
         }
 
         // 注册到 epoll (Edge-Triggered)
@@ -166,8 +187,8 @@ pub const Http3Conn = struct {
         };
         if (c.epoll_ctl(epoll_fd, c.EPOLL_CTL_ADD, self.fd, &ev) < 0) {
             m.errors_connect += 1;
-            self.cleanup(epoll_fd);
-            return error.EpollCtlFailed;
+            self.scheduleReconnect(epoll_fd);
+            return;
         }
 
         // 初始化 ngtcp2 客户端实例
@@ -175,6 +196,7 @@ pub const Http3Conn = struct {
 
         self.hs_start_ns = time.nanoTimestamp();
         self.hs_done = false;
+        self.last_activity_ns = self.hs_start_ns;
         self.state = .handshaking;
 
         // 触发发送 Client Initial 包
@@ -268,84 +290,59 @@ pub const Http3Conn = struct {
         self.conn = pconn.?;
     }
 
-    /// 开启 HTTP/3 控制流与 QPACK 单向流 (RFC 9114 §6.2)
+    /// 开启 HTTP/3 控制流与 QPACK 单向流 (RFC 9114 §6.2)，三包合并为一次 sendmmsg
     fn openControlStreams(self: *Http3Conn) void {
         if (self.control_streams_opened or self.conn == null) return;
         self.control_streams_opened = true;
 
-        // 1. Stream 2 (Uni): Control Stream -> 0x00 (Type) + 0x04 (SETTINGS, len 0)
-        var stream_id: i64 = -1;
-        if (c.ngtcp2_conn_open_uni_stream(self.conn.?, &stream_id, null) == 0) {
-            const ctrl_init = [_]u8{ 0x00, 0x04, 0x00 };
-            var vec = c.ngtcp2_vec{ .base = @constCast(&ctrl_init), .len = ctrl_init.len };
+        const payloads = [_][]const u8{
+            &[_]u8{ 0x00, 0x04, 0x00 }, // Control Stream + SETTINGS(len 0)
+            &[_]u8{0x02}, // QPACK Encoder
+            &[_]u8{0x03}, // QPACK Decoder
+        };
+
+        var pkt_bufs: [3][1500]u8 = undefined;
+        var iovs: [3]std.posix.iovec = undefined;
+        var msgs: [3]linux.mmsghdr = std.mem.zeroes([3]linux.mmsghdr);
+        var count: usize = 0;
+        const now = time.nanoTimestamp();
+
+        for (payloads) |pl| {
+            var stream_id: i64 = -1;
+            if (c.ngtcp2_conn_open_uni_stream(self.conn.?, &stream_id, null) != 0) continue;
+            var vec = c.ngtcp2_vec{ .base = @constCast(pl.ptr), .len = pl.len };
             var pdatalen: c.ngtcp2_ssize = 0;
-            var out_buf: [256]u8 = undefined;
             const nwrite = c.ngtcp2_conn_writev_stream_versioned(
                 self.conn.?,
                 &self.path_info,
                 c.NGTCP2_PKT_INFO_VERSION,
                 null,
-                &out_buf,
-                out_buf.len,
+                &pkt_bufs[count],
+                pkt_bufs[count].len,
                 &pdatalen,
                 c.NGTCP2_WRITE_STREAM_FLAG_NONE,
                 stream_id,
                 &vec,
                 1,
-                time.nanoTimestamp(),
+                now,
             );
-            if (nwrite > 0) {
-                _ = c.write(self.fd, &out_buf, @intCast(nwrite));
-            }
+            if (nwrite <= 0 or pdatalen == 0) continue;
+            iovs[count].base = &pkt_bufs[count];
+            iovs[count].len = @intCast(nwrite);
+            msgs[count].hdr.iov = @ptrCast(&iovs[count]);
+            msgs[count].hdr.iovlen = 1;
+            count += 1;
         }
 
-        // 2. Stream 6 (Uni): QPACK Encoder -> 0x02
-        if (c.ngtcp2_conn_open_uni_stream(self.conn.?, &stream_id, null) == 0) {
-            const qpack_enc = [_]u8{0x02};
-            var vec = c.ngtcp2_vec{ .base = @constCast(&qpack_enc), .len = qpack_enc.len };
-            var pdatalen: c.ngtcp2_ssize = 0;
-            var out_buf: [256]u8 = undefined;
-            const nwrite = c.ngtcp2_conn_writev_stream_versioned(
-                self.conn.?,
-                &self.path_info,
-                c.NGTCP2_PKT_INFO_VERSION,
-                null,
-                &out_buf,
-                out_buf.len,
-                &pdatalen,
-                c.NGTCP2_WRITE_STREAM_FLAG_NONE,
-                stream_id,
-                &vec,
-                1,
-                time.nanoTimestamp(),
-            );
-            if (nwrite > 0) {
-                _ = c.write(self.fd, &out_buf, @intCast(nwrite));
-            }
-        }
-
-        // 3. Stream 10 (Uni): QPACK Decoder -> 0x03
-        if (c.ngtcp2_conn_open_uni_stream(self.conn.?, &stream_id, null) == 0) {
-            const qpack_dec = [_]u8{0x03};
-            var vec = c.ngtcp2_vec{ .base = @constCast(&qpack_dec), .len = qpack_dec.len };
-            var pdatalen: c.ngtcp2_ssize = 0;
-            var out_buf: [256]u8 = undefined;
-            const nwrite = c.ngtcp2_conn_writev_stream_versioned(
-                self.conn.?,
-                &self.path_info,
-                c.NGTCP2_PKT_INFO_VERSION,
-                null,
-                &out_buf,
-                out_buf.len,
-                &pdatalen,
-                c.NGTCP2_WRITE_STREAM_FLAG_NONE,
-                stream_id,
-                &vec,
-                1,
-                time.nanoTimestamp(),
-            );
-            if (nwrite > 0) {
-                _ = c.write(self.fd, &out_buf, @intCast(nwrite));
+        if (count > 0) {
+            const sent = linux.sendmmsg(self.fd, &msgs, @intCast(count), 0);
+            if (linux.errno(sent) == .SUCCESS) {
+                if (self.metrics) |m| {
+                    var i: usize = 0;
+                    while (i < sent) : (i += 1) {
+                        m.bytes_sent += @intCast(msgs[i].len);
+                    }
+                }
             }
         }
     }
@@ -409,14 +406,15 @@ pub const Http3Conn = struct {
                 );
 
                 if (nwrite <= 0 or pdatalen == 0) {
+                    // ngtcp2 无法生成包（拥塞控制等）：回滚刚打开的流，避免挂起
+                    _ = c.ngtcp2_conn_shutdown_stream(self.conn.?, stream_id, c.NGTCP2_NO_ERROR);
                     break;
                 }
 
-                slot.stream_id = stream_id;
-                slot.start_ns = now;
-                slot.active = true;
-                self.active_stream_count += 1;
-                m.requests_sent += 1;
+                // 暂存待提交：仅 sendmmsg 成功后才置 active 与 requests_sent（P0-4）
+                self.fill_pend_sid[batch_count] = stream_id;
+                self.fill_pend_slot[batch_count] = slot;
+                self.fill_pend_start[batch_count] = now;
 
                 iovs[batch_count].base = &pkt_bufs[batch_count];
                 iovs[batch_count].len = @intCast(nwrite);
@@ -425,26 +423,48 @@ pub const Http3Conn = struct {
                 batch_count += 1;
 
                 if (batch_count >= BATCH_SIZE) {
-                    const sent = linux.sendmmsg(self.fd, &msgs, @intCast(batch_count), 0);
-                    const err = linux.errno(sent);
-                    if (err == .SUCCESS) {
-                        for (0..sent) |si| {
-                            m.bytes_sent += @intCast(msgs[si].len);
-                        }
-                    }
+                    self.flushRequestBatch(m, batch_count, &msgs);
                     batch_count = 0;
                 }
             }
         }
 
         if (batch_count > 0) {
-            const sent = linux.sendmmsg(self.fd, &msgs, @intCast(batch_count), 0);
-            const err = linux.errno(sent);
-            if (err == .SUCCESS) {
-                for (0..sent) |si| {
-                    m.bytes_sent += @intCast(msgs[si].len);
-                }
+            self.flushRequestBatch(m, batch_count, &msgs);
+        }
+    }
+
+    /// 提交批处理：sendmmsg 成功的流置 active + requests_sent，未发送的流 shutdown 回滚
+    fn flushRequestBatch(
+        self: *Http3Conn,
+        m: *metrics.WorkerMetrics,
+        count: usize,
+        msgs: *[16]linux.mmsghdr,
+    ) void {
+        if (count == 0) return;
+        const sent_raw = linux.sendmmsg(self.fd, msgs, @intCast(count), 0);
+        const err = linux.errno(sent_raw);
+        var ok: usize = 0;
+        if (err == .SUCCESS) {
+            ok = @intCast(sent_raw);
+        }
+        if (ok > count) ok = count;
+
+        // 提交成功发送的流
+        var i: usize = 0;
+        while (i < ok) : (i += 1) {
+            if (self.fill_pend_slot[i]) |slot| {
+                slot.stream_id = self.fill_pend_sid[i];
+                slot.start_ns = self.fill_pend_start[i];
+                slot.active = true;
+                self.active_stream_count += 1;
+                m.requests_sent += 1;
             }
+            m.bytes_sent += @intCast(msgs[i].len);
+        }
+        // 回滚未发送的流：shutdown 以免 ngtcp2 招留挂起流（数据已从流缓冲移出，由后续新流重试）
+        while (i < count) : (i += 1) {
+            _ = c.ngtcp2_conn_shutdown_stream(self.conn.?, self.fill_pend_sid[i], c.NGTCP2_NO_ERROR);
         }
     }
 
@@ -528,7 +548,7 @@ pub const Http3Conn = struct {
                 const r = msgs[i].len;
                 if (r > 0) {
                     m.bytes_received += @intCast(r);
-                    _ = c.ngtcp2_conn_read_pkt(
+                    const rv = c.ngtcp2_conn_read_pkt(
                         self.conn.?,
                         &self.path_info,
                         null,
@@ -536,6 +556,17 @@ pub const Http3Conn = struct {
                         r,
                         now,
                     );
+                    if (rv < 0) {
+                        // QUIC 协议/解密致命错误：拆除并重连，避免连接进入破损态继续发包
+                        if (self.state == .handshaking) {
+                            m.errors_connect += 1;
+                        } else {
+                            m.errors_read_write += 1;
+                        }
+                        self.cleanup(epoll_fd);
+                        try self.startConnect(epoll_fd, m);
+                        return;
+                    }
                 }
             }
 
@@ -560,7 +591,36 @@ pub const Http3Conn = struct {
         }
     }
 
+    fn scheduleReconnect(self: *Http3Conn, epoll_fd: c_int) void {
+        self.cleanup(epoll_fd);
+        self.reconnect_attempts += 1;
+        const now = time.nanoTimestamp();
+        const shift: u6 = @intCast(@min(self.reconnect_attempts, @as(u32, 6)));
+        self.next_retry_ns = now + @min(@as(u64, 100_000_000) << shift, 5_000_000_000);
+        self.state = .backoff;
+    }
+
+    pub fn maintain(self: *Http3Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics, now: u64, timeout_ns: u64) void {
+        switch (self.state) {
+            .backoff => {
+                if (now >= self.next_retry_ns) {
+                    self.startConnect(epoll_fd, m) catch {};
+                }
+            },
+            .handshaking, .active => {
+                const expecting = self.state == .handshaking or
+                    (self.state == .active and self.active_stream_count > 0);
+                if (expecting and self.last_activity_ns != 0 and now - self.last_activity_ns > timeout_ns) {
+                    m.errors_timeout += 1;
+                    self.scheduleReconnect(epoll_fd);
+                }
+            },
+            else => {},
+        }
+    }
+
     pub fn handleEvent(self: *Http3Conn, epoll_fd: c_int, events: u32, m: *metrics.WorkerMetrics) anyerror!void {
+        self.last_activity_ns = time.nanoTimestamp();
         self.metrics = m;
         if ((events & (c.EPOLLERR | c.EPOLLHUP)) != 0) {
             if (self.state == .handshaking) {
@@ -614,6 +674,7 @@ pub const Http3Conn = struct {
         self.active_stream_count = 0;
         self.control_streams_opened = false;
         self.hs_flight_len = 0;
+        self.last_activity_ns = 0;
         for (self.stream_slots) |*slot| {
             slot.active = false;
         }
@@ -740,6 +801,7 @@ fn recvCryptoDataCallback(
         self.state = .active;
         if (!self.hs_done) {
             self.hs_done = true;
+            self.reconnect_attempts = 0; // 握手成功，清零退避计数
             if (self.metrics) |m| {
                 const now = time.nanoTimestamp();
                 m.recordHandshake(now - self.hs_start_ns);

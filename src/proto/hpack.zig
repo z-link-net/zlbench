@@ -71,19 +71,8 @@ pub const Hpack = struct {
                 else => {},
             }
         }
-        // 如果未命中已知索引，扫描 ASCII 状态码模式 (如 "502", "503", "403")
-        if (data.len >= 3) {
-            var i: usize = 0;
-            while (i + 3 <= data.len) : (i += 1) {
-                const b0 = data[i];
-                const b1 = data[i + 1];
-                const b2 = data[i + 2];
-                if (b0 >= '1' and b0 <= '5' and b1 >= '0' and b1 <= '9' and b2 >= '0' and b2 <= '9') {
-                    return (@as(u16, b0 - '0') * 100) + (@as(u16, b1 - '0') * 10) + @as(u16, b2 - '0');
-                }
-            }
-        }
-        return 200; // 默认推断为成功
+        // 未命中静态索引：不再扫描 ASCII（HPACK 编码字节易误匹配），按 unknown 归入 other 桶
+        return 0;
     }
 };
 

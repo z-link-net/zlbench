@@ -1,6 +1,7 @@
 const std = @import("std");
 pub const metrics = @import("../stats/metrics.zig");
 pub const cli = @import("../cli.zig");
+pub const time = @import("../stats/time.zig");
 pub const http1 = @import("http1.zig");
 pub const http2 = @import("http2.zig");
 pub const http3 = @import("http3.zig");
@@ -17,6 +18,8 @@ pub const Worker = struct {
     http3_conns: ?[]http3.Http3Conn = null,
     ssl_ctx: ?*c.SSL_CTX = null,
     allocator: std.mem.Allocator,
+    timeout_ns: u64 = 0,
+    last_scan_ns: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, worker_id: usize, conns_for_this_worker: usize, config: cli.Config) !*Worker {
         const ep_fd = c.epoll_create1(0);
@@ -36,6 +39,8 @@ pub const Worker = struct {
             w.metrics.rate_limit_per_worker = per_worker;
             w.metrics.rate_tokens = per_worker;
         }
+        // 连接级超时阈值（纳秒）
+        w.timeout_ns = @intFromFloat(config.timeout_s * 1_000_000_000.0);
 
         // 如果是 TLS 连接 (HTTP/1 或 HTTP/2)，初始化 OpenSSL CTX
         if (config.url.is_tls and config.proto != .h3) {
@@ -217,6 +222,13 @@ pub const Worker = struct {
             if (n == 0 and any_awaiting) {
                 self.tickAwaitingConns();
             }
+
+            // 周期性维护（~10Hz）：连接超时检测 + 退避到期重连
+            const now = time.nanoTimestamp();
+            if (now - self.last_scan_ns >= 100_000_000) {
+                self.last_scan_ns = now;
+                self.maintainConns(now);
+            }
         }
     }
 
@@ -227,6 +239,16 @@ pub const Worker = struct {
             for (conns) |*conn| conn.tick(self.epoll_fd, &self.metrics);
         } else if (self.http1_conns) |conns| {
             for (conns) |*conn| conn.tick(self.epoll_fd, &self.metrics);
+        }
+    }
+
+    fn maintainConns(self: *Worker, now: u64) void {
+        if (self.http3_conns) |conns| {
+            for (conns) |*conn| conn.maintain(self.epoll_fd, &self.metrics, now, self.timeout_ns);
+        } else if (self.http2_conns) |conns| {
+            for (conns) |*conn| conn.maintain(self.epoll_fd, &self.metrics, now, self.timeout_ns);
+        } else if (self.http1_conns) |conns| {
+            for (conns) |*conn| conn.maintain(self.epoll_fd, &self.metrics, now, self.timeout_ns);
         }
     }
 };

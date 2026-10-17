@@ -70,18 +70,8 @@ pub const Qpack = struct {
                 else => {},
             }
         }
-        if (data.len >= 3) {
-            var i: usize = 0;
-            while (i + 3 <= data.len) : (i += 1) {
-                const b0 = data[i];
-                const b1 = data[i + 1];
-                const b2 = data[i + 2];
-                if (b0 >= '1' and b0 <= '5' and b1 >= '0' and b1 <= '9' and b2 >= '0' and b2 <= '9') {
-                    return (@as(u16, b0 - '0') * 100) + (@as(u16, b1 - '0') * 10) + @as(u16, b2 - '0');
-                }
-            }
-        }
-        return 200; // 缺省 200
+        // 未命中静态索引：不再扫描 ASCII（QPACK 编码字节易误匹配），按 unknown 归入 other 桶
+        return 0;
     }
 };
 
@@ -97,5 +87,5 @@ test "Qpack GET encoding" {
 
     try std.testing.expectEqual(@as(u16, 200), Qpack.parseStatus(&[_]u8{0xd9}));
     try std.testing.expectEqual(@as(u16, 503), Qpack.parseStatus(&[_]u8{0xdc}));
-    try std.testing.expectEqual(@as(u16, 502), Qpack.parseStatus("status: 502 Bad Gateway"));
+    try std.testing.expectEqual(@as(u16, 0), Qpack.parseStatus("status: 502 Bad Gateway"));
 }

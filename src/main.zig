@@ -96,9 +96,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
             var total_errors: u64 = 0;
             var total_bytes: u64 = 0;
             for (workers) |w| {
-                total_completed += @as(*const volatile u64, &w.metrics.requests_completed).*;
-                total_errors += w.metrics.totalErrors();
-                total_bytes += @as(*const volatile u64, &w.metrics.bytes_received).*;
+                // 跨线程读 Worker 私有计数器：用 acquire 原子读避免撕裂（Worker 单写者，平台对齐 u64 自然原子写）
+                total_completed += @atomicLoad(u64, &w.metrics.requests_completed, .acquire);
+                total_errors += @atomicLoad(u64, &w.metrics.errors_connect, .acquire) +
+                    @atomicLoad(u64, &w.metrics.errors_timeout, .acquire) +
+                    @atomicLoad(u64, &w.metrics.errors_read_write, .acquire);
+                total_bytes += @atomicLoad(u64, &w.metrics.bytes_received, .acquire);
             }
 
             const elapsed_s = @as(f64, @floatFromInt(current_time - start_time)) / 1_000_000_000.0;

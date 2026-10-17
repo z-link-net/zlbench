@@ -346,7 +346,7 @@ pub const AggregatedMetrics = struct {
         const max_ms = if (self.requests_completed > 0) @as(f64, @floatFromInt(self.latency.max_ns)) / 1_000_000.0 else 0.0;
         const mean_ms = if (self.requests_completed > 0) @as(f64, @floatFromInt(self.latency.meanNs())) / 1_000_000.0 else 0.0;
 
-        var json_buf: [2048]u8 = undefined;
+        var json_buf: [8192]u8 = undefined;
         const json_slice = std.fmt.bufPrint(
             &json_buf,
             \\{{
