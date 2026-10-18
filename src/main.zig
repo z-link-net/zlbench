@@ -17,6 +17,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
         }
         return err;
     };
+    var effective_config = config;
+    effective_config.threads = @min(config.threads, config.connections);
 
     if (!config.json_output) {
         std.debug.print("===================================================================\n", .{});
@@ -29,7 +31,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             config.url.path,
         });
         std.debug.print("Protocol:       {s}\n", .{@tagName(config.proto)});
-        std.debug.print("Threads:        {d} workers\n", .{config.threads});
+        std.debug.print("Threads:        {d} workers\n", .{effective_config.threads});
         std.debug.print("Connections:    {d} total conns\n", .{config.connections});
         std.debug.print("Streams/conn:   {d}\n", .{config.streams});
         std.debug.print("Duration:       {d:.1}s\n", .{config.duration_s});
@@ -39,26 +41,37 @@ pub fn main(init: std.process.Init.Minimal) !void {
         std.debug.print("Running benchmark for {d:.1}s...\n", .{config.duration_s});
     }
 
-    const conns_per_worker = @max(1, config.connections / config.threads);
-    var remainder = config.connections % config.threads;
+    const conns_per_worker = config.connections / effective_config.threads;
+    var remainder = config.connections % effective_config.threads;
 
-    var workers = try allocator.alloc(*worker.Worker, config.threads);
+    var workers = try allocator.alloc(*worker.Worker, effective_config.threads);
     defer allocator.free(workers);
-    var threads = try allocator.alloc(std.Thread, config.threads);
+    var threads = try allocator.alloc(std.Thread, effective_config.threads);
     defer allocator.free(threads);
 
     var stop_flag = std.atomic.Value(bool).init(false);
+    var measurement_active = std.atomic.Value(bool).init(false);
+    var measurement_start_ns = std.atomic.Value(u64).init(0);
+    var measurement_end_ns = std.atomic.Value(u64).init(0);
 
-    for (0..config.threads) |i| {
+    for (0..effective_config.threads) |i| {
         const assigned_conns = conns_per_worker + if (remainder > 0) @as(usize, 1) else @as(usize, 0);
         if (remainder > 0) remainder -= 1;
 
-        workers[i] = try worker.Worker.init(allocator, i, assigned_conns, config);
-        threads[i] = try std.Thread.spawn(.{}, worker.Worker.run, .{ workers[i], &stop_flag });
+        workers[i] = try worker.Worker.init(allocator, i, assigned_conns, effective_config);
     }
 
-    // 主线程监控循环：每 1 秒输出动态看板，直到压测时长到达
-    // Warmup：先运行 warmup_s 秒让连接建立与握手稳定，再清零指标正式计时
+    // One common token epoch keeps phased fractional credits aligned across workers.
+    const rate_epoch_ns = time.nanoTimestamp();
+    for (workers) |w| {
+        if (w.metrics.rate_limit_per_worker > 0) w.metrics.rate_last_ns = rate_epoch_ns;
+    }
+    for (0..effective_config.threads) |i| {
+        threads[i] = try std.Thread.spawn(.{}, worker.Worker.run, .{ workers[i], &stop_flag, &measurement_active, &measurement_start_ns, &measurement_end_ns });
+    }
+
+    // 主线程监控循环：每 1 秒输出动态看板，直到压测时长到达。
+    // Warmup 期间由 worker 自己记录请求 epoch；切换测量期时不跨线程清零统计。
     if (config.warmup_s > 0.0) {
         if (!config.json_output) {
             std.debug.print("Warmup: running for {d:.1}s (not counted)...\n", .{config.warmup_s});
@@ -70,14 +83,16 @@ pub fn main(init: std.process.Init.Minimal) !void {
             const rem = warmup_end_ns - now;
             time.sleepNs(@min(1_000_000_000, rem));
         }
-        for (workers) |w| {
-            w.metrics.resetForWarmup();
-        }
     }
 
     const duration_ns: u64 = @intFromFloat(config.duration_s * 1_000_000_000.0);
     const start_time = time.nanoTimestamp();
     const end_time = start_time + duration_ns;
+    measurement_start_ns.store(start_time, .release);
+    measurement_end_ns.store(end_time, .release);
+    // Workers own counters. Existing requests retain their warmup epoch, and
+    // terminals observed after this shared cutoff become aborted-at-stop.
+    measurement_active.store(true, .release);
     var last_time = start_time;
     var last_completed: u64 = 0;
     var last_bytes: u64 = 0;
@@ -97,11 +112,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
             var total_bytes: u64 = 0;
             for (workers) |w| {
                 // 跨线程读 Worker 私有计数器：用 acquire 原子读避免撕裂（Worker 单写者，平台对齐 u64 自然原子写）
-                total_completed += @atomicLoad(u64, &w.metrics.requests_completed, .acquire);
-                total_errors += @atomicLoad(u64, &w.metrics.errors_connect, .acquire) +
-                    @atomicLoad(u64, &w.metrics.errors_timeout, .acquire) +
-                    @atomicLoad(u64, &w.metrics.errors_read_write, .acquire);
-                total_bytes += @atomicLoad(u64, &w.metrics.bytes_received, .acquire);
+                total_completed += w.progress_completed.load(.acquire);
+                total_errors += w.progress_errors.load(.acquire);
+                total_bytes += w.progress_bytes.load(.acquire);
             }
 
             const elapsed_s = @as(f64, @floatFromInt(current_time - start_time)) / 1_000_000_000.0;
@@ -128,26 +141,29 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     // 发出停止信号并等待各 Worker 线程退出
     stop_flag.store(true, .release);
+    const measured_end = end_time;
     for (threads) |t| {
         t.join();
     }
 
     // 收集所有 Worker 的度量数据
-    var worker_metrics = try allocator.alloc(metrics.WorkerMetrics, config.threads);
+    var worker_metrics = try allocator.alloc(metrics.WorkerMetrics, effective_config.threads);
     defer allocator.free(worker_metrics);
 
-    for (0..config.threads) |i| {
+    for (0..effective_config.threads) |i| {
         worker_metrics[i] = workers[i].metrics;
         workers[i].deinit();
     }
 
-    const agg = metrics.AggregatedMetrics.aggregate(worker_metrics, config.duration_s, config.connections, config.streams);
+    const measured_duration = @as(f64, @floatFromInt(measured_end - start_time)) / 1_000_000_000.0;
+    const agg = metrics.AggregatedMetrics.aggregate(worker_metrics, measured_duration, config.connections, config.streams);
 
     if (config.json_output) {
         agg.printJson();
     } else {
         agg.printSummary(config.show_latency);
     }
+    if (!agg.valid) std.process.exit(2);
 }
 
 test {

@@ -22,8 +22,18 @@ pub const StreamSlot = struct {
     start_ns: u64 = 0,
     active: bool = false,
     last_status: u16 = 0,
+    measured: bool = false,
     wu_pending: u64 = 0, // 该流已消费但尚未回 WINDOW_UPDATE 的 DATA 字节
 };
+
+fn prepareRequestSlotAt(slot: *StreamSlot, stream_id: u32, dispatch_ns: u64, m: *metrics.WorkerMetrics) bool {
+    if (m.measurement_end_ns != 0 and dispatch_ns >= m.measurement_end_ns) return false;
+    slot.stream_id = stream_id;
+    slot.start_ns = dispatch_ns;
+    slot.measured = m.isMeasurementOpenAt(dispatch_ns);
+    slot.active = true;
+    return true;
+}
 
 pub const Http2Conn = struct {
     id: usize,
@@ -71,6 +81,7 @@ pub const Http2Conn = struct {
     reconnect_attempts: u32 = 0,
     next_retry_ns: u64 = 0,
     last_activity_ns: u64 = 0,
+    metrics_ptr: ?*metrics.WorkerMetrics = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -119,6 +130,7 @@ pub const Http2Conn = struct {
     }
 
     pub fn startConnect(self: *Http2Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) anyerror!void {
+        self.metrics_ptr = m;
         // 重连退避门
         if (self.state == .closed) {
             self.reconnect_attempts += 1;
@@ -138,7 +150,7 @@ pub const Http2Conn = struct {
 
         const sock = c.socket(c.AF_INET, c.SOCK_STREAM | c.SOCK_NONBLOCK, 0);
         if (sock < 0) {
-            m.errors_connect += 1;
+            m.recordConnectErrorAt(time.nanoTimestamp());
             self.scheduleReconnect(epoll_fd);
             return;
         }
@@ -180,12 +192,12 @@ pub const Http2Conn = struct {
                     .data = .{ .u64 = @as(u64, @intCast(self.id)) },
                 };
                 if (c.epoll_ctl(epoll_fd, c.EPOLL_CTL_ADD, self.fd, &ev) < 0) {
-                    m.errors_connect += 1;
+                    m.recordConnectErrorAt(time.nanoTimestamp());
                     self.scheduleReconnect(epoll_fd);
                     return;
                 }
             } else {
-                m.errors_connect += 1;
+                m.recordConnectErrorAt(time.nanoTimestamp());
                 self.scheduleReconnect(epoll_fd);
             }
         }
@@ -201,6 +213,7 @@ pub const Http2Conn = struct {
     }
 
     pub fn maintain(self: *Http2Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics, now: u64, timeout_ns: u64) void {
+        self.metrics_ptr = m;
         switch (self.state) {
             .backoff => {
                 if (now >= self.next_retry_ns) {
@@ -214,7 +227,7 @@ pub const Http2Conn = struct {
                 if ((expecting or handshake) and self.last_activity_ns != 0 and
                     now - self.last_activity_ns > timeout_ns)
                 {
-                    m.errors_timeout += 1;
+                    m.recordTimeoutErrorAt(time.nanoTimestamp());
                     self.scheduleReconnect(epoll_fd);
                 }
             },
@@ -242,7 +255,7 @@ pub const Http2Conn = struct {
                 self.hs_done = true;
                 self.reconnect_attempts = 0;
                 const now = time.nanoTimestamp();
-                m.recordHandshake(now - self.hs_start_ns);
+                m.recordHandshakeAt(now - self.hs_start_ns, now);
             }
             try self.onTlsDone(epoll_fd, m);
         }
@@ -255,7 +268,7 @@ pub const Http2Conn = struct {
                 self.hs_done = true;
                 self.reconnect_attempts = 0;
                 const now = time.nanoTimestamp();
-                m.recordHandshake(now - self.hs_start_ns);
+                m.recordHandshakeAt(now - self.hs_start_ns, now);
             }
             try self.onTlsDone(epoll_fd, m);
             return true;
@@ -271,7 +284,7 @@ pub const Http2Conn = struct {
             _ = c.epoll_ctl(epoll_fd, c.EPOLL_CTL_MOD, self.fd, &ev);
             return false;
         } else {
-            m.errors_connect += 1;
+            m.recordConnectErrorAt(time.nanoTimestamp());
             self.cleanup(epoll_fd);
             try self.startConnect(epoll_fd, m);
             return false;
@@ -308,9 +321,10 @@ pub const Http2Conn = struct {
 
     /// 开启并发流填充管道
     fn fillStreams(self: *Http2Conn, m: *metrics.WorkerMetrics) void {
-        const now = time.nanoTimestamp();
         for (self.stream_slots) |*slot| {
             if (!slot.active and self.active_stream_count < self.max_streams) {
+                // Check queue capacity before consuming a request token.
+                if (self.send_len + 9 + self.hpack_req_len > self.send_buf.len) break;
                 if (!m.tryAcquireRequest()) {
                     if (!self.awaiting_rate) {
                         self.awaiting_rate = true;
@@ -322,17 +336,18 @@ pub const Http2Conn = struct {
                     self.awaiting_rate = false;
                     m.awaiting_rate_count -= 1;
                 }
-                // 空间足够容纳 HEADERS 帧 (9B frame header + hpack payload)
-                if (self.send_len + 9 + self.hpack_req_len > self.send_buf.len) break;
-
+                // Stamp each request at its own dispatch boundary. A slow previous
+                // slot must not give later slots a pre-cutoff timestamp.
+                const dispatch_ns = time.nanoTimestamp();
                 const stream_id = self.next_stream_id;
+                if (!prepareRequestSlotAt(slot, stream_id, dispatch_ns, m)) {
+                    m.refundRequestTokens(1);
+                    break;
+                }
                 self.next_stream_id += 2; // 客户端只分配奇数流
 
-                slot.stream_id = stream_id;
-                slot.start_ns = now;
-                slot.active = true;
                 self.active_stream_count += 1;
-                m.requests_sent += 1;
+                if (slot.measured) m.requests_sent += 1;
 
                 // 写入 HEADERS 帧
                 // Length (24b)
@@ -400,6 +415,9 @@ pub const Http2Conn = struct {
 
     fn flushSend(self: *Http2Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) anyerror!bool {
         while (self.send_pos < self.send_len) {
+            // Requests already committed to slots remain active so worker stop
+            // can mark them aborted; never issue a new write past the window.
+            if (m.measurement_end_ns != 0 and time.nanoTimestamp() >= m.measurement_end_ns) return false;
             const to_send = self.send_len - self.send_pos;
             const ptr = self.send_buf[self.send_pos..].ptr;
 
@@ -416,13 +434,13 @@ pub const Http2Conn = struct {
                     const err = std.c._errno().*;
                     if (err == c.EAGAIN or err == c.EWOULDBLOCK) return false;
                 }
-                m.errors_read_write += 1;
+                m.recordReadWriteErrorAt(time.nanoTimestamp());
                 self.cleanup(epoll_fd);
                 try self.startConnect(epoll_fd, m);
                 return false;
             }
             self.send_pos += @intCast(w);
-            m.bytes_sent += @intCast(w);
+            m.recordBytesSentAt(@intCast(w), time.nanoTimestamp());
         }
 
         // 发送完毕，重置发送缓冲区
@@ -459,7 +477,7 @@ pub const Http2Conn = struct {
             }
 
             self.recv_len += @intCast(r);
-            m.bytes_received += @intCast(r);
+            m.recordBytesReceivedAt(@intCast(r), time.nanoTimestamp());
 
             // 解析接收缓冲区中的完整 HTTP/2 帧
             try self.processFrames(epoll_fd, m);
@@ -628,7 +646,14 @@ pub const Http2Conn = struct {
                 const status = if (slot.last_status != 0) slot.last_status else hpack.Hpack.parseStatus(payload);
                 slot.last_status = 0;
                 slot.wu_pending = 0; // 流关闭，无需再扩该流窗口
-                m.recordCompletion(status, lat);
+                if (slot.measured) {
+                    if (status == 0) {
+                        m.recordFailureAt(lat, now);
+                    } else {
+                        m.recordCompletionAt(status, lat, now);
+                    }
+                }
+                slot.measured = false;
                 return;
             }
         }
@@ -691,12 +716,13 @@ pub const Http2Conn = struct {
     }
 
     pub fn handleEvent(self: *Http2Conn, epoll_fd: c_int, events: u32, m: *metrics.WorkerMetrics) anyerror!void {
+        self.metrics_ptr = m;
         self.last_activity_ns = time.nanoTimestamp();
         if ((events & (c.EPOLLERR | c.EPOLLHUP)) != 0) {
             if (self.state == .connecting_tcp) {
-                m.errors_connect += 1;
+                m.recordConnectErrorAt(time.nanoTimestamp());
             } else {
-                m.errors_read_write += 1;
+                m.recordReadWriteErrorAt(time.nanoTimestamp());
             }
             self.cleanup(epoll_fd);
             try self.startConnect(epoll_fd, m);
@@ -708,7 +734,7 @@ pub const Http2Conn = struct {
                 var err: c_int = 0;
                 var len: c.socklen_t = @sizeOf(c_int);
                 if (c.getsockopt(self.fd, c.SOL_SOCKET, c.SO_ERROR, &err, &len) < 0 or err != 0) {
-                    m.errors_connect += 1;
+                    m.recordConnectErrorAt(time.nanoTimestamp());
                     self.cleanup(epoll_fd);
                     try self.startConnect(epoll_fd, m);
                     return;
@@ -726,6 +752,12 @@ pub const Http2Conn = struct {
     }
 
     pub fn cleanup(self: *Http2Conn, epoll_fd: c_int) void {
+        if (self.metrics_ptr) |m| {
+            const now = time.nanoTimestamp();
+            for (self.stream_slots) |*slot| {
+                if (slot.active and slot.measured) m.recordFailureAt(now - slot.start_ns, now);
+            }
+        }
         if (self.fd >= 0) {
             _ = c.epoll_ctl(epoll_fd, c.EPOLL_CTL_DEL, self.fd, null);
             if (self.ssl) |s| {
@@ -746,6 +778,7 @@ pub const Http2Conn = struct {
         self.last_activity_ns = 0;
         for (self.stream_slots) |*slot| {
             slot.active = false;
+            slot.measured = false;
             slot.last_status = 0;
             slot.wu_pending = 0;
         }
@@ -783,4 +816,38 @@ test "H2 WINDOW_UPDATE below threshold not sent" {
     conn.trySendWindowUpdates();
     try std.testing.expectEqual(@as(usize, 0), conn.send_len);
     try std.testing.expectEqual(@as(u64, 1000), conn.conn_wu_pending);
+}
+
+test "H2 slots use per-dispatch timestamps and stop at the window cutoff" {
+    var m: metrics.WorkerMetrics = .{
+        .measurement_active = true,
+        .measurement_start_ns = 10,
+        .measurement_end_ns = 30,
+    };
+    var slots = [_]StreamSlot{ .{}, .{}, .{} };
+    try std.testing.expect(prepareRequestSlotAt(&slots[0], 1, 11, &m));
+    try std.testing.expect(prepareRequestSlotAt(&slots[1], 3, 20, &m));
+    try std.testing.expect(!prepareRequestSlotAt(&slots[2], 5, 30, &m));
+    try std.testing.expectEqual(@as(u64, 11), slots[0].start_ns);
+    try std.testing.expectEqual(@as(u64, 20), slots[1].start_ns);
+    try std.testing.expect(slots[0].measured and slots[1].measured);
+    try std.testing.expect(!slots[2].active);
+
+    var conn = try Http2Conn.init(std.testing.allocator, 0, "127.0.0.1", 80, null, null, "/", "127.0.0.1", 1);
+    defer conn.deinit();
+    conn.send_buf[0] = 0xaa;
+    conn.send_len = 1;
+    conn.stream_slots[0] = slots[0];
+    conn.active_stream_count = 1;
+    var expired = metrics.WorkerMetrics{
+        .measurement_active = true,
+        .measurement_start_ns = 1,
+        .measurement_end_ns = 2,
+        .requests_sent = 1,
+    };
+    const flushed = try conn.flushSend(-1, &expired);
+    try std.testing.expect(!flushed);
+    try std.testing.expectEqual(@as(usize, 1), conn.send_len);
+    try std.testing.expectEqual(@as(usize, 0), conn.send_pos);
+    try std.testing.expect(conn.stream_slots[0].active);
 }

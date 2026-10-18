@@ -36,7 +36,13 @@ pub const BodyMode = enum {
 
 pub const ChunkState = enum { size, data, crlf };
 
+pub const RequestSample = struct {
+    start_ns: u64,
+    measured: bool,
+};
+
 pub const Http1Conn = struct {
+    allocator: std.mem.Allocator,
     id: usize,
     fd: c_int = -1,
     ssl: ?*c.SSL = null,
@@ -63,7 +69,14 @@ pub const Http1Conn = struct {
     hs_done: bool = false,
     pipeline: usize = 1,
     in_flight: usize = 0,
+    request_samples: []RequestSample,
+    sample_head: usize = 0,
+    sample_count: usize = 0,
+    pending_request: bool = false,
+    pending_measured: bool = false,
+    pending_start_ns: u64 = 0,
     last_status: u16 = 200,
+    metrics_ptr: ?*metrics.WorkerMetrics = null,
     awaiting_rate: bool = false,
     // 连接级指数退避与超时检测
     reconnect_attempts: u32 = 0,
@@ -71,6 +84,7 @@ pub const Http1Conn = struct {
     last_activity_ns: u64 = 0,
 
     pub fn init(
+        allocator: std.mem.Allocator,
         id: usize,
         target_ip: []const u8,
         port: u16,
@@ -90,13 +104,18 @@ pub const Http1Conn = struct {
             return error.InvalidTargetIp;
         }
 
+        const pipeline_capacity = @max(1, pipeline);
+        const samples = try allocator.alloc(RequestSample, pipeline_capacity);
+        errdefer allocator.free(samples);
         var conn = Http1Conn{
+            .allocator = allocator,
             .id = id,
             .target_addr = addr,
             .bind_ip = bind_ip,
             .is_tls = is_tls,
             .ssl_ctx = ssl_ctx,
-            .pipeline = @max(1, pipeline),
+            .pipeline = pipeline_capacity,
+            .request_samples = samples,
         };
 
         const req_str = try std.fmt.bufPrint(&conn.request_buf, "GET {s} HTTP/1.1\r\nHost: {s}\r\nUser-Agent: zlbench/0.1.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n", .{ path, host_header });
@@ -105,7 +124,14 @@ pub const Http1Conn = struct {
         return conn;
     }
 
+    pub fn deinit(self: *Http1Conn) void {
+        self.cleanup(-1);
+        self.allocator.free(self.request_samples);
+        self.request_samples = &.{};
+    }
+
     pub fn startConnect(self: *Http1Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) anyerror!void {
+        self.metrics_ptr = m;
         // 重连退避门：错误路径先 cleanup 置 .closed 再调本函数，借此识别"重连"并指数退避，防风暴
         if (self.state == .closed) {
             self.reconnect_attempts += 1;
@@ -125,7 +151,7 @@ pub const Http1Conn = struct {
 
         const sock = c.socket(c.AF_INET, c.SOCK_STREAM | c.SOCK_NONBLOCK, 0);
         if (sock < 0) {
-            m.errors_connect += 1;
+            m.recordConnectErrorAt(time.nanoTimestamp());
             self.scheduleReconnect(epoll_fd);
             return;
         }
@@ -167,12 +193,12 @@ pub const Http1Conn = struct {
                     .data = .{ .u64 = @as(u64, @intCast(self.id)) },
                 };
                 if (c.epoll_ctl(epoll_fd, c.EPOLL_CTL_ADD, self.fd, &ev) < 0) {
-                    m.errors_connect += 1;
+                    m.recordConnectErrorAt(time.nanoTimestamp());
                     self.scheduleReconnect(epoll_fd);
                     return;
                 }
             } else {
-                m.errors_connect += 1;
+                m.recordConnectErrorAt(time.nanoTimestamp());
                 self.scheduleReconnect(epoll_fd);
             }
         }
@@ -190,6 +216,7 @@ pub const Http1Conn = struct {
 
     /// 由 Worker 周期调用：超时检测 + 退避到期重试
     pub fn maintain(self: *Http1Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics, now: u64, timeout_ns: u64) void {
+        self.metrics_ptr = m;
         switch (self.state) {
             .backoff => {
                 if (now >= self.next_retry_ns) {
@@ -200,7 +227,7 @@ pub const Http1Conn = struct {
                 const expecting = (self.state == .reading_response and self.in_flight > 0) or
                     self.state == .connecting_tcp or self.state == .tls_handshaking;
                 if (expecting and self.last_activity_ns != 0 and now - self.last_activity_ns > timeout_ns) {
-                    m.errors_timeout += 1;
+                    m.recordTimeoutErrorAt(time.nanoTimestamp());
                     self.scheduleReconnect(epoll_fd);
                 }
             },
@@ -222,7 +249,7 @@ pub const Http1Conn = struct {
                 self.hs_done = true;
                 self.reconnect_attempts = 0; // 握手成功，清零退避计数
                 const now = time.nanoTimestamp();
-                m.recordHandshake(now - self.hs_start_ns);
+                m.recordHandshakeAt(now - self.hs_start_ns, now);
             }
             self.resetForNewRequest(epoll_fd, m);
             try self.driveLoop(epoll_fd, m);
@@ -236,7 +263,7 @@ pub const Http1Conn = struct {
                 self.hs_done = true;
                 self.reconnect_attempts = 0; // 握手成功，清零退避计数
                 const now = time.nanoTimestamp();
-                m.recordHandshake(now - self.hs_start_ns);
+                m.recordHandshakeAt(now - self.hs_start_ns, now);
             }
             self.resetForNewRequest(epoll_fd, m);
             try self.driveLoop(epoll_fd, m);
@@ -253,7 +280,7 @@ pub const Http1Conn = struct {
             _ = c.epoll_ctl(epoll_fd, c.EPOLL_CTL_MOD, self.fd, &ev);
             return false;
         } else {
-            m.errors_connect += 1;
+            m.recordConnectErrorAt(time.nanoTimestamp());
             self.cleanup(epoll_fd);
             try self.startConnect(epoll_fd, m);
             return false;
@@ -273,28 +300,79 @@ pub const Http1Conn = struct {
         self.start_time_ns = time.nanoTimestamp();
     }
 
+    fn beginPendingRequest(self: *Http1Conn, m: *metrics.WorkerMetrics) bool {
+        if (self.pending_request) return true;
+        if (!m.tryAcquireRequest()) return false;
+        if (self.awaiting_rate) {
+            self.awaiting_rate = false;
+            m.awaiting_rate_count -= 1;
+        }
+        self.pending_request = true;
+        self.pending_start_ns = time.nanoTimestamp();
+        self.pending_measured = m.isMeasurementOpenAt(self.pending_start_ns);
+        return true;
+    }
+
+    fn commitPendingRequest(self: *Http1Conn, m: *metrics.WorkerMetrics) void {
+        std.debug.assert(self.pending_request);
+        std.debug.assert(self.sample_count < self.request_samples.len);
+        const now = time.nanoTimestamp();
+        const measured = self.pending_measured and (m.measurement_end_ns == 0 or now < m.measurement_end_ns);
+        const tail = (self.sample_head + self.sample_count) % self.request_samples.len;
+        self.request_samples[tail] = .{
+            .start_ns = self.pending_start_ns,
+            .measured = measured,
+        };
+        self.sample_count += 1;
+        self.in_flight += 1;
+        if (measured) m.requests_sent += 1;
+        self.pending_request = false;
+        self.pending_measured = false;
+        self.pending_start_ns = 0;
+        self.request_sent = 0;
+    }
+
+    fn commitResponseSample(self: *Http1Conn, m: *metrics.WorkerMetrics, status: u16, now: u64) !void {
+        if (self.sample_count == 0) return error.ResponseWithoutRequest;
+        const sample = self.request_samples[self.sample_head];
+        self.sample_head = (self.sample_head + 1) % self.request_samples.len;
+        self.sample_count -= 1;
+        self.in_flight -|= 1;
+        if (!sample.measured) return;
+        const latency_ns = now - sample.start_ns;
+        if (status >= 100 and status <= 599) {
+            m.recordCompletionAt(status, latency_ns, now);
+        } else {
+            m.recordFailureAt(latency_ns, now);
+        }
+    }
+
     /// 迭代驱动连接状态机，支持基于管道（Pipelining）的连续请求调度
     pub fn driveLoop(self: *Http1Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) anyerror!void {
-        while (true) {
+        drive: while (true) {
             switch (self.state) {
                 .sending_request => {
                     while (self.in_flight < self.pipeline) {
-                        if (!m.tryAcquireRequest()) {
+                        if (m.measurement_end_ns != 0 and time.nanoTimestamp() >= m.measurement_end_ns) return;
+                        if (!self.beginPendingRequest(m)) {
                             if (!self.awaiting_rate) {
                                 self.awaiting_rate = true;
                                 m.awaiting_rate_count += 1;
                             }
+                            if (self.in_flight > 0) {
+                                self.state = .reading_response;
+                                var ev = c.epoll_event{
+                                    .events = c.EPOLLIN | c.EPOLLOUT | c.EPOLLERR | c.EPOLLHUP | c.EPOLLET,
+                                    .data = .{ .u64 = @as(u64, @intCast(self.id)) },
+                                };
+                                _ = c.epoll_ctl(epoll_fd, c.EPOLL_CTL_MOD, self.fd, &ev);
+                                continue :drive;
+                            }
                             return;
-                        }
-                        if (self.awaiting_rate) {
-                            self.awaiting_rate = false;
-                            m.awaiting_rate_count -= 1;
                         }
                         const finished = try self.driveSend(epoll_fd, m);
                         if (!finished) return;
-                        self.in_flight += 1;
-                        m.requests_sent += 1;
-                        self.request_sent = 0;
+                        self.commitPendingRequest(m);
                     }
                     self.state = .reading_response;
                     var ev = c.epoll_event{
@@ -308,13 +386,7 @@ pub const Http1Conn = struct {
                     if (!finished) return;
                     // 请求完结，记录指标
                     const now = time.nanoTimestamp();
-                    const lat = now - self.start_time_ns;
-                    m.recordCompletion(self.last_status, lat);
-
-                    if (self.in_flight > 0) {
-                        self.in_flight -= 1;
-                    }
-                    self.start_time_ns = now;
+                    try self.commitResponseSample(m, self.last_status, now);
                     self.body_mode = .headers;
                     self.body_remaining = 0;
                     self.chunk_remaining = 0;
@@ -356,7 +428,7 @@ pub const Http1Conn = struct {
                         _ = c.epoll_ctl(epoll_fd, c.EPOLL_CTL_MOD, self.fd, &ev);
                         return false;
                     }
-                    m.errors_read_write += 1;
+                    m.recordReadWriteErrorAt(time.nanoTimestamp());
                     self.cleanup(epoll_fd);
                     try self.startConnect(epoll_fd, m);
                     return false;
@@ -374,7 +446,7 @@ pub const Http1Conn = struct {
                         _ = c.epoll_ctl(epoll_fd, c.EPOLL_CTL_MOD, self.fd, &ev);
                         return false;
                     }
-                    m.errors_read_write += 1;
+                    m.recordReadWriteErrorAt(time.nanoTimestamp());
                     self.cleanup(epoll_fd);
                     try self.startConnect(epoll_fd, m);
                     return false;
@@ -383,7 +455,7 @@ pub const Http1Conn = struct {
             }
 
             self.request_sent += @intCast(bytes_written);
-            m.bytes_sent += @intCast(bytes_written);
+            m.recordBytesSentAt(@intCast(bytes_written), time.nanoTimestamp());
         }
 
         return true;
@@ -396,7 +468,7 @@ pub const Http1Conn = struct {
 
             if (self.recv_len >= self.recv_buf.len) {
                 // 缓冲区满但仍未完成响应：响应头过大或 body 分帧异常
-                m.errors_read_write += 1;
+                m.recordReadWriteErrorAt(time.nanoTimestamp());
                 self.cleanup(epoll_fd);
                 try self.startConnect(epoll_fd, m);
                 return false;
@@ -432,7 +504,7 @@ pub const Http1Conn = struct {
             }
 
             self.recv_len += @intCast(bytes_read);
-            m.bytes_received += @intCast(bytes_read);
+            m.recordBytesReceivedAt(@intCast(bytes_read), time.nanoTimestamp());
         }
     }
 
@@ -494,10 +566,11 @@ pub const Http1Conn = struct {
 
     /// 从响应头解析状态码，并据此设定 body 分帧模式
     fn parseStatusAndHeaders(self: *Http1Conn, headers: []const u8) void {
-        if (headers.len >= 12 and std.mem.startsWith(u8, headers, "HTTP/1.")) {
-            self.last_status = std.fmt.parseInt(u16, headers[9..12], 10) catch 200;
+        if (headers.len >= 12 and std.mem.startsWith(u8, headers, "HTTP/1.") and headers[8] == ' ' and isAsciiDecimal(headers[9..12])) {
+            self.last_status = std.fmt.parseInt(u16, headers[9..12], 10) catch 0;
+            if (self.last_status < 100 or self.last_status > 599) self.last_status = 0;
         } else {
-            self.last_status = 200;
+            self.last_status = 0;
         }
 
         // Transfer-Encoding: chunked 优先于 Content-Length
@@ -509,11 +582,11 @@ pub const Http1Conn = struct {
             }
         }
         if (findHeaderValue(headers, "content-length")) |cl_val| {
-            if (std.fmt.parseInt(usize, cl_val, 10)) |cl| {
+            if (isAsciiDecimal(cl_val)) if (std.fmt.parseInt(usize, cl_val, 10)) |cl| {
                 self.body_mode = .fixed;
                 self.body_remaining = cl;
                 return;
-            } else |_| {}
+            } else |_| {};
         }
         // 无 CL 也非 chunked：按连接关闭分帧（HTTP/1.0 语义或 keep-alive 异常）
         self.body_mode = .until_close;
@@ -550,6 +623,12 @@ pub const Http1Conn = struct {
             if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
         }
         return false;
+    }
+
+    fn isAsciiDecimal(value: []const u8) bool {
+        if (value.len == 0) return false;
+        for (value) |byte| if (!std.ascii.isDigit(byte)) return false;
+        return true;
     }
 
     /// chunked 传输编码流式解析：消费 recv_buf 前部 chunk，完成后返回 true
@@ -622,12 +701,13 @@ pub const Http1Conn = struct {
     }
 
     pub fn handleEvent(self: *Http1Conn, epoll_fd: c_int, events: u32, m: *metrics.WorkerMetrics) anyerror!void {
+        self.metrics_ptr = m;
         self.last_activity_ns = time.nanoTimestamp();
         if ((events & (c.EPOLLERR | c.EPOLLHUP)) != 0) {
             if (self.state == .connecting_tcp) {
-                m.errors_connect += 1;
+                m.recordConnectErrorAt(time.nanoTimestamp());
             } else {
-                m.errors_read_write += 1;
+                m.recordReadWriteErrorAt(time.nanoTimestamp());
             }
             self.cleanup(epoll_fd);
             try self.startConnect(epoll_fd, m);
@@ -639,7 +719,7 @@ pub const Http1Conn = struct {
                 var err: c_int = 0;
                 var len: c.socklen_t = @sizeOf(c_int);
                 if (c.getsockopt(self.fd, c.SOL_SOCKET, c.SO_ERROR, &err, &len) < 0 or err != 0) {
-                    m.errors_connect += 1;
+                    m.recordConnectErrorAt(time.nanoTimestamp());
                     self.cleanup(epoll_fd);
                     try self.startConnect(epoll_fd, m);
                     return;
@@ -664,6 +744,13 @@ pub const Http1Conn = struct {
     }
 
     pub fn cleanup(self: *Http1Conn, epoll_fd: c_int) void {
+        if (self.metrics_ptr) |m| {
+            const now = time.nanoTimestamp();
+            for (0..self.sample_count) |offset| {
+                const sample = self.request_samples[(self.sample_head + offset) % self.request_samples.len];
+                if (sample.measured) m.recordFailureAt(now - sample.start_ns, now);
+            }
+        }
         if (self.fd >= 0) {
             _ = c.epoll_ctl(epoll_fd, c.EPOLL_CTL_DEL, self.fd, null);
             if (self.ssl) |s| {
@@ -676,6 +763,11 @@ pub const Http1Conn = struct {
         }
         self.state = .closed;
         self.in_flight = 0;
+        self.sample_head = 0;
+        self.sample_count = 0;
+        self.pending_request = false;
+        self.pending_measured = false;
+        self.pending_start_ns = 0;
         self.request_sent = 0;
         self.recv_len = 0;
         self.body_mode = .headers;
@@ -687,7 +779,8 @@ pub const Http1Conn = struct {
 };
 
 test "H1 fixed Content-Length response parsed" {
-    var conn = try Http1Conn.init(0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
+    var conn = try Http1Conn.init(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
+    defer conn.deinit();
     var m: metrics.WorkerMetrics = .{};
     const resp = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
     @memcpy(conn.recv_buf[0..resp.len], resp);
@@ -698,7 +791,8 @@ test "H1 fixed Content-Length response parsed" {
 }
 
 test "H1 large fixed body streamed across reads" {
-    var conn = try Http1Conn.init(0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
+    var conn = try Http1Conn.init(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
+    defer conn.deinit();
     var m: metrics.WorkerMetrics = .{};
     const hdr = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n";
     @memcpy(conn.recv_buf[0..hdr.len], hdr);
@@ -714,7 +808,8 @@ test "H1 large fixed body streamed across reads" {
 }
 
 test "H1 chunked response parsed" {
-    var conn = try Http1Conn.init(0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
+    var conn = try Http1Conn.init(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
+    defer conn.deinit();
     var m: metrics.WorkerMetrics = .{};
     const resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
     @memcpy(conn.recv_buf[0..resp.len], resp);
@@ -724,7 +819,8 @@ test "H1 chunked response parsed" {
 }
 
 test "H1 chunked preserves leftover next response" {
-    var conn = try Http1Conn.init(0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
+    var conn = try Http1Conn.init(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
+    defer conn.deinit();
     var m: metrics.WorkerMetrics = .{};
     const resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\nHTTP/1.1 204";
     @memcpy(conn.recv_buf[0..resp.len], resp);
@@ -735,7 +831,8 @@ test "H1 chunked preserves leftover next response" {
 }
 
 test "H1 case-insensitive Content-Length header" {
-    var conn = try Http1Conn.init(0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
+    var conn = try Http1Conn.init(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
+    defer conn.deinit();
     var m: metrics.WorkerMetrics = .{};
     const resp = "HTTP/1.1 200 OK\r\nCONTENT-LENGTH: 3\r\n\r\nabc";
     @memcpy(conn.recv_buf[0..resp.len], resp);
@@ -745,7 +842,8 @@ test "H1 case-insensitive Content-Length header" {
 }
 
 test "H1 startConnect applies backoff gate on closed state" {
-    var conn = try Http1Conn.init(0, "127.0.0.1", 9, null, false, null, "/", "127.0.0.1", 1);
+    var conn = try Http1Conn.init(std.testing.allocator, 0, "127.0.0.1", 9, null, false, null, "/", "127.0.0.1", 1);
+    defer conn.deinit();
     var m: metrics.WorkerMetrics = .{};
     conn.state = .closed; // 模拟失败后 cleanup 的状态
     conn.reconnect_attempts = 0;
@@ -758,7 +856,8 @@ test "H1 startConnect applies backoff gate on closed state" {
 }
 
 test "H1 backoff grows across consecutive failures" {
-    var conn = try Http1Conn.init(0, "127.0.0.1", 9, null, false, null, "/", "127.0.0.1", 1);
+    var conn = try Http1Conn.init(std.testing.allocator, 0, "127.0.0.1", 9, null, false, null, "/", "127.0.0.1", 1);
+    defer conn.deinit();
     conn.reconnect_attempts = 0;
     conn.scheduleReconnect(0); // epoll_fd 未用（fd=-1，cleanup 为 no-op）
     const t1 = conn.next_retry_ns;
@@ -766,4 +865,80 @@ test "H1 backoff grows across consecutive failures" {
     const t2 = conn.next_retry_ns;
     try std.testing.expect(t2 > t1);
     try std.testing.expectEqual(@as(u32, 2), conn.reconnect_attempts);
+}
+
+test "H1 FIFO keeps warmup and measurement epochs through pipelining" {
+    var conn = try Http1Conn.init(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 3);
+    defer conn.deinit();
+    var m: metrics.WorkerMetrics = .{};
+    conn.metrics_ptr = &m;
+    conn.pending_request = true;
+    conn.pending_start_ns = 100;
+    conn.pending_measured = false;
+    conn.commitPendingRequest(&m);
+    m.measurement_active = true;
+    conn.pending_request = true;
+    conn.pending_start_ns = 200;
+    conn.pending_measured = true;
+    conn.commitPendingRequest(&m);
+    conn.pending_request = true;
+    conn.pending_start_ns = 300;
+    conn.pending_measured = true;
+    conn.commitPendingRequest(&m);
+
+    try std.testing.expectEqual(@as(u64, 2), m.requests_sent);
+    try std.testing.expectEqual(@as(usize, 3), conn.sample_count);
+    try conn.commitResponseSample(&m, 200, 400);
+    try conn.commitResponseSample(&m, 500, 500);
+    try std.testing.expectEqual(@as(u64, 1), m.requests_completed);
+    try std.testing.expectEqual(@as(u64, 1), m.status_5xx);
+    try std.testing.expectEqual(@as(u64, 1), m.latency.count);
+    try std.testing.expectEqual(@as(u64, 0), m.failure_latency.count);
+    try conn.commitResponseSample(&m, 204, 600);
+    try std.testing.expectEqual(@as(u64, 2), m.requests_completed);
+    try std.testing.expectEqual(@as(u64, 2), m.latency.count);
+    try std.testing.expectEqual(@as(usize, 0), conn.sample_count);
+}
+
+test "H1 partial write retry preserves one token and request epoch" {
+    var conn = try Http1Conn.init(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 2);
+    defer conn.deinit();
+    var m: metrics.WorkerMetrics = .{ .measurement_active = true, .rate_limit_per_worker = 1, .rate_tokens = 1 };
+    try std.testing.expect(conn.beginPendingRequest(&m));
+    const tokens_after_first_acquire = m.rate_tokens;
+    conn.request_sent = 7;
+    m.measurement_active = false;
+    try std.testing.expect(conn.beginPendingRequest(&m));
+    try std.testing.expectEqual(tokens_after_first_acquire, m.rate_tokens);
+    try std.testing.expect(conn.pending_measured);
+    conn.commitPendingRequest(&m);
+    try std.testing.expectEqual(@as(u64, 1), m.requests_sent);
+    try std.testing.expectEqual(@as(usize, 1), conn.sample_count);
+    try std.testing.expect(conn.request_samples[conn.sample_head].measured);
+}
+
+test "H1 cleanup fails only sent measurement requests and clears FIFO" {
+    var conn = try Http1Conn.init(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 3);
+    defer conn.deinit();
+    var m: metrics.WorkerMetrics = .{};
+    conn.metrics_ptr = &m;
+    conn.pending_request = true;
+    conn.pending_start_ns = 10;
+    conn.pending_measured = false;
+    conn.commitPendingRequest(&m);
+    conn.pending_request = true;
+    conn.pending_start_ns = 20;
+    conn.pending_measured = true;
+    conn.commitPendingRequest(&m);
+    conn.pending_request = true;
+    conn.pending_start_ns = 30;
+    conn.pending_measured = true;
+    conn.commitPendingRequest(&m);
+
+    conn.cleanup(-1);
+    try std.testing.expectEqual(@as(u64, 2), m.requests_failed);
+    try std.testing.expectEqual(@as(u64, 2), m.failure_latency.count);
+    try std.testing.expectEqual(@as(usize, 0), conn.sample_count);
+    conn.cleanup(-1);
+    try std.testing.expectEqual(@as(u64, 2), m.requests_failed);
 }

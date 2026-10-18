@@ -13,6 +13,9 @@ pub const Worker = struct {
     epoll_fd: c_int,
     config: cli.Config,
     metrics: metrics.WorkerMetrics = .{},
+    progress_completed: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    progress_errors: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    progress_bytes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     http1_conns: ?[]http1.Http1Conn = null,
     http2_conns: ?[]http2.Http2Conn = null,
     http3_conns: ?[]http3.Http3Conn = null,
@@ -37,7 +40,10 @@ pub const Worker = struct {
         if (config.rate_limit > 0) {
             const per_worker = @as(f64, @floatFromInt(config.rate_limit)) / @as(f64, @floatFromInt(config.threads));
             w.metrics.rate_limit_per_worker = per_worker;
-            w.metrics.rate_tokens = per_worker;
+            // Fractional phase credit staggers first dispatches across workers.
+            // It is always below one request, so it cannot send at time zero.
+            w.metrics.rate_tokens = @as(f64, @floatFromInt(config.threads - worker_id - 1)) /
+                @as(f64, @floatFromInt(config.threads));
         }
         // 连接级超时阈值（纳秒）
         w.timeout_ns = @intFromFloat(config.timeout_s * 1_000_000_000.0);
@@ -88,6 +94,7 @@ pub const Worker = struct {
             w.http1_conns = try allocator.alloc(http1.Http1Conn, conns_for_this_worker);
             for (0..conns_for_this_worker) |i| {
                 w.http1_conns.?[i] = try http1.Http1Conn.init(
+                    allocator,
                     i,
                     config.url.host,
                     config.url.port,
@@ -121,7 +128,7 @@ pub const Worker = struct {
         }
         if (self.http1_conns) |conns| {
             for (conns) |*conn| {
-                conn.cleanup(self.epoll_fd);
+                conn.deinit();
             }
             self.allocator.free(conns);
         }
@@ -146,25 +153,31 @@ pub const Worker = struct {
         _ = std.os.linux.sched_setaffinity(0, &cpuset) catch {};
     }
 
-    pub fn run(self: *Worker, stop: *std.atomic.Value(bool)) void {
+    pub fn run(
+        self: *Worker,
+        stop: *std.atomic.Value(bool),
+        measurement_active: *std.atomic.Value(bool),
+        measurement_start_ns: *std.atomic.Value(u64),
+        measurement_end_ns: *std.atomic.Value(u64),
+    ) void {
         self.bindCpuCore();
 
         if (self.http3_conns) |conns| {
             for (conns) |*conn| {
                 conn.startConnect(self.epoll_fd, &self.metrics) catch {
-                    self.metrics.errors_connect += 1;
+                    self.metrics.recordConnectErrorAt(time.nanoTimestamp());
                 };
             }
         } else if (self.http2_conns) |conns| {
             for (conns) |*conn| {
                 conn.startConnect(self.epoll_fd, &self.metrics) catch {
-                    self.metrics.errors_connect += 1;
+                    self.metrics.recordConnectErrorAt(time.nanoTimestamp());
                 };
             }
         } else if (self.http1_conns) |conns| {
             for (conns) |*conn| {
                 conn.startConnect(self.epoll_fd, &self.metrics) catch {
-                    self.metrics.errors_connect += 1;
+                    self.metrics.recordConnectErrorAt(time.nanoTimestamp());
                 };
             }
         }
@@ -173,6 +186,15 @@ pub const Worker = struct {
         var idle_streak: u32 = 0;
 
         while (!stop.load(.acquire)) {
+            if (measurement_active.load(.acquire)) {
+                if (!self.metrics.measurement_active) self.metrics.beginMeasurement(
+                    measurement_start_ns.load(.acquire),
+                    measurement_end_ns.load(.acquire),
+                );
+            } else {
+                self.metrics.measurement_active = false;
+            }
+            if (self.metrics.measurement_active and self.metrics.measurement_end_ns != 0 and time.nanoTimestamp() >= self.metrics.measurement_end_ns) break;
             const rate_limited = self.metrics.rate_limit_per_worker > 0;
             const any_awaiting = self.metrics.awaiting_rate_count > 0;
             const timeout: c_int = blk: {
@@ -185,6 +207,7 @@ pub const Worker = struct {
             if (n < 0) {
                 const err = std.c._errno().*;
                 if (err == c.EINTR) continue;
+                if (self.metrics.isMeasurementOpenAt(time.nanoTimestamp())) self.metrics.recordReadWriteErrorAt(time.nanoTimestamp());
                 break;
             }
 
@@ -195,24 +218,25 @@ pub const Worker = struct {
             }
 
             for (0..@intCast(n)) |i| {
+                if (self.metrics.measurement_end_ns != 0 and time.nanoTimestamp() >= self.metrics.measurement_end_ns) break;
                 const ev = events[i];
                 const conn_id = ev.data.u64;
                 if (self.http3_conns) |conns| {
                     if (conn_id < conns.len) {
                         conns[conn_id].handleEvent(self.epoll_fd, ev.events, &self.metrics) catch {
-                            self.metrics.errors_read_write += 1;
+                            self.metrics.recordReadWriteErrorAt(time.nanoTimestamp());
                         };
                     }
                 } else if (self.http2_conns) |conns| {
                     if (conn_id < conns.len) {
                         conns[conn_id].handleEvent(self.epoll_fd, ev.events, &self.metrics) catch {
-                            self.metrics.errors_read_write += 1;
+                            self.metrics.recordReadWriteErrorAt(time.nanoTimestamp());
                         };
                     }
                 } else if (self.http1_conns) |conns| {
                     if (conn_id < conns.len) {
                         conns[conn_id].handleEvent(self.epoll_fd, ev.events, &self.metrics) catch {
-                            self.metrics.errors_read_write += 1;
+                            self.metrics.recordReadWriteErrorAt(time.nanoTimestamp());
                         };
                     }
                 }
@@ -228,6 +252,51 @@ pub const Worker = struct {
             if (now - self.last_scan_ns >= 100_000_000) {
                 self.last_scan_ns = now;
                 self.maintainConns(now);
+            }
+            self.publishProgress();
+        }
+        if (measurement_active.load(.acquire) and !self.metrics.measurement_active) self.metrics.beginMeasurement(
+            measurement_start_ns.load(.acquire),
+            measurement_end_ns.load(.acquire),
+        );
+        self.abortMeasuredRequestsAtStop();
+        self.publishProgress();
+    }
+
+    fn publishProgress(self: *Worker) void {
+        self.progress_completed.store(self.metrics.requests_completed, .release);
+        self.progress_errors.store(self.metrics.totalErrors(), .release);
+        self.progress_bytes.store(self.metrics.bytes_received, .release);
+    }
+
+    fn abortMeasuredRequestsAtStop(self: *Worker) void {
+        if (self.http1_conns) |conns| {
+            for (conns) |*conn| {
+                for (0..conn.sample_count) |offset| {
+                    const sample = conn.request_samples[(conn.sample_head + offset) % conn.request_samples.len];
+                    if (sample.measured) self.metrics.requests_aborted_at_stop += 1;
+                }
+                conn.in_flight = 0;
+                conn.sample_head = 0;
+                conn.sample_count = 0;
+            }
+        } else if (self.http2_conns) |conns| {
+            for (conns) |*conn| {
+                for (conn.stream_slots) |*slot| {
+                    if (slot.active and slot.measured) self.metrics.requests_aborted_at_stop += 1;
+                    slot.active = false;
+                    slot.measured = false;
+                }
+                conn.active_stream_count = 0;
+            }
+        } else if (self.http3_conns) |conns| {
+            for (conns) |*conn| {
+                for (conn.stream_slots) |*slot| {
+                    if (slot.active and slot.measured) self.metrics.requests_aborted_at_stop += 1;
+                    slot.active = false;
+                    slot.measured = false;
+                }
+                conn.active_stream_count = 0;
             }
         }
     }
@@ -252,3 +321,18 @@ pub const Worker = struct {
         }
     }
 };
+
+test "unexpected epoll exit is reported as a measured generator error" {
+    var w = Worker{
+        .worker_id = 0,
+        .epoll_fd = -1,
+        .config = undefined,
+        .allocator = std.testing.allocator,
+    };
+    var stop = std.atomic.Value(bool).init(false);
+    var measurement_active = std.atomic.Value(bool).init(true);
+    var start_ns = std.atomic.Value(u64).init(1);
+    var end_ns = std.atomic.Value(u64).init(0);
+    w.run(&stop, &measurement_active, &start_ns, &end_ns);
+    try std.testing.expectEqual(@as(u64, 1), w.metrics.errors_read_write);
+}

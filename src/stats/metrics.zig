@@ -101,6 +101,8 @@ pub const LatencyHistogram = struct {
 pub const WorkerMetrics = struct {
     requests_sent: u64 = 0,
     requests_completed: u64 = 0,
+    requests_failed: u64 = 0,
+    requests_aborted_at_stop: u64 = 0,
     status_2xx: u64 = 0,
     status_3xx: u64 = 0,
     status_4xx: u64 = 0,
@@ -110,6 +112,13 @@ pub const WorkerMetrics = struct {
     errors_connect: u64 = 0,
     errors_timeout: u64 = 0,
     errors_read_write: u64 = 0,
+    warmup_errors_connect: u64 = 0,
+    warmup_errors_timeout: u64 = 0,
+    warmup_errors_read_write: u64 = 0,
+    warmup_bytes_received: u64 = 0,
+    warmup_bytes_sent: u64 = 0,
+    warmup_handshake_count: u64 = 0,
+    warmup_handshake_time_ns_sum: u128 = 0,
 
     bytes_received: u64 = 0,
     bytes_sent: u64 = 0,
@@ -118,18 +127,25 @@ pub const WorkerMetrics = struct {
     handshake_count: u64 = 0,
 
     latency: LatencyHistogram = .{},
+    failure_latency: LatencyHistogram = .{},
 
     // 令牌桶限速（Worker 私有，无需锁）。rate_limit_per_worker == 0 表示不限速。
     rate_limit_per_worker: f64 = 0,
     rate_tokens: f64 = 0,
     rate_last_ns: u64 = 0,
+    measurement_active: bool = false,
+    measurement_start_ns: u64 = 0,
+    measurement_end_ns: u64 = 0,
     // 处于"等待令牌"状态的连接数，供 Worker 空闲时主动 retry
     awaiting_rate_count: u64 = 0,
 
     /// 补充令牌桶（按自上次调用以来的墙钟时间线性补充，1s 突发上限）
     pub fn refillRateTokens(self: *WorkerMetrics) void {
+        self.refillRateTokensAt(time.nanoTimestamp());
+    }
+
+    pub fn refillRateTokensAt(self: *WorkerMetrics, now: u64) void {
         if (self.rate_limit_per_worker == 0) return;
-        const now = time.nanoTimestamp();
         if (self.rate_last_ns == 0) {
             self.rate_last_ns = now;
             return;
@@ -137,20 +153,32 @@ pub const WorkerMetrics = struct {
         if (now <= self.rate_last_ns) return;
         const elapsed_s = @as(f64, @floatFromInt(now - self.rate_last_ns)) / 1_000_000_000.0;
         self.rate_tokens += elapsed_s * self.rate_limit_per_worker;
-        const burst = self.rate_limit_per_worker;
+        // One whole request is the smallest useful burst, even when the
+        // aggregate rate divided across workers is fractional.
+        const burst = @max(1.0, self.rate_limit_per_worker);
         if (self.rate_tokens > burst) self.rate_tokens = burst;
         self.rate_last_ns = now;
     }
 
     /// 尝试获取 1 个请求令牌；成功返回 true 并扣减。不限速时恒为 true。
     pub fn tryAcquireRequest(self: *WorkerMetrics) bool {
+        return self.tryAcquireRequestAt(time.nanoTimestamp());
+    }
+
+    pub fn tryAcquireRequestAt(self: *WorkerMetrics, now: u64) bool {
         if (self.rate_limit_per_worker == 0) return true;
-        self.refillRateTokens();
+        self.refillRateTokensAt(now);
         if (self.rate_tokens >= 1.0) {
             self.rate_tokens -= 1.0;
             return true;
         }
         return false;
+    }
+
+    pub fn refundRequestTokens(self: *WorkerMetrics, count: usize) void {
+        if (self.rate_limit_per_worker == 0) return;
+        const burst = @max(1.0, self.rate_limit_per_worker);
+        self.rate_tokens = @min(burst, self.rate_tokens + @as(f64, @floatFromInt(count)));
     }
 
     /// 重置所有度量（用于 warmup 结束后清零再正式计时）。保留限速配置。
@@ -170,8 +198,10 @@ pub const WorkerMetrics = struct {
         self.handshake_time_ns_sum = 0;
         self.handshake_count = 0;
         self.latency = .{};
-        // 给满突发令牌，避免 warmup 后首请求被卡一拍
-        self.rate_tokens = self.rate_limit_per_worker;
+        self.requests_failed = 0;
+        self.requests_aborted_at_stop = 0;
+        self.measurement_active = false;
+        self.rate_tokens = 0;
         self.rate_last_ns = 0;
     }
 
@@ -192,13 +222,81 @@ pub const WorkerMetrics = struct {
         }
     }
 
+    pub fn recordCompletionAt(self: *WorkerMetrics, status: u16, latency_ns: u64, terminal_ns: u64) void {
+        if (self.measurement_end_ns != 0 and terminal_ns >= self.measurement_end_ns) {
+            self.requests_aborted_at_stop += 1;
+            return;
+        }
+        self.recordCompletion(status, latency_ns);
+    }
+
+    pub fn recordFailure(self: *WorkerMetrics, latency_ns: u64) void {
+        self.requests_failed += 1;
+        self.failure_latency.record(latency_ns);
+    }
+
+    pub fn recordFailureAt(self: *WorkerMetrics, latency_ns: u64, terminal_ns: u64) void {
+        if (self.measurement_end_ns != 0 and terminal_ns >= self.measurement_end_ns) {
+            self.requests_aborted_at_stop += 1;
+            return;
+        }
+        self.recordFailure(latency_ns);
+    }
+
     pub fn recordHandshake(self: *WorkerMetrics, handshake_ns: u64) void {
         self.handshake_count += 1;
         self.handshake_time_ns_sum += handshake_ns;
     }
 
+    pub fn isMeasurementOpenAt(self: *const WorkerMetrics, now: u64) bool {
+        return self.measurement_active and now >= self.measurement_start_ns and
+            (self.measurement_end_ns == 0 or now < self.measurement_end_ns);
+    }
+
+    pub fn recordHandshakeAt(self: *WorkerMetrics, handshake_ns: u64, now: u64) void {
+        if (!self.isMeasurementOpenAt(now)) return;
+        self.recordHandshake(handshake_ns);
+    }
+
+    pub fn recordBytesSentAt(self: *WorkerMetrics, bytes: u64, now: u64) void {
+        if (self.isMeasurementOpenAt(now)) self.bytes_sent += bytes;
+    }
+
+    pub fn recordBytesReceivedAt(self: *WorkerMetrics, bytes: u64, now: u64) void {
+        if (self.isMeasurementOpenAt(now)) self.bytes_received += bytes;
+    }
+
+    fn shouldCountWindowEvent(self: *const WorkerMetrics, now: u64) bool {
+        return !self.measurement_active or self.isMeasurementOpenAt(now);
+    }
+
+    pub fn recordConnectErrorAt(self: *WorkerMetrics, now: u64) void {
+        if (self.shouldCountWindowEvent(now)) self.errors_connect += 1;
+    }
+
+    pub fn recordTimeoutErrorAt(self: *WorkerMetrics, now: u64) void {
+        if (self.shouldCountWindowEvent(now)) self.errors_timeout += 1;
+    }
+
+    pub fn recordReadWriteErrorAt(self: *WorkerMetrics, now: u64) void {
+        if (self.shouldCountWindowEvent(now)) self.errors_read_write += 1;
+    }
+
     pub fn totalErrors(self: *const WorkerMetrics) u64 {
         return self.errors_connect + self.errors_timeout + self.errors_read_write;
+    }
+
+    pub fn beginMeasurement(self: *WorkerMetrics, start_ns: u64, end_ns: u64) void {
+        self.warmup_errors_connect = self.errors_connect;
+        self.warmup_errors_timeout = self.errors_timeout;
+        self.warmup_errors_read_write = self.errors_read_write;
+        self.warmup_bytes_received = self.bytes_received;
+        self.warmup_bytes_sent = self.bytes_sent;
+        self.warmup_handshake_count = self.handshake_count;
+        self.warmup_handshake_time_ns_sum = self.handshake_time_ns_sum;
+        self.measurement_start_ns = start_ns;
+        self.measurement_end_ns = end_ns;
+        self.measurement_active = true;
     }
 };
 
@@ -211,6 +309,11 @@ pub const AggregatedMetrics = struct {
 
     requests_sent: u64 = 0,
     requests_completed: u64 = 0,
+    requests_failed: u64 = 0,
+    requests_aborted_at_stop: u64 = 0,
+    requests_inflight: u64 = 0,
+    valid: bool = false,
+    validity_reason: []const u8 = "not_evaluated",
     status_2xx: u64 = 0,
     status_3xx: u64 = 0,
     status_4xx: u64 = 0,
@@ -231,6 +334,7 @@ pub const AggregatedMetrics = struct {
     throughput_mb_s: f64 = 0.0,
 
     latency: LatencyHistogram = .{},
+    failure_latency: LatencyHistogram = .{},
 
     pub fn aggregate(workers: []const WorkerMetrics, duration_s: f64, concurrency: usize, streams: usize) AggregatedMetrics {
         var agg = AggregatedMetrics{
@@ -244,24 +348,33 @@ pub const AggregatedMetrics = struct {
         for (workers) |*w| {
             agg.requests_sent += w.requests_sent;
             agg.requests_completed += w.requests_completed;
+            agg.requests_failed += w.requests_failed;
+            agg.requests_aborted_at_stop += w.requests_aborted_at_stop;
             agg.status_2xx += w.status_2xx;
             agg.status_3xx += w.status_3xx;
             agg.status_4xx += w.status_4xx;
             agg.status_5xx += w.status_5xx;
             agg.status_other += w.status_other;
 
-            agg.errors_connect += w.errors_connect;
-            agg.errors_timeout += w.errors_timeout;
-            agg.errors_read_write += w.errors_read_write;
+            agg.errors_connect += w.errors_connect -| w.warmup_errors_connect;
+            agg.errors_timeout += w.errors_timeout -| w.warmup_errors_timeout;
+            agg.errors_read_write += w.errors_read_write -| w.warmup_errors_read_write;
 
-            agg.bytes_received += w.bytes_received;
-            agg.bytes_sent += w.bytes_sent;
+            agg.bytes_received += w.bytes_received -| w.warmup_bytes_received;
+            agg.bytes_sent += w.bytes_sent -| w.warmup_bytes_sent;
 
-            agg.handshake_count += w.handshake_count;
-            hs_sum += w.handshake_time_ns_sum;
+            agg.handshake_count += w.handshake_count -| w.warmup_handshake_count;
+            hs_sum += w.handshake_time_ns_sum -| w.warmup_handshake_time_ns_sum;
 
             agg.latency.merge(&w.latency);
+            agg.failure_latency.merge(&w.failure_latency);
         }
+
+        const terminal = agg.requests_completed + agg.requests_failed + agg.requests_aborted_at_stop;
+        agg.requests_inflight = if (agg.requests_sent >= terminal) agg.requests_sent - terminal else 0;
+        const status_total = agg.status_2xx + agg.status_3xx + agg.status_4xx + agg.status_5xx + agg.status_other;
+        agg.validity_reason = agg.computeValidityReason(status_total, terminal);
+        agg.valid = std.mem.eql(u8, agg.validity_reason, "valid");
 
         if (duration_s > 0.0) {
             agg.qps = @as(f64, @floatFromInt(agg.requests_completed)) / duration_s;
@@ -273,6 +386,18 @@ pub const AggregatedMetrics = struct {
         }
 
         return agg;
+    }
+
+    fn computeValidityReason(self: *const AggregatedMetrics, status_total: u64, terminal: u64) []const u8 {
+        if (!std.math.isFinite(self.duration_s) or self.duration_s <= 0.0) return "invalid_measurement_window";
+        if (self.requests_sent == 0) return "zero_requests_sent";
+        if (self.requests_completed == 0 or self.status_2xx == 0) return "no_successful_2xx_response";
+        if (self.requests_inflight != 0 or self.requests_sent != terminal) return "request_count_not_conserved";
+        if (self.requests_failed != 0 or self.errors_connect != 0 or self.errors_timeout != 0 or self.errors_read_write != 0) return "request_or_transport_errors";
+        if (status_total != self.requests_completed) return "response_status_count_mismatch";
+        if (self.latency.count != self.requests_completed or self.failure_latency.count != self.requests_failed) return "latency_sample_count_mismatch";
+        if (self.status_3xx != 0 or self.status_4xx != 0 or self.status_5xx != 0 or self.status_other != 0) return "non_2xx_response";
+        return "valid";
     }
 
     /// 终端高保真格式化输出
@@ -287,6 +412,10 @@ pub const AggregatedMetrics = struct {
         std.debug.print("Duration:       {d:.2} s\n", .{self.duration_s});
         std.debug.print("-------------------------------------------------------------------\n", .{});
         std.debug.print("Requests:       {d} total, {d} completed\n", .{ self.requests_sent, self.requests_completed });
+        std.debug.print("Terminal:       failed={d}, aborted_at_stop={d}, inflight={d}, success_2xx={d}\n", .{
+            self.requests_failed, self.requests_aborted_at_stop, self.requests_inflight, self.status_2xx,
+        });
+        std.debug.print("Sample valid:   {s} ({s})\n", .{ if (self.valid) "true" else "false", self.validity_reason });
         std.debug.print("Throughput:     {d:.2} req/sec ({d:.2} MB/s)\n", .{ self.qps, self.throughput_mb_s });
         std.debug.print("Handshake Avg:  {d:.2} ms ({d} handshakes)\n", .{ self.handshake_avg_ms, self.handshake_count });
         std.debug.print("Status Codes:   2xx={d}, 3xx={d}, 4xx={d}, 5xx={d}, other={d}\n", .{
@@ -301,6 +430,15 @@ pub const AggregatedMetrics = struct {
             self.errors_timeout,
             self.errors_read_write,
         });
+        std.debug.print("Failed latency: {d} samples\n", .{self.failure_latency.count});
+        if (self.failure_latency.count > 0) {
+            std.debug.print("  Failed Avg/P50/P99/Max: {d:.3}/{d:.3}/{d:.3}/{d:.3} ms\n", .{
+                @as(f64, @floatFromInt(self.failure_latency.meanNs())) / 1_000_000.0,
+                @as(f64, @floatFromInt(self.failure_latency.percentile(50.0))) / 1_000_000.0,
+                @as(f64, @floatFromInt(self.failure_latency.percentile(99.0))) / 1_000_000.0,
+                @as(f64, @floatFromInt(self.failure_latency.max_ns)) / 1_000_000.0,
+            });
+        }
 
         if (self.requests_completed > 0) {
             const min_ms = @as(f64, @floatFromInt(self.latency.min_ns)) / 1_000_000.0;
@@ -356,6 +494,14 @@ pub const AggregatedMetrics = struct {
             \\  "duration_s": {d:.2},
             \\  "requests_sent": {d},
             \\  "requests_completed": {d},
+            \\  "requests_success": {d},
+            \\  "requests_failed": {d},
+            \\  "requests_aborted_at_stop": {d},
+            \\  "requests_inflight": {d},
+            \\  "valid": {},
+            \\  "validity_reason": "{s}",
+            \\  "latency_samples": {d},
+            \\  "failed_latency_samples": {d},
             \\  "qps": {d:.2},
             \\  "throughput_mb_s": {d:.2},
             \\  "handshake_avg_ms": {d:.2},
@@ -385,6 +531,14 @@ pub const AggregatedMetrics = struct {
             self.duration_s,
             self.requests_sent,
             self.requests_completed,
+            self.status_2xx,
+            self.requests_failed,
+            self.requests_aborted_at_stop,
+            self.requests_inflight,
+            self.valid,
+            self.validity_reason,
+            self.latency.count,
+            self.failure_latency.count,
             self.qps,
             self.throughput_mb_s,
             self.handshake_avg_ms,
@@ -425,4 +579,73 @@ test "LatencyHistogram basic records and percentiles" {
     try std.testing.expect(p50 <= 1_500_000);
     const p90 = hist.percentile(90.0);
     try std.testing.expect(p90 >= 9_000_000);
+}
+
+test "fractional per-worker rate composes to aggregate rate without startup burst" {
+    var workers: [8]WorkerMetrics = undefined;
+    for (&workers) |*worker| worker.* = .{};
+    for (&workers, 0..) |*worker, i| {
+        worker.rate_limit_per_worker = 0.125;
+        worker.rate_tokens = @as(f64, @floatFromInt(7 - i)) / 8.0;
+        worker.rate_last_ns = 1_000_000_000;
+    }
+    var dispatched: u64 = 0;
+    for (&workers) |*worker| try std.testing.expect(!worker.tryAcquireRequestAt(1_000_000_000));
+    for (2..7) |sec| {
+        const now = @as(u64, sec) * 1_000_000_000;
+        for (&workers) |*worker| {
+            if (worker.tryAcquireRequestAt(now)) dispatched += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(u64, 5), dispatched); // R=1/s, W=8, first 5 seconds.
+    for (7..12) |sec| {
+        const now = @as(u64, sec) * 1_000_000_000;
+        for (&workers) |*worker| {
+            if (worker.tryAcquireRequestAt(now)) dispatched += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(u64, 10), dispatched);
+}
+
+test "sample validity rejects transport errors and request failures" {
+    var worker = WorkerMetrics{ .requests_sent = 1, .requests_completed = 1, .status_2xx = 1 };
+    worker.latency.record(1_000_000);
+    try std.testing.expect(AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, 1, 1, 1).valid);
+    worker.errors_connect = 1;
+    try std.testing.expect(!AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, 1, 1, 1).valid);
+    worker.errors_connect = 0;
+    worker.requests_failed = 1;
+    try std.testing.expect(!AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, 1, 1, 1).valid);
+}
+
+test "sample validity rejects nonpositive or nonfinite measurement windows" {
+    const worker = WorkerMetrics{
+        .requests_sent = 1,
+        .requests_completed = 1,
+        .status_2xx = 1,
+        .latency = blk: {
+            var hist = LatencyHistogram{};
+            hist.record(1_000_000);
+            break :blk hist;
+        },
+    };
+    try std.testing.expectEqualStrings("invalid_measurement_window", AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, 0, 1, 1).validity_reason);
+    try std.testing.expectEqualStrings("invalid_measurement_window", AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, std.math.nan(f64), 1, 1).validity_reason);
+}
+
+test "terminals at cutoff are aborted and excluded from response latency" {
+    var worker = WorkerMetrics{
+        .requests_sent = 2,
+        .measurement_active = true,
+        .measurement_start_ns = 10,
+        .measurement_end_ns = 20,
+    };
+    worker.recordCompletionAt(200, 9, 19);
+    worker.recordCompletionAt(200, 10, 20);
+    try std.testing.expectEqual(@as(u64, 1), worker.requests_completed);
+    try std.testing.expectEqual(@as(u64, 1), worker.requests_aborted_at_stop);
+    try std.testing.expectEqual(@as(u64, 1), worker.latency.count);
+    const agg = AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, 1, 1, 1);
+    try std.testing.expect(agg.valid);
+    try std.testing.expectEqual(@as(u64, 0), agg.requests_inflight);
 }

@@ -23,6 +23,166 @@ pub const StreamSlot = struct {
     stream_id: i64 = -1,
     start_ns: u64 = 0,
     active: bool = false,
+    measured: bool = false,
+    recv_offset: u64 = 0,
+    response: H3ResponseParser = .{},
+};
+
+fn prepareStreamSlot(slot: *StreamSlot, stream_id: i64, start_ns: u64, measured: bool, allocator: std.mem.Allocator) void {
+    slot.response.deinit(allocator);
+    slot.* = .{
+        .stream_id = stream_id,
+        .start_ns = start_ns,
+        .active = true,
+        .measured = measured,
+        .recv_offset = 0,
+        .response = .{},
+    };
+}
+
+fn retireStreamSlot(slot: *StreamSlot, allocator: std.mem.Allocator) void {
+    slot.active = false;
+    slot.measured = false;
+    slot.recv_offset = 0;
+    slot.response.deinit(allocator);
+}
+
+fn completeStreamSlot(slot: *StreamSlot, status: u16, now: u64, m: *metrics.WorkerMetrics, allocator: std.mem.Allocator) bool {
+    if (!slot.active) return false;
+    if (slot.measured) {
+        const latency_ns = now - slot.start_ns;
+        if (status == 0) {
+            m.recordFailureAt(latency_ns, now);
+        } else {
+            m.recordCompletionAt(status, latency_ns, now);
+        }
+    }
+    retireStreamSlot(slot, allocator);
+    return true;
+}
+
+pub const H3ResponseParser = struct {
+    const State = enum { frame_type, frame_length, payload };
+    const MAX_HEADER_BLOCK = 16 * 1024;
+
+    state: State = .frame_type,
+    varint: [8]u8 = undefined,
+    varint_have: usize = 0,
+    varint_need: usize = 0,
+    frame_type: u64 = 0,
+    frame_remaining: u64 = 0,
+    header: []u8 = &.{},
+    header_len: usize = 0,
+    final_status: u16 = 0,
+    seen_trailers: bool = false,
+    content_length: ?u64 = null,
+    data_bytes: u64 = 0,
+
+    pub fn feed(self: *H3ResponseParser, bytes: []const u8, fin: bool, allocator: std.mem.Allocator) !?u16 {
+        for (bytes) |byte| {
+            switch (self.state) {
+                .frame_type, .frame_length => {
+                    if (self.varint_have == 0) self.varint_need = @as(usize, 1) << @intCast(byte >> 6);
+                    self.varint[self.varint_have] = byte;
+                    self.varint_have += 1;
+                    if (self.varint_have == self.varint_need) {
+                        const value = decodeQuicVarint(self.varint[0..self.varint_need]);
+                        self.varint_have = 0;
+                        if (self.state == .frame_type) {
+                            self.frame_type = value;
+                            self.state = .frame_length;
+                        } else {
+                            if (self.frame_type == 0x00 and (self.final_status == 0 or self.seen_trailers)) return error.InvalidHttp3DataOrder;
+                            if (self.frame_type == 0x00 and self.final_status == 204) return error.InvalidHttp3DataOrder;
+                            if (self.frame_type == 0x00) {
+                                if (value > std.math.maxInt(u64) - self.data_bytes) return error.ResponseBodyTooLarge;
+                                self.data_bytes += value;
+                            }
+                            self.frame_remaining = value;
+                            self.header_len = 0;
+                            if (self.isForbiddenRequestStreamFrame()) return error.ForbiddenHttp3ControlFrame;
+                            if (value == 0) {
+                                try self.finishFrame(allocator);
+                                self.state = .frame_type;
+                            } else {
+                                self.state = .payload;
+                            }
+                        }
+                    }
+                },
+                .payload => {
+                    if (self.frame_type == 0x01) {
+                        if (self.header_len == MAX_HEADER_BLOCK) return error.HeaderBlockTooLarge;
+                        if (self.header_len == self.header.len) try self.growHeader(allocator);
+                        self.header[self.header_len] = byte;
+                        self.header_len += 1;
+                    }
+                    self.frame_remaining -= 1;
+                    if (self.frame_remaining == 0) {
+                        try self.finishFrame(allocator);
+                        self.state = .frame_type;
+                    }
+                },
+            }
+        }
+        if (!fin) return null;
+        if (self.state != .frame_type or self.varint_have != 0 or self.final_status == 0) return error.IncompleteHttp3Response;
+        if (self.content_length) |expected| {
+            if (expected != self.data_bytes) return error.ContentLengthMismatch;
+        }
+        return self.final_status;
+    }
+
+    fn finishFrame(self: *H3ResponseParser, allocator: std.mem.Allocator) !void {
+        if (self.frame_type == 0x00) return;
+        if (self.frame_type != 0x01) return;
+        if (self.seen_trailers) return error.InvalidHttp3HeadersOrder;
+        const decoded = try qpack.Qpack.decodeResponseHeaders(self.header[0..self.header_len], allocator);
+        const status = decoded.status orelse {
+            if (self.final_status != 0 and decoded.content_length == null) {
+                self.seen_trailers = true;
+                return;
+            }
+            return error.MissingStatus;
+        };
+        if (status >= 100 and status < 200) {
+            if (self.final_status != 0) return error.InvalidHttp3HeadersOrder;
+            if (status == 101) return error.InvalidStatus;
+            if (decoded.content_length != null) return error.InvalidStatus;
+            return;
+        }
+        if (self.final_status != 0) return error.DuplicateFinalHeaders;
+        if (status == 204 and decoded.content_length != null) return error.InvalidStatus;
+        self.final_status = status;
+        self.content_length = decoded.content_length;
+    }
+
+    fn isForbiddenRequestStreamFrame(self: *const H3ResponseParser) bool {
+        return self.frame_type == 0x02 or self.frame_type == 0x03 or self.frame_type == 0x04 or
+            self.frame_type == 0x05 or self.frame_type == 0x06 or self.frame_type == 0x07 or
+            self.frame_type == 0x08 or self.frame_type == 0x09 or self.frame_type == 0x0d;
+    }
+
+    fn growHeader(self: *H3ResponseParser, allocator: std.mem.Allocator) !void {
+        const next_capacity = @min(MAX_HEADER_BLOCK, @max(256, self.header.len * 2));
+        if (next_capacity <= self.header.len) return error.HeaderBlockTooLarge;
+        self.header = if (self.header.len == 0)
+            try allocator.alloc(u8, next_capacity)
+        else
+            try allocator.realloc(self.header, next_capacity);
+    }
+
+    pub fn deinit(self: *H3ResponseParser, allocator: std.mem.Allocator) void {
+        if (self.header.len > 0) allocator.free(self.header);
+        self.header = &.{};
+        self.header_len = 0;
+    }
+
+    fn decodeQuicVarint(bytes: []const u8) u64 {
+        var value: u64 = bytes[0] & 0x3f;
+        for (bytes[1..]) |byte| value = (value << 8) | byte;
+        return value;
+    }
 };
 
 pub const Http3Conn = struct {
@@ -148,7 +308,7 @@ pub const Http3Conn = struct {
 
         const sock = c.socket(c.AF_INET, c.SOCK_DGRAM | c.SOCK_NONBLOCK, 0);
         if (sock < 0) {
-            m.errors_connect += 1;
+            m.recordConnectErrorAt(time.nanoTimestamp());
             self.scheduleReconnect(epoll_fd);
             return;
         }
@@ -175,7 +335,7 @@ pub const Http3Conn = struct {
 
         // UDP connect 绑定对端，提升收发包内核性能并统一通过 write/read 或 send/recv
         if (c.connect(self.fd, @ptrCast(&self.target_addr), @sizeOf(c.sockaddr_in)) < 0) {
-            m.errors_connect += 1;
+            m.recordConnectErrorAt(time.nanoTimestamp());
             self.scheduleReconnect(epoll_fd);
             return;
         }
@@ -186,7 +346,7 @@ pub const Http3Conn = struct {
             .data = .{ .u64 = @as(u64, @intCast(self.id)) },
         };
         if (c.epoll_ctl(epoll_fd, c.EPOLL_CTL_ADD, self.fd, &ev) < 0) {
-            m.errors_connect += 1;
+            m.recordConnectErrorAt(time.nanoTimestamp());
             self.scheduleReconnect(epoll_fd);
             return;
         }
@@ -326,7 +486,7 @@ pub const Http3Conn = struct {
                 1,
                 now,
             );
-            if (nwrite <= 0 or pdatalen == 0) continue;
+            if (nwrite <= 0 or pdatalen <= 0) continue;
             iovs[count].base = &pkt_bufs[count];
             iovs[count].len = @intCast(nwrite);
             msgs[count].hdr.iov = @ptrCast(&iovs[count]);
@@ -340,7 +500,7 @@ pub const Http3Conn = struct {
                 if (self.metrics) |m| {
                     var i: usize = 0;
                     while (i < sent) : (i += 1) {
-                        m.bytes_sent += @intCast(msgs[i].len);
+                        m.recordBytesSentAt(@intCast(msgs[i].len), time.nanoTimestamp());
                     }
                 }
             }
@@ -368,6 +528,7 @@ pub const Http3Conn = struct {
         var batch_count: usize = 0;
 
         for (self.stream_slots) |*slot| {
+            if (m.measurement_end_ns != 0 and time.nanoTimestamp() >= m.measurement_end_ns) break;
             if (!slot.active and self.active_stream_count < self.max_streams) {
                 if (!m.tryAcquireRequest()) {
                     if (!self.awaiting_rate) {
@@ -382,6 +543,7 @@ pub const Http3Conn = struct {
                 }
                 var stream_id: i64 = -1;
                 if (c.ngtcp2_conn_open_bidi_stream(self.conn.?, &stream_id, null) != 0) {
+                    m.refundRequestTokens(1);
                     break;
                 }
 
@@ -405,9 +567,17 @@ pub const Http3Conn = struct {
                     now,
                 );
 
-                if (nwrite <= 0 or pdatalen == 0) {
+                if (nwrite <= 0 or pdatalen <= 0) {
                     // ngtcp2 无法生成包（拥塞控制等）：回滚刚打开的流，避免挂起
                     _ = c.ngtcp2_conn_shutdown_stream(self.conn.?, stream_id, c.NGTCP2_NO_ERROR);
+                    m.refundRequestTokens(1);
+                    break;
+                }
+                if (pdatalen != @as(c.ngtcp2_ssize, @intCast(frame_total_len))) {
+                    // Do not count a partially serialized HEADERS frame as a request.
+                    _ = c.ngtcp2_conn_shutdown_stream(self.conn.?, stream_id, c.NGTCP2_NO_ERROR);
+                    m.refundRequestTokens(1);
+                    m.recordReadWriteErrorAt(time.nanoTimestamp());
                     break;
                 }
 
@@ -442,6 +612,11 @@ pub const Http3Conn = struct {
         msgs: *[16]linux.mmsghdr,
     ) void {
         if (count == 0) return;
+        if (m.measurement_end_ns != 0 and time.nanoTimestamp() >= m.measurement_end_ns) {
+            for (0..count) |i| _ = c.ngtcp2_conn_shutdown_stream(self.conn.?, self.fill_pend_sid[i], c.NGTCP2_NO_ERROR);
+            m.refundRequestTokens(count);
+            return;
+        }
         const sent_raw = linux.sendmmsg(self.fd, msgs, @intCast(count), 0);
         const err = linux.errno(sent_raw);
         var ok: usize = 0;
@@ -453,19 +628,19 @@ pub const Http3Conn = struct {
         // 提交成功发送的流
         var i: usize = 0;
         while (i < ok) : (i += 1) {
+            const sent_at = time.nanoTimestamp();
             if (self.fill_pend_slot[i]) |slot| {
-                slot.stream_id = self.fill_pend_sid[i];
-                slot.start_ns = self.fill_pend_start[i];
-                slot.active = true;
+                prepareStreamSlot(slot, self.fill_pend_sid[i], sent_at, m.isMeasurementOpenAt(sent_at), self.allocator);
                 self.active_stream_count += 1;
-                m.requests_sent += 1;
+                if (slot.measured) m.requests_sent += 1;
             }
-            m.bytes_sent += @intCast(msgs[i].len);
+            m.recordBytesSentAt(@intCast(msgs[i].len), sent_at);
         }
         // 回滚未发送的流：shutdown 以免 ngtcp2 招留挂起流（数据已从流缓冲移出，由后续新流重试）
         while (i < count) : (i += 1) {
             _ = c.ngtcp2_conn_shutdown_stream(self.conn.?, self.fill_pend_sid[i], c.NGTCP2_NO_ERROR);
         }
+        m.refundRequestTokens(count - ok);
     }
 
     pub fn driveSend(self: *Http3Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) anyerror!void {
@@ -505,12 +680,12 @@ pub const Http3Conn = struct {
             const err = linux.errno(sent);
             if (err != .SUCCESS) {
                 if (err == .AGAIN) break;
-                m.errors_read_write += 1;
+                m.recordReadWriteErrorAt(time.nanoTimestamp());
                 break;
             }
 
             for (0..sent) |i| {
-                m.bytes_sent += @intCast(msgs[i].len);
+                m.recordBytesSentAt(@intCast(msgs[i].len), time.nanoTimestamp());
             }
 
             if (sent < count) break;
@@ -537,7 +712,7 @@ pub const Http3Conn = struct {
             const err = linux.errno(nrecvd);
             if (err != .SUCCESS) {
                 if (err == .AGAIN) break;
-                m.errors_read_write += 1;
+                m.recordReadWriteErrorAt(time.nanoTimestamp());
                 break;
             } else if (nrecvd == 0) {
                 break;
@@ -547,7 +722,7 @@ pub const Http3Conn = struct {
             for (0..nrecvd) |i| {
                 const r = msgs[i].len;
                 if (r > 0) {
-                    m.bytes_received += @intCast(r);
+                    m.recordBytesReceivedAt(@intCast(r), now);
                     const rv = c.ngtcp2_conn_read_pkt(
                         self.conn.?,
                         &self.path_info,
@@ -559,9 +734,9 @@ pub const Http3Conn = struct {
                     if (rv < 0) {
                         // QUIC 协议/解密致命错误：拆除并重连，避免连接进入破损态继续发包
                         if (self.state == .handshaking) {
-                            m.errors_connect += 1;
+                            m.recordConnectErrorAt(time.nanoTimestamp());
                         } else {
-                            m.errors_read_write += 1;
+                            m.recordReadWriteErrorAt(time.nanoTimestamp());
                         }
                         self.cleanup(epoll_fd);
                         try self.startConnect(epoll_fd, m);
@@ -611,7 +786,7 @@ pub const Http3Conn = struct {
                 const expecting = self.state == .handshaking or
                     (self.state == .active and self.active_stream_count > 0);
                 if (expecting and self.last_activity_ns != 0 and now - self.last_activity_ns > timeout_ns) {
-                    m.errors_timeout += 1;
+                    m.recordTimeoutErrorAt(time.nanoTimestamp());
                     self.scheduleReconnect(epoll_fd);
                 }
             },
@@ -624,9 +799,9 @@ pub const Http3Conn = struct {
         self.metrics = m;
         if ((events & (c.EPOLLERR | c.EPOLLHUP)) != 0) {
             if (self.state == .handshaking) {
-                m.errors_connect += 1;
+                m.recordConnectErrorAt(time.nanoTimestamp());
             } else {
-                m.errors_read_write += 1;
+                m.recordReadWriteErrorAt(time.nanoTimestamp());
             }
             self.cleanup(epoll_fd);
             try self.startConnect(epoll_fd, m);
@@ -644,23 +819,24 @@ pub const Http3Conn = struct {
         }
     }
 
-    pub fn completeStream(self: *Http3Conn, stream_id: i64, data: []const u8, m: *metrics.WorkerMetrics) void {
+    pub fn completeStream(self: *Http3Conn, stream_id: i64, status: u16, m: *metrics.WorkerMetrics) void {
         if ((stream_id & 0x03) != 0) return;
         const now = time.nanoTimestamp();
         for (self.stream_slots) |*slot| {
             if (slot.active and slot.stream_id == stream_id) {
-                slot.active = false;
-                self.active_stream_count -= 1;
-
-                const lat = now - slot.start_ns;
-                const status = qpack.Qpack.parseStatus(data);
-                m.recordCompletion(status, lat);
+                if (completeStreamSlot(slot, status, now, m, self.allocator)) self.active_stream_count -= 1;
                 return;
             }
         }
     }
 
     pub fn cleanup(self: *Http3Conn, epoll_fd: c_int) void {
+        if (self.metrics) |m| {
+            const now = time.nanoTimestamp();
+            for (self.stream_slots) |*slot| {
+                if (slot.active and slot.measured) m.recordFailureAt(now - slot.start_ns, now);
+            }
+        }
         if (self.fd >= 0) {
             _ = c.epoll_ctl(epoll_fd, c.EPOLL_CTL_DEL, self.fd, null);
             _ = c.close(self.fd);
@@ -676,7 +852,7 @@ pub const Http3Conn = struct {
         self.hs_flight_len = 0;
         self.last_activity_ns = 0;
         for (self.stream_slots) |*slot| {
-            slot.active = false;
+            retireStreamSlot(slot, self.allocator);
         }
     }
 };
@@ -733,6 +909,112 @@ fn clientInitialCallback(conn: ?*c.ngtcp2_conn, user_data: ?*anyopaque) callconv
     if (sub_rv != 0) return c.NGTCP2_ERR_CALLBACK_FAILURE;
 
     return 0;
+}
+
+test "HTTP/3 response parser spans callbacks and requires complete headers" {
+    var parser = H3ResponseParser{};
+    defer parser.deinit(std.testing.allocator);
+    try std.testing.expect((try parser.feed(&[_]u8{ 0x01, 0x03, 0x00 }, false, std.testing.allocator)) == null);
+    try std.testing.expectEqual(@as(?u16, 200), try parser.feed(&[_]u8{ 0x00, 0xd9 }, true, std.testing.allocator));
+
+    var incomplete = H3ResponseParser{};
+    defer incomplete.deinit(std.testing.allocator);
+    try std.testing.expectError(error.IncompleteHttp3Response, incomplete.feed(&[_]u8{ 0x01, 0x03, 0x00 }, true, std.testing.allocator));
+
+    var data_first = H3ResponseParser{};
+    defer data_first.deinit(std.testing.allocator);
+    try std.testing.expectError(error.InvalidHttp3DataOrder, data_first.feed(&[_]u8{ 0x00, 0x01, 0xff }, false, std.testing.allocator));
+
+    var control = H3ResponseParser{};
+    defer control.deinit(std.testing.allocator);
+    try std.testing.expectError(error.ForbiddenHttp3ControlFrame, control.feed(&[_]u8{ 0x04, 0x00 }, true, std.testing.allocator));
+
+    var repeated = H3ResponseParser{};
+    defer repeated.deinit(std.testing.allocator);
+    try std.testing.expectError(error.DuplicateFinalHeaders, repeated.feed(&[_]u8{
+        0x01, 0x03, 0x00, 0x00, 0xd9,
+        0x01, 0x03, 0x00, 0x00, 0xd9,
+    }, true, std.testing.allocator));
+
+    var wrong_content_length = H3ResponseParser{};
+    defer wrong_content_length.deinit(std.testing.allocator);
+    try std.testing.expectError(error.ContentLengthMismatch, wrong_content_length.feed(&[_]u8{
+        0x01, 0x06, 0x00, 0x00, 0xd9, 0x54, 0x01, '3',
+        0x00, 0x01, 'x',
+    }, true, std.testing.allocator));
+
+    var valid_content_length = H3ResponseParser{};
+    defer valid_content_length.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(?u16, 200), try valid_content_length.feed(&[_]u8{
+        0x01, 0x06, 0x00, 0x00, 0xd9, 0x54, 0x01, '3',
+        0x00, 0x03, 'x', 'y', 'z',
+    }, true, std.testing.allocator));
+}
+
+test "HTTP/3 response parser rejects reserved frames and 204 bodies" {
+    for ([_]u8{ 0x02, 0x06, 0x08, 0x09 }) |frame_type| {
+        var parser = H3ResponseParser{};
+        defer parser.deinit(std.testing.allocator);
+        try std.testing.expectError(error.ForbiddenHttp3ControlFrame, parser.feed(&[_]u8{ frame_type, 0x00 }, true, std.testing.allocator));
+    }
+
+    var content_length = H3ResponseParser{};
+    defer content_length.deinit(std.testing.allocator);
+    try std.testing.expectError(error.InvalidStatus, content_length.feed(&[_]u8{
+        0x01, 0x07, 0x00, 0x00, 0xff, 0x01, 0x54, 0x01, '0',
+    }, true, std.testing.allocator));
+
+    var data = H3ResponseParser{};
+    defer data.deinit(std.testing.allocator);
+    try std.testing.expectError(error.InvalidHttp3DataOrder, data.feed(&[_]u8{
+        0x01, 0x04, 0x00, 0x00, 0xff, 0x01,
+        0x00, 0x01, 'x',
+    }, true, std.testing.allocator));
+}
+
+test "HTTP/3 informational headers and trailers cannot change final metadata" {
+    var informational = H3ResponseParser{};
+    defer informational.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(?u16, 200), try informational.feed(&[_]u8{
+        0x01, 0x03, 0x00, 0x00, 0xd8,
+        0x01, 0x03, 0x00, 0x00, 0xd9,
+    }, true, std.testing.allocator));
+
+    var informational_length = H3ResponseParser{};
+    defer informational_length.deinit(std.testing.allocator);
+    try std.testing.expectError(error.InvalidStatus, informational_length.feed(&[_]u8{
+        0x01, 0x06, 0x00, 0x00, 0xd8, 0x54, 0x01, '1',
+    }, true, std.testing.allocator));
+
+    var trailer_length = H3ResponseParser{};
+    defer trailer_length.deinit(std.testing.allocator);
+    try std.testing.expectError(error.MissingStatus, trailer_length.feed(&[_]u8{
+        0x01, 0x03, 0x00, 0x00, 0xd9,
+        0x01, 0x05, 0x00, 0x00, 0x54, 0x01, '0',
+    }, true, std.testing.allocator));
+}
+
+test "HTTP/3 reused stream slot resets response parser and receive offset" {
+    var slot = StreamSlot{};
+    prepareStreamSlot(&slot, 0, 10, true, std.testing.allocator);
+    slot.recv_offset = 123;
+    retireStreamSlot(&slot, std.testing.allocator);
+    prepareStreamSlot(&slot, 4, 20, false, std.testing.allocator);
+    try std.testing.expectEqual(@as(u64, 0), slot.recv_offset);
+    try std.testing.expect(!slot.measured);
+    try std.testing.expectEqual(@as(?u16, 200), try slot.response.feed(&[_]u8{ 0x01, 0x03, 0x00, 0x00, 0xd9 }, true, std.testing.allocator));
+    retireStreamSlot(&slot, std.testing.allocator);
+}
+
+test "HTTP/3 FIN and close duplicate terminal callback counts once" {
+    var slot = StreamSlot{};
+    prepareStreamSlot(&slot, 0, 10, true, std.testing.allocator);
+    var m = metrics.WorkerMetrics{ .measurement_active = true };
+    try std.testing.expect(completeStreamSlot(&slot, 200, 20, &m, std.testing.allocator));
+    try std.testing.expect(!completeStreamSlot(&slot, 0, 21, &m, std.testing.allocator));
+    try std.testing.expectEqual(@as(u64, 1), m.requests_completed);
+    try std.testing.expectEqual(@as(u64, 0), m.requests_failed);
+    try std.testing.expectEqual(@as(u64, 1), m.latency.count);
 }
 
 fn recvCryptoDataCallback(
@@ -804,7 +1086,7 @@ fn recvCryptoDataCallback(
             self.reconnect_attempts = 0; // 握手成功，清零退避计数
             if (self.metrics) |m| {
                 const now = time.nanoTimestamp();
-                m.recordHandshake(now - self.hs_start_ns);
+                m.recordHandshakeAt(now - self.hs_start_ns, now);
             }
         }
 
@@ -825,17 +1107,42 @@ fn recvStreamDataCallback(
     stream_user_data: ?*anyopaque,
 ) callconv(.c) c_int {
     _ = conn;
-    _ = offset;
     _ = stream_user_data;
     if (user_data == null) return 0;
     const self: *Http3Conn = @ptrCast(@alignCast(user_data.?));
 
     // 检查 FIN 标志位
     if ((flags & c.NGTCP2_STREAM_DATA_FLAG_FIN) != 0) {
-        // 请求流完成！
         const slice = if (data != null and datalen > 0) data[0..datalen] else &.{};
         if (self.metrics) |m| {
-            self.completeStream(stream_id, slice, m);
+            for (self.stream_slots) |*slot| {
+                if (!slot.active or slot.stream_id != stream_id) continue;
+                if (offset != slot.recv_offset) {
+                    self.completeStream(stream_id, 0, m);
+                    return 0;
+                }
+                slot.recv_offset += datalen;
+                const status = slot.response.feed(slice, true, self.allocator) catch {
+                    self.completeStream(stream_id, 0, m);
+                    return 0;
+                };
+                self.completeStream(stream_id, status orelse 0, m);
+                return 0;
+            }
+        }
+    } else if (datalen > 0 and data != null) {
+        for (self.stream_slots) |*slot| {
+            if (!slot.active or slot.stream_id != stream_id) continue;
+            if (offset != slot.recv_offset) {
+                if (self.metrics) |m| self.completeStream(stream_id, 0, m);
+                return 0;
+            }
+            slot.recv_offset += datalen;
+            _ = slot.response.feed(data[0..datalen], false, self.allocator) catch {
+                if (self.metrics) |m| self.completeStream(stream_id, 0, m);
+                return 0;
+            };
+            break;
         }
     }
 
@@ -879,7 +1186,7 @@ fn streamCloseCallback(
         const self: *Http3Conn = @ptrCast(@alignCast(ud));
         if ((stream_id & 0x03) == 0) {
             if (self.metrics) |m| {
-                self.completeStream(stream_id, &.{}, m);
+                self.completeStream(stream_id, 0, m);
             }
         }
     }

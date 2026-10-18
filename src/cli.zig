@@ -187,15 +187,15 @@ pub const Config = struct {
             std.debug.print("Error: --streams must be > 0\n", .{});
             return error.InvalidArgument;
         }
-        if (config.duration_s <= 0.0) {
+        if (!std.math.isFinite(config.duration_s) or config.duration_s <= 0.0) {
             std.debug.print("Error: --duration must be > 0\n", .{});
             return error.InvalidArgument;
         }
-        if (config.warmup_s < 0.0) {
+        if (!std.math.isFinite(config.warmup_s) or config.warmup_s < 0.0) {
             std.debug.print("Error: --warmup must be >= 0\n", .{});
             return error.InvalidArgument;
         }
-        if (config.timeout_s <= 0.0) {
+        if (!std.math.isFinite(config.timeout_s) or config.timeout_s <= 0.0) {
             std.debug.print("Error: --timeout must be > 0\n", .{});
             return error.InvalidArgument;
         }
@@ -307,6 +307,11 @@ test "Config rejects zero connections" {
 
 test "Config rejects zero duration" {
     const args = [_][]const u8{ "zlbench", "-d", "0s", "http://127.0.0.1/" };
+    try std.testing.expectError(error.InvalidArgument, Config.parseArgs(std.testing.allocator, &args));
+}
+
+test "Config rejects nonfinite duration" {
+    const args = [_][]const u8{ "zlbench", "-d", "nan", "http://127.0.0.1/" };
     try std.testing.expectError(error.InvalidArgument, Config.parseArgs(std.testing.allocator, &args));
 }
 
