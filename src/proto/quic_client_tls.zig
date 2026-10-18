@@ -32,6 +32,8 @@ pub const QuicClientTls = struct {
     s_hs_traffic: [32]u8 = undefined,
     c_finished_key: [32]u8 = undefined,
     master_secret: [32]u8 = undefined,
+    c_ap_traffic: [32]u8 = undefined,
+    s_ap_traffic: [32]u8 = undefined,
 
     hs_tx: QuicKeySet = .{},
     hs_rx: QuicKeySet = .{},
@@ -329,16 +331,16 @@ pub const QuicClientTls = struct {
                 self.master_secret = HkdfSha256.extract(&derived_hs, &self.zero_32);
 
                 // 派生 1-RTT 应用流量密钥 (Client: tx = c_ap, rx = s_ap)
-                const c_ap_traffic = tls.hkdfExpandLabel(HkdfSha256, self.master_secret, "c ap traffic", &digest_after_sf, 32);
-                const s_ap_traffic = tls.hkdfExpandLabel(HkdfSha256, self.master_secret, "s ap traffic", &digest_after_sf, 32);
+                self.c_ap_traffic = tls.hkdfExpandLabel(HkdfSha256, self.master_secret, "c ap traffic", &digest_after_sf, 32);
+                self.s_ap_traffic = tls.hkdfExpandLabel(HkdfSha256, self.master_secret, "s ap traffic", &digest_after_sf, 32);
 
-                self.app_tx.key = tls.hkdfExpandLabel(HkdfSha256, c_ap_traffic, "quic key", &.{}, 16);
-                self.app_tx.iv = tls.hkdfExpandLabel(HkdfSha256, c_ap_traffic, "quic iv", &.{}, 12);
-                self.app_tx.hp = tls.hkdfExpandLabel(HkdfSha256, c_ap_traffic, "quic hp", &.{}, 16);
+                self.app_tx.key = tls.hkdfExpandLabel(HkdfSha256, self.c_ap_traffic, "quic key", &.{}, 16);
+                self.app_tx.iv = tls.hkdfExpandLabel(HkdfSha256, self.c_ap_traffic, "quic iv", &.{}, 12);
+                self.app_tx.hp = tls.hkdfExpandLabel(HkdfSha256, self.c_ap_traffic, "quic hp", &.{}, 16);
 
-                self.app_rx.key = tls.hkdfExpandLabel(HkdfSha256, s_ap_traffic, "quic key", &.{}, 16);
-                self.app_rx.iv = tls.hkdfExpandLabel(HkdfSha256, s_ap_traffic, "quic iv", &.{}, 12);
-                self.app_rx.hp = tls.hkdfExpandLabel(HkdfSha256, s_ap_traffic, "quic hp", &.{}, 16);
+                self.app_rx.key = tls.hkdfExpandLabel(HkdfSha256, self.s_ap_traffic, "quic key", &.{}, 16);
+                self.app_rx.iv = tls.hkdfExpandLabel(HkdfSha256, self.s_ap_traffic, "quic iv", &.{}, 12);
+                self.app_rx.hp = tls.hkdfExpandLabel(HkdfSha256, self.s_ap_traffic, "quic hp", &.{}, 16);
 
                 // 构造 Client Finished 消息 (Type 0x14, Len 32, HMAC)
                 self.client_finished_buf[0] = 0x14;

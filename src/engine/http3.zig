@@ -748,6 +748,19 @@ pub const Http3Conn = struct {
             if (nrecvd < BATCH_SIZE) break;
         }
 
+        // 如果握手完成，将状态提升为 .active
+        if (self.state == .handshaking and c.ngtcp2_conn_get_handshake_completed(self.conn.?) != 0) {
+            self.state = .active;
+            if (!self.hs_done) {
+                self.hs_done = true;
+                self.reconnect_attempts = 0; // 握手成功，清零退避计数
+                if (self.metrics) |m_val| {
+                    const now_hs = time.nanoTimestamp();
+                    m_val.recordHandshakeAt(now_hs - self.hs_start_ns, now_hs);
+                }
+            }
+        }
+
         // 尝试发送握手响应或数据包
         try self.driveSend(epoll_fd, m);
 
@@ -1073,22 +1086,14 @@ fn recvCryptoDataCallback(
         const tx_aead = ngtcp2_crypto.createAeadCtx(self.crypto_prov.provider(), &self.tls.app_tx.key, true) orelse return c.NGTCP2_ERR_CRYPTO;
         const tx_hp = ngtcp2_crypto.createHpCtx(self.crypto_prov.provider(), &self.tls.app_tx.hp) orelse return c.NGTCP2_ERR_CRYPTO;
 
-        if (c.ngtcp2_conn_install_rx_key(conn.?, &self.tls.app_rx.key, self.tls.app_rx.key.len, &rx_aead, &self.tls.app_rx.iv, self.tls.app_rx.iv.len, &rx_hp) != 0) return c.NGTCP2_ERR_CRYPTO;
-        if (c.ngtcp2_conn_install_tx_key(conn.?, &self.tls.app_tx.key, self.tls.app_tx.key.len, &tx_aead, &self.tls.app_tx.iv, self.tls.app_tx.iv.len, &tx_hp) != 0) return c.NGTCP2_ERR_CRYPTO;
+        if (c.ngtcp2_conn_install_rx_key(conn.?, &self.tls.s_ap_traffic, self.tls.s_ap_traffic.len, &rx_aead, &self.tls.app_rx.iv, self.tls.app_rx.iv.len, &rx_hp) != 0) return c.NGTCP2_ERR_CRYPTO;
+        if (c.ngtcp2_conn_install_tx_key(conn.?, &self.tls.c_ap_traffic, self.tls.c_ap_traffic.len, &tx_aead, &self.tls.app_tx.iv, self.tls.app_tx.iv.len, &tx_hp) != 0) return c.NGTCP2_ERR_CRYPTO;
 
         // 提交 Client Finished 握手消息
         if (c.ngtcp2_conn_submit_crypto_data(conn.?, c.NGTCP2_CRYPTO_LEVEL_HANDSHAKE, client_fin.ptr, client_fin.len) != 0) return c.NGTCP2_ERR_CRYPTO;
 
+        // 通知 ngtcp2 TLS 握手消息已提交
         c.ngtcp2_conn_handshake_completed(conn.?);
-        self.state = .active;
-        if (!self.hs_done) {
-            self.hs_done = true;
-            self.reconnect_attempts = 0; // 握手成功，清零退避计数
-            if (self.metrics) |m| {
-                const now = time.nanoTimestamp();
-                m.recordHandshakeAt(now - self.hs_start_ns, now);
-            }
-        }
 
         return 0;
     }
