@@ -24,6 +24,29 @@ pub const Worker = struct {
     timeout_ns: u64 = 0,
     last_scan_ns: u64 = 0,
 
+    pub fn selectBindIp(bip_opt: ?[]const u8, index: usize) ?[]const u8 {
+        const bip = bip_opt orelse return null;
+        if (std.mem.indexOfScalar(u8, bip, ',') == null) return bip;
+        var iter = std.mem.splitScalar(u8, bip, ',');
+        var count: usize = 0;
+        while (iter.next()) |item| {
+            const trimmed = std.mem.trim(u8, item, " \t\r\n");
+            if (trimmed.len > 0) count += 1;
+        }
+        if (count == 0) return bip;
+        const target_idx = index % count;
+        iter = std.mem.splitScalar(u8, bip, ',');
+        var cur: usize = 0;
+        while (iter.next()) |item| {
+            const trimmed = std.mem.trim(u8, item, " \t\r\n");
+            if (trimmed.len > 0) {
+                if (cur == target_idx) return trimmed;
+                cur += 1;
+            }
+        }
+        return bip;
+    }
+
     pub fn init(allocator: std.mem.Allocator, worker_id: usize, conns_for_this_worker: usize, config: cli.Config) !*Worker {
         const ep_fd = c.epoll_create1(0);
         if (ep_fd < 0) return error.EpollCreateFailed;
@@ -64,46 +87,58 @@ pub const Worker = struct {
         if (config.proto == .h3) {
             w.http3_conns = try allocator.alloc(http3.Http3Conn, conns_for_this_worker);
             for (0..conns_for_this_worker) |i| {
+                const conn_bind_ip = selectBindIp(config.bind_ip, worker_id * conns_for_this_worker + i);
                 w.http3_conns.?[i] = try http3.Http3Conn.init(
                     allocator,
                     i,
                     config.url.host,
                     config.url.port,
-                    config.bind_ip,
+                    conn_bind_ip,
                     config.url.path,
                     config.url.host,
                     config.streams,
+                    config.method,
+                    config.headers,
+                    config.data,
                 );
             }
         } else if (config.proto == .h2) {
             w.http2_conns = try allocator.alloc(http2.Http2Conn, conns_for_this_worker);
             for (0..conns_for_this_worker) |i| {
+                const conn_bind_ip = selectBindIp(config.bind_ip, worker_id * conns_for_this_worker + i);
                 w.http2_conns.?[i] = try http2.Http2Conn.init(
                     allocator,
                     i,
                     config.url.host,
                     config.url.port,
-                    config.bind_ip,
+                    conn_bind_ip,
                     w.ssl_ctx,
                     config.url.path,
                     config.url.host,
                     config.streams,
+                    config.method,
+                    config.headers,
+                    config.data,
                 );
             }
         } else {
             w.http1_conns = try allocator.alloc(http1.Http1Conn, conns_for_this_worker);
             for (0..conns_for_this_worker) |i| {
+                const conn_bind_ip = selectBindIp(config.bind_ip, worker_id * conns_for_this_worker + i);
                 w.http1_conns.?[i] = try http1.Http1Conn.init(
                     allocator,
                     i,
                     config.url.host,
                     config.url.port,
-                    config.bind_ip,
+                    conn_bind_ip,
                     config.url.is_tls,
                     w.ssl_ctx,
                     config.url.path,
                     config.url.host,
                     config.pipeline,
+                    config.method,
+                    config.headers,
+                    config.data,
                 );
             }
         }
@@ -142,7 +177,7 @@ pub const Worker = struct {
     pub fn bindCpuCore(self: *Worker) void {
         const cpu_count = std.Thread.getCpuCount() catch 1;
         if (cpu_count <= 1) return;
-        const target_cpu = self.worker_id % cpu_count;
+        const target_cpu = (self.worker_id + self.config.cpu_offset) % cpu_count;
 
         var cpuset: std.os.linux.cpu_set_t = std.mem.zeroes(std.os.linux.cpu_set_t);
         const bits_per_word = @sizeOf(usize) * 8;
@@ -198,8 +233,12 @@ pub const Worker = struct {
             const rate_limited = self.metrics.rate_limit_per_worker > 0;
             const any_awaiting = self.metrics.awaiting_rate_count > 0;
             const timeout: c_int = blk: {
-                if (self.http3_conns != null) break :blk 1;
                 if (rate_limited and any_awaiting) break :blk 1;
+                if (self.http3_conns != null) {
+                    if (idle_streak > 10) break :blk 10;
+                    if (idle_streak > 2) break :blk 5;
+                    break :blk 1;
+                }
                 if (idle_streak > 5) break :blk 50;
                 break :blk 10;
             };
@@ -250,15 +289,20 @@ pub const Worker = struct {
 
             // H3 状态驱动：ET 模式下 UDP 的 EPOLLOUT 不会重复触发，
             // 当处于 active 且在途流数未达到上限时，主动补充新流；
-            // 无论在途流数多少，均调用 driveSend 驱动定时器到期、丢包重传及 ACK 发送；
+            // 无论在途流数多少，当有流容量或定时器到期时调用 driveSend；
             // 握手阶段继续重试 driveSend 驱动握手完成
             if (self.http3_conns) |conns| {
+                const now_h3 = time.nanoTimestamp();
                 for (conns) |*conn| {
                     if (conn.state == .active) {
-                        if (conn.active_stream_count < conn.max_streams) {
+                        const has_capacity = conn.active_stream_count < conn.max_streams;
+                        const timer_expired = conn.isExpiryDue(now_h3);
+                        if (has_capacity) {
                             conn.fillStreams(&self.metrics);
                         }
-                        conn.driveSend(self.epoll_fd, &self.metrics) catch {};
+                        if (has_capacity or timer_expired) {
+                            conn.driveSend(self.epoll_fd, &self.metrics) catch {};
+                        }
                     } else if (conn.state == .handshaking) {
                         conn.driveSend(self.epoll_fd, &self.metrics) catch {};
                     }
@@ -353,4 +397,18 @@ test "unexpected epoll exit is reported as a measured generator error" {
     var end_ns = std.atomic.Value(u64).init(0);
     w.run(&stop, &measurement_active, &start_ns, &end_ns);
     try std.testing.expectEqual(@as(u64, 1), w.metrics.errors_read_write);
+}
+
+test "selectBindIp single ip and multi-ip list round robin" {
+    // 单 IP
+    try std.testing.expectEqualStrings("10.0.0.1", Worker.selectBindIp("10.0.0.1", 0).?);
+    try std.testing.expectEqualStrings("10.0.0.1", Worker.selectBindIp("10.0.0.1", 5).?);
+
+    // 多 IP 列表
+    const ip_list = "192.168.1.10, 192.168.1.11, 192.168.1.12";
+    try std.testing.expectEqualStrings("192.168.1.10", Worker.selectBindIp(ip_list, 0).?);
+    try std.testing.expectEqualStrings("192.168.1.11", Worker.selectBindIp(ip_list, 1).?);
+    try std.testing.expectEqualStrings("192.168.1.12", Worker.selectBindIp(ip_list, 2).?);
+    try std.testing.expectEqualStrings("192.168.1.10", Worker.selectBindIp(ip_list, 3).?);
+    try std.testing.expectEqualStrings("192.168.1.11", Worker.selectBindIp(ip_list, 4).?);
 }

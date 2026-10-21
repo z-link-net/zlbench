@@ -11,12 +11,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const args = try init.args.toSlice(allocator);
     defer allocator.free(args);
 
-    const config = cli.Config.parseArgs(allocator, args) catch |err| {
+    var config = cli.Config.parseArgs(allocator, args) catch |err| {
         if (err == error.MissingUrl or err == error.InvalidArgument or err == error.InvalidProtocol) {
             std.process.exit(1);
         }
         return err;
     };
+    defer config.deinit(allocator);
     var effective_config = config;
     effective_config.threads = @min(config.threads, config.connections);
 

@@ -20,16 +20,18 @@ pub const Http2State = enum {
 pub const StreamSlot = struct {
     stream_id: u32 = 0,
     start_ns: u64 = 0,
+    sched_ns: u64 = 0,
     active: bool = false,
     last_status: u16 = 0,
     measured: bool = false,
     wu_pending: u64 = 0, // 该流已消费但尚未回 WINDOW_UPDATE 的 DATA 字节
 };
 
-fn prepareRequestSlotAt(slot: *StreamSlot, stream_id: u32, dispatch_ns: u64, m: *metrics.WorkerMetrics) bool {
+fn prepareRequestSlotAt(slot: *StreamSlot, stream_id: u32, dispatch_ns: u64, sched_ns: u64, m: *metrics.WorkerMetrics) bool {
     if (m.measurement_end_ns != 0 and dispatch_ns >= m.measurement_end_ns) return false;
     slot.stream_id = stream_id;
     slot.start_ns = dispatch_ns;
+    slot.sched_ns = sched_ns;
     slot.measured = m.isMeasurementOpenAt(dispatch_ns);
     slot.active = true;
     return true;
@@ -55,8 +57,9 @@ pub const Http2Conn = struct {
     awaiting_rate: bool = false,
 
     // 缓冲区
-    hpack_req_buf: [256]u8 = undefined,
+    hpack_req_buf: [2048]u8 = undefined,
     hpack_req_len: usize = 0,
+    data: ?[]const u8 = null,
 
     send_buf: [32768]u8 = undefined,
     send_len: usize = 0,
@@ -93,6 +96,9 @@ pub const Http2Conn = struct {
         path: []const u8,
         host: []const u8,
         max_streams: usize,
+        method: []const u8,
+        headers: []const []const u8,
+        data: ?[]const u8,
     ) !Http2Conn {
         var addr: c.sockaddr_in = std.mem.zeroes(c.sockaddr_in);
         addr.sin_family = c.AF_INET;
@@ -113,16 +119,40 @@ pub const Http2Conn = struct {
             .max_streams = @max(1, max_streams),
             .stream_slots = try allocator.alloc(StreamSlot, @max(1, max_streams)),
             .allocator = allocator,
+            .data = data,
         };
 
         for (conn.stream_slots) |*s| {
             s.* = .{};
         }
 
-        // 预生成标准 GET 请求的 HPACK 头块 (兼容 TLS 与明文 h2c)
-        conn.hpack_req_len = try hpack.Hpack.encodeGetRequest(&conn.hpack_req_buf, host, path, ssl_ctx != null);
+        // 预生成标准请求的 HPACK 头块 (兼容 TLS 与明文 h2c)
+        const data_len = if (data) |d| d.len else 0;
+        conn.hpack_req_len = try hpack.Hpack.encodeRequest(
+            &conn.hpack_req_buf,
+            method,
+            host,
+            path,
+            ssl_ctx != null,
+            headers,
+            data_len,
+        );
 
         return conn;
+    }
+
+    pub fn initDefault(
+        allocator: std.mem.Allocator,
+        id: usize,
+        target_ip: []const u8,
+        port: u16,
+        bind_ip: ?[]const u8,
+        ssl_ctx: ?*c.SSL_CTX,
+        path: []const u8,
+        host: []const u8,
+        max_streams: usize,
+    ) !Http2Conn {
+        return init(allocator, id, target_ip, port, bind_ip, ssl_ctx, path, host, max_streams, "GET", &.{}, null);
     }
 
     pub fn deinit(self: *Http2Conn) void {
@@ -323,8 +353,13 @@ pub const Http2Conn = struct {
     fn fillStreams(self: *Http2Conn, m: *metrics.WorkerMetrics) void {
         for (self.stream_slots) |*slot| {
             if (!slot.active and self.active_stream_count < self.max_streams) {
+                // Stream ID limit (RFC 7540 §5.1.1): client stream IDs cannot exceed 2^31 - 1
+                if (self.next_stream_id >= 0x7FFF_FF00) break;
+                const data_payload = self.data orelse &.{};
+                const has_data = data_payload.len > 0;
+                const needed_send = 9 + self.hpack_req_len + (if (has_data) (9 + data_payload.len) else 0);
                 // Check queue capacity before consuming a request token.
-                if (self.send_len + 9 + self.hpack_req_len > self.send_buf.len) break;
+                if (self.send_len + needed_send > self.send_buf.len) break;
                 if (!m.tryAcquireRequest()) {
                     if (!self.awaiting_rate) {
                         self.awaiting_rate = true;
@@ -339,8 +374,9 @@ pub const Http2Conn = struct {
                 // Stamp each request at its own dispatch boundary. A slow previous
                 // slot must not give later slots a pre-cutoff timestamp.
                 const dispatch_ns = time.nanoTimestamp();
+                const sched_ns = m.last_acquired_sched_ns;
                 const stream_id = self.next_stream_id;
-                if (!prepareRequestSlotAt(slot, stream_id, dispatch_ns, m)) {
+                if (!prepareRequestSlotAt(slot, stream_id, dispatch_ns, sched_ns, m)) {
                     m.refundRequestTokens(1);
                     break;
                 }
@@ -357,8 +393,8 @@ pub const Http2Conn = struct {
                 self.send_buf[self.send_len + 2] = @intCast(payload_len & 0xFF);
                 // Type: 0x01 (HEADERS)
                 self.send_buf[self.send_len + 3] = 0x01;
-                // Flags: END_STREAM (0x01) | END_HEADERS (0x04) = 0x05
-                self.send_buf[self.send_len + 4] = 0x05;
+                // Flags: 若有 body 仅置 END_HEADERS (0x04)；无 body 时置 END_STREAM | END_HEADERS (0x05)
+                self.send_buf[self.send_len + 4] = if (has_data) 0x04 else 0x05;
                 // Stream ID (31b)
                 self.send_buf[self.send_len + 5] = @intCast((stream_id >> 24) & 0x7F);
                 self.send_buf[self.send_len + 6] = @intCast((stream_id >> 16) & 0xFF);
@@ -368,6 +404,22 @@ pub const Http2Conn = struct {
                 // Payload
                 @memcpy(self.send_buf[self.send_len + 9 .. self.send_len + 9 + self.hpack_req_len], self.hpack_req_buf[0..self.hpack_req_len]);
                 self.send_len += 9 + self.hpack_req_len;
+
+                // 若包含请求体，紧随其后发送包含 END_STREAM 的 DATA 帧
+                if (has_data) {
+                    const d_len = @as(u24, @intCast(data_payload.len));
+                    self.send_buf[self.send_len + 0] = @intCast((d_len >> 16) & 0xFF);
+                    self.send_buf[self.send_len + 1] = @intCast((d_len >> 8) & 0xFF);
+                    self.send_buf[self.send_len + 2] = @intCast(d_len & 0xFF);
+                    self.send_buf[self.send_len + 3] = 0x00; // DATA
+                    self.send_buf[self.send_len + 4] = 0x01; // END_STREAM
+                    self.send_buf[self.send_len + 5] = @intCast((stream_id >> 24) & 0x7F);
+                    self.send_buf[self.send_len + 6] = @intCast((stream_id >> 16) & 0xFF);
+                    self.send_buf[self.send_len + 7] = @intCast((stream_id >> 8) & 0xFF);
+                    self.send_buf[self.send_len + 8] = @intCast(stream_id & 0xFF);
+                    @memcpy(self.send_buf[self.send_len + 9 .. self.send_len + 9 + data_payload.len], data_payload);
+                    self.send_len += 9 + data_payload.len;
+                }
             }
         }
     }
@@ -393,6 +445,13 @@ pub const Http2Conn = struct {
                     self.fillStreams(m);
                     // 5. 发送本轮新排队的 WU / HEADERS
                     const flushed2 = try self.flushSend(epoll_fd, m);
+
+                    // 6. 若 Stream ID 耗尽且在途流已排空，优雅重连 (RFC 7540 §5.1.1)
+                    if (self.next_stream_id >= 0x7FFF_FF00 and self.active_stream_count == 0) {
+                        self.cleanup(epoll_fd);
+                        try self.startConnect(epoll_fd, m);
+                        return;
+                    }
 
                     if (!flushed or !read_active or !flushed2) {
                         // 注册 epoll 事件驱动
@@ -509,8 +568,21 @@ pub const Http2Conn = struct {
             // 处理各类型帧
             switch (frame_type) {
                 0x04 => {
-                    // SETTINGS 帧: 若非 ACK 则回复 SETTINGS ACK
+                    // SETTINGS 帧: 若非 ACK 则解析服务端参数并回复 SETTINGS ACK
                     if ((flags & 0x01) == 0) {
+                        var p_idx: usize = 0;
+                        while (p_idx + 6 <= payload.len) : (p_idx += 6) {
+                            const id = (@as(u16, payload[p_idx]) << 8) | @as(u16, payload[p_idx + 1]);
+                            const val = (@as(u32, payload[p_idx + 2]) << 24) |
+                                (@as(u32, payload[p_idx + 3]) << 16) |
+                                (@as(u32, payload[p_idx + 4]) << 8) |
+                                @as(u32, payload[p_idx + 5]);
+                            if (id == 0x03) { // SETTINGS_MAX_CONCURRENT_STREAMS
+                                if (val > 0) {
+                                    self.max_streams = @min(self.max_streams, @as(usize, @intCast(val)));
+                                }
+                            }
+                        }
                         // 写入 9B SETTINGS ACK
                         if (self.send_len + 9 <= self.send_buf.len) {
                             const ack = [_]u8{ 0x00, 0x00, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00 };
@@ -642,15 +714,16 @@ pub const Http2Conn = struct {
                 self.active_stream_count -= 1;
 
                 const lat = now - slot.start_ns;
+                const lat_co = if (slot.sched_ns > 0 and now >= slot.sched_ns) now - slot.sched_ns else lat;
                 // 优先用 HEADERS 解析的状态码；缺失则回退到 payload 探测
                 const status = if (slot.last_status != 0) slot.last_status else hpack.Hpack.parseStatus(payload);
                 slot.last_status = 0;
                 slot.wu_pending = 0; // 流关闭，无需再扩该流窗口
                 if (slot.measured) {
                     if (status == 0) {
-                        m.recordFailureAt(lat, now);
+                        m.recordFailureAtWithCo(lat, lat_co, now);
                     } else {
-                        m.recordCompletionAt(status, lat, now);
+                        m.recordCompletionAtWithCo(status, lat, lat_co, now);
                     }
                 }
                 slot.measured = false;
@@ -786,7 +859,7 @@ pub const Http2Conn = struct {
 };
 
 test "H2 WINDOW_UPDATE queued at threshold" {
-    var conn = try Http2Conn.init(std.testing.allocator, 0, "127.0.0.1", 80, null, null, "/", "127.0.0.1", 1);
+    var conn = try Http2Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, null, "/", "127.0.0.1", 1);
     defer conn.deinit();
     conn.stream_slots[0].active = true;
     conn.stream_slots[0].stream_id = 1;
@@ -809,7 +882,7 @@ test "H2 WINDOW_UPDATE queued at threshold" {
 }
 
 test "H2 WINDOW_UPDATE below threshold not sent" {
-    var conn = try Http2Conn.init(std.testing.allocator, 0, "127.0.0.1", 80, null, null, "/", "127.0.0.1", 1);
+    var conn = try Http2Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, null, "/", "127.0.0.1", 1);
     defer conn.deinit();
     conn.send_len = 0;
     conn.conn_wu_pending = 1000;
@@ -825,15 +898,15 @@ test "H2 slots use per-dispatch timestamps and stop at the window cutoff" {
         .measurement_end_ns = 30,
     };
     var slots = [_]StreamSlot{ .{}, .{}, .{} };
-    try std.testing.expect(prepareRequestSlotAt(&slots[0], 1, 11, &m));
-    try std.testing.expect(prepareRequestSlotAt(&slots[1], 3, 20, &m));
-    try std.testing.expect(!prepareRequestSlotAt(&slots[2], 5, 30, &m));
+    try std.testing.expect(prepareRequestSlotAt(&slots[0], 1, 11, 11, &m));
+    try std.testing.expect(prepareRequestSlotAt(&slots[1], 3, 20, 20, &m));
+    try std.testing.expect(!prepareRequestSlotAt(&slots[2], 5, 30, 30, &m));
     try std.testing.expectEqual(@as(u64, 11), slots[0].start_ns);
     try std.testing.expectEqual(@as(u64, 20), slots[1].start_ns);
     try std.testing.expect(slots[0].measured and slots[1].measured);
     try std.testing.expect(!slots[2].active);
 
-    var conn = try Http2Conn.init(std.testing.allocator, 0, "127.0.0.1", 80, null, null, "/", "127.0.0.1", 1);
+    var conn = try Http2Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, null, "/", "127.0.0.1", 1);
     defer conn.deinit();
     conn.send_buf[0] = 0xaa;
     conn.send_len = 1;

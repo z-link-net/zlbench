@@ -80,14 +80,28 @@ pub const Config = struct {
     rate_limit: u32 = 0,
     show_latency: bool = false,
     json_output: bool = false,
+    cpu_offset: usize = 0,
+    method: []const u8 = "GET",
+    headers: []const []const u8 = &.{},
+    data: ?[]const u8 = null,
+
+    pub fn deinit(self: *Config, allocator: std.mem.Allocator) void {
+        if (self.headers.len > 0) {
+            allocator.free(self.headers);
+            self.headers = &.{};
+        }
+    }
 
     pub fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) !Config {
-        _ = allocator;
         var config = Config{
             .url = undefined,
             .raw_url = "",
             .threads = @max(1, std.Thread.getCpuCount() catch 4),
         };
+
+        var headers_list: std.ArrayListUnmanaged([]const u8) = .empty;
+        errdefer headers_list.deinit(allocator);
+        var method_explicit = false;
 
         var i: usize = 1;
         var raw_url: ?[]const u8 = null;
@@ -130,6 +144,26 @@ pub const Config = struct {
                 i += 1;
                 if (i >= args.len) return error.MissingArgumentValue;
                 config.bind_ip = args[i];
+            } else if (std.mem.eql(u8, arg, "--cpu-offset")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.cpu_offset = try std.fmt.parseInt(usize, args[i], 10);
+            } else if (std.mem.eql(u8, arg, "-H") or std.mem.eql(u8, arg, "--header")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                try headers_list.append(allocator, args[i]);
+            } else if (std.mem.eql(u8, arg, "-X") or std.mem.eql(u8, arg, "--method")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.method = args[i];
+                method_explicit = true;
+            } else if (std.mem.eql(u8, arg, "--data") or std.mem.eql(u8, arg, "--body")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.data = args[i];
+                if (!method_explicit) {
+                    config.method = "POST";
+                }
             } else if (std.mem.eql(u8, arg, "-p") or std.mem.eql(u8, arg, "--proto")) {
                 i += 1;
                 if (i >= args.len) return error.MissingArgumentValue;
@@ -155,6 +189,8 @@ pub const Config = struct {
                 return error.InvalidArgument;
             }
         }
+
+        config.headers = try headers_list.toOwnedSlice(allocator);
 
         if (raw_url == null) {
             printHelp();
@@ -243,6 +279,10 @@ pub const Config = struct {
             \\      --warmup <time>       Warmup duration before timed measurement (default: 0)
             \\      --timeout <time>      Per-connection inactivity timeout (default: 10s)
             \\  -b, --bind <ip>            Source IPv4 address to bind (for multi-IP routing)
+            \\      --cpu-offset <int>     Starting CPU core ID for worker affinity (default: 0)
+            \\  -H, --header <string>      Custom header (e.g. "Authorization: Bearer ...")
+            \\  -X, --method <METHOD>      HTTP method, e.g. GET, POST, PUT (default: GET)
+            \\      --data, --body <str>   HTTP request payload body (defaults method to POST)
             \\  -p, --proto <h1|h2|h3>     Explicit protocol (default: auto from scheme/port)
             \\      --h1                   Shorthand for --proto h1
             \\      --h2                   Shorthand for --proto h2
@@ -329,4 +369,30 @@ test "Config accepts --warmup" {
     const args = [_][]const u8{ "zlbench", "--warmup", "2s", "-d", "10s", "http://127.0.0.1/" };
     const cfg = try Config.parseArgs(std.testing.allocator, &args);
     try std.testing.expectEqual(@as(f64, 2.0), cfg.warmup_s);
+}
+
+test "Config accepts --cpu-offset" {
+    const args = [_][]const u8{ "zlbench", "--cpu-offset", "4", "-d", "10s", "http://127.0.0.1/" };
+    const cfg = try Config.parseArgs(std.testing.allocator, &args);
+    try std.testing.expectEqual(@as(usize, 4), cfg.cpu_offset);
+}
+
+test "Config accepts -H, -X, and --data" {
+    const args = [_][]const u8{
+        "zlbench",
+        "-X", "POST",
+        "-H", "Authorization: Bearer test-token",
+        "-H", "Content-Type: application/json",
+        "--data", "{\"msg\":\"hello\"}",
+        "-d", "5s",
+        "http://127.0.0.1:8080/api",
+    };
+    var cfg = try Config.parseArgs(std.testing.allocator, &args);
+    defer cfg.deinit(std.testing.allocator);
+
+    try std.testing.expectEqualStrings("POST", cfg.method);
+    try std.testing.expectEqual(@as(usize, 2), cfg.headers.len);
+    try std.testing.expectEqualStrings("Authorization: Bearer test-token", cfg.headers[0]);
+    try std.testing.expectEqualStrings("Content-Type: application/json", cfg.headers[1]);
+    try std.testing.expectEqualStrings("{\"msg\":\"hello\"}", cfg.data.?);
 }

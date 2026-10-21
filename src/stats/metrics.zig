@@ -7,11 +7,11 @@ pub const LatencyHistogram = struct {
     // 桶配置：0~1000us (每10us一桶, 100桶), 1ms~100ms (每1ms一桶, 100桶), 100ms~10s (每50ms一桶, 200桶), >10s (100桶)
     // 采用更通用且连续的对数/分段线性桶：
     // Bucket 0: < 100us
-    // Buckets 1..100: 100us ~ 10ms (步长 100us)
-    // Buckets 101..300: 10ms ~ 1000ms (步长 5ms)
-    // Buckets 301..500: 1s ~ 30s (步长 150ms)
-    // Bucket 501: >= 30s
-    pub const BUCKET_COUNT = 512;
+    // Buckets 1..100: 100us ~ 10ms (步长 100us, 100 桶)
+    // Buckets 101..1090: 10ms ~ 1000ms (步长 1ms, 990 桶，消除 ±5ms 阶梯误差)
+    // Buckets 1091..1290: 1s ~ 30s (步长 150ms, 200 桶)
+    // Bucket 1291: >= 30s
+    pub const BUCKET_COUNT = 1536;
     buckets: [BUCKET_COUNT]u64 = [_]u64{0} ** BUCKET_COUNT,
     min_ns: u64 = std.math.maxInt(u64),
     max_ns: u64 = 0,
@@ -49,17 +49,17 @@ pub const LatencyHistogram = struct {
             const idx = 1 + (us - 100) / 100;
             return @min(idx, 100);
         } else if (us < 1_000_000) {
-            // 10ms ~ 1,000ms (1s) -> 198 桶 (每 5ms 一桶)
+            // 10ms ~ 1,000ms (1s) -> 990 桶 (每 1ms 一桶)
             const ms = us / 1_000;
-            const idx = 101 + (ms - 10) / 5;
-            return @min(idx, 300);
+            const idx = 101 + (ms - 10);
+            return @min(idx, 1090);
         } else if (us < 30_000_000) {
             // 1s ~ 30s -> 200 桶 (每 150ms 一桶)
             const ms = us / 1_000;
-            const idx = 301 + (ms - 1_000) / 150;
-            return @min(idx, 500);
+            const idx = 1091 + (ms - 1_000) / 150;
+            return @min(idx, 1290);
         } else {
-            return BUCKET_COUNT - 1;
+            return 1291;
         }
     }
 
@@ -68,11 +68,11 @@ pub const LatencyHistogram = struct {
         if (idx <= 100) {
             return (100 + (idx - 1) * 100) * 1_000;
         }
-        if (idx <= 300) {
-            return (10 + (idx - 101) * 5) * 1_000_000;
+        if (idx <= 1090) {
+            return (10 + (idx - 101)) * 1_000_000;
         }
-        if (idx <= 500) {
-            return (1_000 + (idx - 301) * 150) * 1_000_000;
+        if (idx <= 1290) {
+            return (1_000 + (idx - 1091) * 150) * 1_000_000;
         }
         return 30_000_000_000;
     }
@@ -127,12 +127,15 @@ pub const WorkerMetrics = struct {
     handshake_count: u64 = 0,
 
     latency: LatencyHistogram = .{},
+    latency_co: LatencyHistogram = .{},
     failure_latency: LatencyHistogram = .{},
 
     // 令牌桶限速（Worker 私有，无需锁）。rate_limit_per_worker == 0 表示不限速。
     rate_limit_per_worker: f64 = 0,
     rate_tokens: f64 = 0,
     rate_last_ns: u64 = 0,
+    rate_expected_emit_ns: u64 = 0,
+    last_acquired_sched_ns: u64 = 0,
     measurement_active: bool = false,
     measurement_start_ns: u64 = 0,
     measurement_end_ns: u64 = 0,
@@ -166,10 +169,19 @@ pub const WorkerMetrics = struct {
     }
 
     pub fn tryAcquireRequestAt(self: *WorkerMetrics, now: u64) bool {
-        if (self.rate_limit_per_worker == 0) return true;
+        if (self.rate_limit_per_worker == 0) {
+            self.last_acquired_sched_ns = now;
+            return true;
+        }
         self.refillRateTokensAt(now);
         if (self.rate_tokens >= 1.0) {
             self.rate_tokens -= 1.0;
+            const interval_ns = @as(u64, @intFromFloat(1_000_000_000.0 / self.rate_limit_per_worker));
+            if (self.rate_expected_emit_ns == 0 or self.rate_expected_emit_ns + 1_000_000_000 < now) {
+                self.rate_expected_emit_ns = now;
+            }
+            self.last_acquired_sched_ns = self.rate_expected_emit_ns;
+            self.rate_expected_emit_ns += interval_ns;
             return true;
         }
         return false;
@@ -198,6 +210,9 @@ pub const WorkerMetrics = struct {
         self.handshake_time_ns_sum = 0;
         self.handshake_count = 0;
         self.latency = .{};
+        self.latency_co = .{};
+        self.rate_expected_emit_ns = 0;
+        self.last_acquired_sched_ns = 0;
         self.requests_failed = 0;
         self.requests_aborted_at_stop = 0;
         self.measurement_active = false;
@@ -223,11 +238,18 @@ pub const WorkerMetrics = struct {
     }
 
     pub fn recordCompletionAt(self: *WorkerMetrics, status: u16, latency_ns: u64, terminal_ns: u64) void {
+        self.recordCompletionAtWithCo(status, latency_ns, latency_ns, terminal_ns);
+    }
+
+    pub fn recordCompletionAtWithCo(self: *WorkerMetrics, status: u16, latency_ns: u64, latency_co_ns: u64, terminal_ns: u64) void {
         if (self.measurement_end_ns != 0 and terminal_ns >= self.measurement_end_ns) {
             self.requests_aborted_at_stop += 1;
             return;
         }
         self.recordCompletion(status, latency_ns);
+        if (self.rate_limit_per_worker > 0) {
+            self.latency_co.record(latency_co_ns);
+        }
     }
 
     pub fn recordFailure(self: *WorkerMetrics, latency_ns: u64) void {
@@ -236,6 +258,11 @@ pub const WorkerMetrics = struct {
     }
 
     pub fn recordFailureAt(self: *WorkerMetrics, latency_ns: u64, terminal_ns: u64) void {
+        self.recordFailureAtWithCo(latency_ns, latency_ns, terminal_ns);
+    }
+
+    pub fn recordFailureAtWithCo(self: *WorkerMetrics, latency_ns: u64, latency_co_ns: u64, terminal_ns: u64) void {
+        _ = latency_co_ns;
         if (self.measurement_end_ns != 0 and terminal_ns >= self.measurement_end_ns) {
             self.requests_aborted_at_stop += 1;
             return;
@@ -334,6 +361,7 @@ pub const AggregatedMetrics = struct {
     throughput_mb_s: f64 = 0.0,
 
     latency: LatencyHistogram = .{},
+    latency_co: LatencyHistogram = .{},
     failure_latency: LatencyHistogram = .{},
 
     pub fn aggregate(workers: []const WorkerMetrics, duration_s: f64, concurrency: usize, streams: usize) AggregatedMetrics {
@@ -367,6 +395,7 @@ pub const AggregatedMetrics = struct {
             hs_sum += w.handshake_time_ns_sum -| w.warmup_handshake_time_ns_sum;
 
             agg.latency.merge(&w.latency);
+            agg.latency_co.merge(&w.latency_co);
             agg.failure_latency.merge(&w.failure_latency);
         }
 
@@ -470,6 +499,28 @@ pub const AggregatedMetrics = struct {
                     std.debug.print("  {d:>5.1}%       {d:>9.3} ms\n", .{ p, lat_ms });
                 }
             }
+
+            if (self.latency_co.count > 0) {
+                const co_min_ms = @as(f64, @floatFromInt(self.latency_co.min_ns)) / 1_000_000.0;
+                const co_p50_ms = @as(f64, @floatFromInt(self.latency_co.percentile(50.0))) / 1_000_000.0;
+                const co_p75_ms = @as(f64, @floatFromInt(self.latency_co.percentile(75.0))) / 1_000_000.0;
+                const co_p90_ms = @as(f64, @floatFromInt(self.latency_co.percentile(90.0))) / 1_000_000.0;
+                const co_p99_ms = @as(f64, @floatFromInt(self.latency_co.percentile(99.0))) / 1_000_000.0;
+                const co_p999_ms = @as(f64, @floatFromInt(self.latency_co.percentile(99.9))) / 1_000_000.0;
+                const co_max_ms = @as(f64, @floatFromInt(self.latency_co.max_ns)) / 1_000_000.0;
+                const co_mean_ms = @as(f64, @floatFromInt(self.latency_co.meanNs())) / 1_000_000.0;
+
+                std.debug.print("-------------------------------------------------------------------\n", .{});
+                std.debug.print("Latency Distribution (CO Corrected, wait + service):\n", .{});
+                std.debug.print("  Min:          {d:.3} ms\n", .{co_min_ms});
+                std.debug.print("  Avg:          {d:.3} ms\n", .{co_mean_ms});
+                std.debug.print("  P50:          {d:.3} ms\n", .{co_p50_ms});
+                std.debug.print("  P75:          {d:.3} ms\n", .{co_p75_ms});
+                std.debug.print("  P90:          {d:.3} ms\n", .{co_p90_ms});
+                std.debug.print("  P99:          {d:.3} ms\n", .{co_p99_ms});
+                std.debug.print("  P99.9:        {d:.3} ms\n", .{co_p999_ms});
+                std.debug.print("  Max:          {d:.3} ms\n", .{co_max_ms});
+            }
         }
         std.debug.print("===================================================================\n", .{});
     }
@@ -484,8 +535,16 @@ pub const AggregatedMetrics = struct {
         const max_ms = if (self.requests_completed > 0) @as(f64, @floatFromInt(self.latency.max_ns)) / 1_000_000.0 else 0.0;
         const mean_ms = if (self.requests_completed > 0) @as(f64, @floatFromInt(self.latency.meanNs())) / 1_000_000.0 else 0.0;
 
+        const co_min_ms = if (self.latency_co.count > 0) @as(f64, @floatFromInt(self.latency_co.min_ns)) / 1_000_000.0 else 0.0;
+        const co_p50_ms = if (self.latency_co.count > 0) @as(f64, @floatFromInt(self.latency_co.percentile(50.0))) / 1_000_000.0 else 0.0;
+        const co_p90_ms = if (self.latency_co.count > 0) @as(f64, @floatFromInt(self.latency_co.percentile(90.0))) / 1_000_000.0 else 0.0;
+        const co_p99_ms = if (self.latency_co.count > 0) @as(f64, @floatFromInt(self.latency_co.percentile(99.0))) / 1_000_000.0 else 0.0;
+        const co_p999_ms = if (self.latency_co.count > 0) @as(f64, @floatFromInt(self.latency_co.percentile(99.9))) / 1_000_000.0 else 0.0;
+        const co_max_ms = if (self.latency_co.count > 0) @as(f64, @floatFromInt(self.latency_co.max_ns)) / 1_000_000.0 else 0.0;
+        const co_mean_ms = if (self.latency_co.count > 0) @as(f64, @floatFromInt(self.latency_co.meanNs())) / 1_000_000.0 else 0.0;
+
         var json_buf: [8192]u8 = undefined;
-        const json_slice = std.fmt.bufPrint(
+        const part1 = std.fmt.bufPrint(
             &json_buf,
             \\{{
             \\  "threads": {d},
@@ -521,8 +580,7 @@ pub const AggregatedMetrics = struct {
             \\    "p99": {d:.3},
             \\    "p999": {d:.3},
             \\    "max": {d:.3}
-            \\  }}
-            \\}}
+            \\  }},
             \\
         , .{
             self.total_workers,
@@ -559,7 +617,31 @@ pub const AggregatedMetrics = struct {
             max_ms,
         }) catch return;
 
-        _ = std.c.write(1, json_slice.ptr, json_slice.len);
+        const part2 = std.fmt.bufPrint(
+            json_buf[part1.len..],
+            \\  "latency_co_ms": {{
+            \\    "min": {d:.3},
+            \\    "mean": {d:.3},
+            \\    "p50": {d:.3},
+            \\    "p90": {d:.3},
+            \\    "p99": {d:.3},
+            \\    "p999": {d:.3},
+            \\    "max": {d:.3}
+            \\  }}
+            \\}}
+            \\
+        , .{
+            co_min_ms,
+            co_mean_ms,
+            co_p50_ms,
+            co_p90_ms,
+            co_p99_ms,
+            co_p999_ms,
+            co_max_ms,
+        }) catch return;
+
+        const total_len = part1.len + part2.len;
+        _ = std.c.write(1, json_buf[0..total_len].ptr, total_len);
     }
 };
 
@@ -648,4 +730,31 @@ test "terminals at cutoff are aborted and excluded from response latency" {
     const agg = AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, 1, 1, 1);
     try std.testing.expect(agg.valid);
     try std.testing.expectEqual(@as(u64, 0), agg.requests_inflight);
+}
+
+test "coordinated omission records wait plus service latency when rate limited" {
+    var worker = WorkerMetrics{
+        .rate_limit_per_worker = 100.0, // 100 req/sec = 10ms interval
+        .rate_tokens = 1.0,
+        .rate_last_ns = 100_000_000,
+    };
+    // Acquire at t = 100ms
+    try std.testing.expect(worker.tryAcquireRequestAt(100_000_000));
+    // Scheduled emission was 100ms, but actual dispatch happened at 120ms (20ms wait)
+    // Response completes at 125ms (5ms service time)
+    const completion_ns: u64 = 125_000_000;
+    const emit_ns: u64 = 120_000_000;
+    const sched_ns = worker.last_acquired_sched_ns;
+    const lat_ns = completion_ns - emit_ns; // 5ms
+    const lat_co_ns = completion_ns - sched_ns; // 25ms
+
+    worker.recordCompletionAtWithCo(200, lat_ns, lat_co_ns, completion_ns);
+    try std.testing.expectEqual(@as(u64, 1), worker.latency.count);
+    try std.testing.expectEqual(@as(u64, 1), worker.latency_co.count);
+    try std.testing.expectEqual(@as(u64, 5_000_000), worker.latency.min_ns);
+    try std.testing.expectEqual(@as(u64, 25_000_000), worker.latency_co.min_ns);
+
+    const agg = AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, 1, 1, 1);
+    try std.testing.expectEqual(@as(u64, 1), agg.latency_co.count);
+    try std.testing.expectEqual(@as(u64, 25_000_000), agg.latency_co.min_ns);
 }

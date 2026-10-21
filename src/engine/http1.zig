@@ -38,6 +38,7 @@ pub const ChunkState = enum { size, data, crlf };
 
 pub const RequestSample = struct {
     start_ns: u64,
+    sched_ns: u64 = 0,
     measured: bool,
 };
 
@@ -52,7 +53,7 @@ pub const Http1Conn = struct {
 
     target_addr: c.sockaddr_in,
     bind_ip: ?[]const u8 = null,
-    request_buf: [1024]u8 = undefined,
+    request_buf: []u8 = &.{},
     request_len: usize = 0,
     request_sent: usize = 0,
 
@@ -75,6 +76,7 @@ pub const Http1Conn = struct {
     pending_request: bool = false,
     pending_measured: bool = false,
     pending_start_ns: u64 = 0,
+    pending_sched_ns: u64 = 0,
     last_status: u16 = 200,
     metrics_ptr: ?*metrics.WorkerMetrics = null,
     awaiting_rate: bool = false,
@@ -94,6 +96,9 @@ pub const Http1Conn = struct {
         path: []const u8,
         host_header: []const u8,
         pipeline: usize,
+        method: []const u8,
+        headers: []const []const u8,
+        data: ?[]const u8,
     ) !Http1Conn {
         var addr: c.sockaddr_in = std.mem.zeroes(c.sockaddr_in);
         addr.sin_family = c.AF_INET;
@@ -118,16 +123,59 @@ pub const Http1Conn = struct {
             .request_samples = samples,
         };
 
-        const req_str = try std.fmt.bufPrint(&conn.request_buf, "GET {s} HTTP/1.1\r\nHost: {s}\r\nUser-Agent: zlbench/0.1.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n", .{ path, host_header });
-        conn.request_len = req_str.len;
+        var req_list: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer req_list.deinit(allocator);
+
+        try req_list.appendSlice(allocator, method);
+        try req_list.append(allocator, ' ');
+        try req_list.appendSlice(allocator, path);
+        try req_list.appendSlice(allocator, " HTTP/1.1\r\nHost: ");
+        try req_list.appendSlice(allocator, host_header);
+        try req_list.appendSlice(allocator, "\r\nUser-Agent: zlbench/0.1.0\r\nAccept: */*\r\nConnection: keep-alive\r\n");
+
+        for (headers) |hdr| {
+            try req_list.appendSlice(allocator, hdr);
+            try req_list.appendSlice(allocator, "\r\n");
+        }
+
+        if (data) |payload| {
+            var cl_buf: [32]u8 = undefined;
+            const cl_str = try std.fmt.bufPrint(&cl_buf, "Content-Length: {d}\r\n\r\n", .{payload.len});
+            try req_list.appendSlice(allocator, cl_str);
+            try req_list.appendSlice(allocator, payload);
+        } else {
+            try req_list.appendSlice(allocator, "\r\n");
+        }
+
+        conn.request_buf = try req_list.toOwnedSlice(allocator);
+        conn.request_len = conn.request_buf.len;
 
         return conn;
+    }
+
+    pub fn initDefault(
+        allocator: std.mem.Allocator,
+        id: usize,
+        target_ip: []const u8,
+        port: u16,
+        bind_ip: ?[]const u8,
+        is_tls: bool,
+        ssl_ctx: ?*c.SSL_CTX,
+        path: []const u8,
+        host_header: []const u8,
+        pipeline: usize,
+    ) !Http1Conn {
+        return init(allocator, id, target_ip, port, bind_ip, is_tls, ssl_ctx, path, host_header, pipeline, "GET", &.{}, null);
     }
 
     pub fn deinit(self: *Http1Conn) void {
         self.cleanup(-1);
         self.allocator.free(self.request_samples);
         self.request_samples = &.{};
+        if (self.request_buf.len > 0) {
+            self.allocator.free(self.request_buf);
+            self.request_buf = &.{};
+        }
     }
 
     pub fn startConnect(self: *Http1Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) anyerror!void {
@@ -309,6 +357,7 @@ pub const Http1Conn = struct {
         }
         self.pending_request = true;
         self.pending_start_ns = time.nanoTimestamp();
+        self.pending_sched_ns = m.last_acquired_sched_ns;
         self.pending_measured = m.isMeasurementOpenAt(self.pending_start_ns);
         return true;
     }
@@ -321,6 +370,7 @@ pub const Http1Conn = struct {
         const tail = (self.sample_head + self.sample_count) % self.request_samples.len;
         self.request_samples[tail] = .{
             .start_ns = self.pending_start_ns,
+            .sched_ns = self.pending_sched_ns,
             .measured = measured,
         };
         self.sample_count += 1;
@@ -329,6 +379,7 @@ pub const Http1Conn = struct {
         self.pending_request = false;
         self.pending_measured = false;
         self.pending_start_ns = 0;
+        self.pending_sched_ns = 0;
         self.request_sent = 0;
     }
 
@@ -340,10 +391,11 @@ pub const Http1Conn = struct {
         self.in_flight -|= 1;
         if (!sample.measured) return;
         const latency_ns = now - sample.start_ns;
+        const latency_co_ns = if (sample.sched_ns > 0 and now >= sample.sched_ns) now - sample.sched_ns else latency_ns;
         if (status >= 100 and status <= 599) {
-            m.recordCompletionAt(status, latency_ns, now);
+            m.recordCompletionAtWithCo(status, latency_ns, latency_co_ns, now);
         } else {
-            m.recordFailureAt(latency_ns, now);
+            m.recordFailureAtWithCo(latency_ns, latency_co_ns, now);
         }
     }
 
@@ -779,7 +831,7 @@ pub const Http1Conn = struct {
 };
 
 test "H1 fixed Content-Length response parsed" {
-    var conn = try Http1Conn.init(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
+    var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
     defer conn.deinit();
     var m: metrics.WorkerMetrics = .{};
     const resp = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
@@ -791,7 +843,7 @@ test "H1 fixed Content-Length response parsed" {
 }
 
 test "H1 large fixed body streamed across reads" {
-    var conn = try Http1Conn.init(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
+    var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
     defer conn.deinit();
     var m: metrics.WorkerMetrics = .{};
     const hdr = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n";
@@ -808,7 +860,7 @@ test "H1 large fixed body streamed across reads" {
 }
 
 test "H1 chunked response parsed" {
-    var conn = try Http1Conn.init(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
+    var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
     defer conn.deinit();
     var m: metrics.WorkerMetrics = .{};
     const resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
@@ -819,7 +871,7 @@ test "H1 chunked response parsed" {
 }
 
 test "H1 chunked preserves leftover next response" {
-    var conn = try Http1Conn.init(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
+    var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
     defer conn.deinit();
     var m: metrics.WorkerMetrics = .{};
     const resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\nHTTP/1.1 204";
@@ -831,7 +883,7 @@ test "H1 chunked preserves leftover next response" {
 }
 
 test "H1 case-insensitive Content-Length header" {
-    var conn = try Http1Conn.init(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
+    var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
     defer conn.deinit();
     var m: metrics.WorkerMetrics = .{};
     const resp = "HTTP/1.1 200 OK\r\nCONTENT-LENGTH: 3\r\n\r\nabc";
@@ -842,7 +894,7 @@ test "H1 case-insensitive Content-Length header" {
 }
 
 test "H1 startConnect applies backoff gate on closed state" {
-    var conn = try Http1Conn.init(std.testing.allocator, 0, "127.0.0.1", 9, null, false, null, "/", "127.0.0.1", 1);
+    var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 9, null, false, null, "/", "127.0.0.1", 1);
     defer conn.deinit();
     var m: metrics.WorkerMetrics = .{};
     conn.state = .closed; // 模拟失败后 cleanup 的状态
@@ -856,7 +908,7 @@ test "H1 startConnect applies backoff gate on closed state" {
 }
 
 test "H1 backoff grows across consecutive failures" {
-    var conn = try Http1Conn.init(std.testing.allocator, 0, "127.0.0.1", 9, null, false, null, "/", "127.0.0.1", 1);
+    var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 9, null, false, null, "/", "127.0.0.1", 1);
     defer conn.deinit();
     conn.reconnect_attempts = 0;
     conn.scheduleReconnect(0); // epoll_fd 未用（fd=-1，cleanup 为 no-op）
@@ -868,7 +920,7 @@ test "H1 backoff grows across consecutive failures" {
 }
 
 test "H1 FIFO keeps warmup and measurement epochs through pipelining" {
-    var conn = try Http1Conn.init(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 3);
+    var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 3);
     defer conn.deinit();
     var m: metrics.WorkerMetrics = .{};
     conn.metrics_ptr = &m;
@@ -901,7 +953,7 @@ test "H1 FIFO keeps warmup and measurement epochs through pipelining" {
 }
 
 test "H1 partial write retry preserves one token and request epoch" {
-    var conn = try Http1Conn.init(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 2);
+    var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 2);
     defer conn.deinit();
     var m: metrics.WorkerMetrics = .{ .measurement_active = true, .rate_limit_per_worker = 1, .rate_tokens = 1 };
     try std.testing.expect(conn.beginPendingRequest(&m));
@@ -918,7 +970,7 @@ test "H1 partial write retry preserves one token and request epoch" {
 }
 
 test "H1 cleanup fails only sent measurement requests and clears FIFO" {
-    var conn = try Http1Conn.init(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 3);
+    var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 3);
     defer conn.deinit();
     var m: metrics.WorkerMetrics = .{};
     conn.metrics_ptr = &m;

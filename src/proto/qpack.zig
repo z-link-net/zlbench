@@ -18,18 +18,52 @@ pub const Qpack = struct {
     ///   - :path / (静态索引 1 -> 0xc0 | 1 = 0xc1)
     ///   - :authority <host> (名称索引 0 -> 0x50, 长度, host 字符串)
     pub fn encodeGetRequest(buf: []u8, host: []const u8, path: []const u8) !usize {
+        return encodeRequest(buf, "GET", host, path, &.{}, 0);
+    }
+
+    /// 为通用 HTTP/3 请求生成紧凑的 QPACK 头块 (RFC 9204)
+    /// 支持指定方法 (:method GET/POST/PUT 等)、自定义标头及 Content-Length
+    pub fn encodeRequest(
+        buf: []u8,
+        method: []const u8,
+        host: []const u8,
+        path: []const u8,
+        headers: []const []const u8,
+        data_len: usize,
+    ) !usize {
         var idx: usize = 0;
 
-        // 1. 前缀: RIC=0, Sign=0, Delta Base=0
+        // 1. 前缀: RIC=0, Sign=0, Delta Base=0 (2 字节)
         if (idx + 2 > buf.len) return error.BufferTooSmall;
         buf[idx] = 0x00;
         buf[idx + 1] = 0x00;
         idx += 2;
 
-        // 2. :method GET -> 0xd1 (0xc0 | 17)
-        if (idx >= buf.len) return error.BufferTooSmall;
-        buf[idx] = 0xd1;
-        idx += 1;
+        // 2. :method
+        // RFC 9204 QPACK 静态表:
+        // 17: GET (0xc0 | 17 = 0xd1)
+        // 20: POST (0xc0 | 20 = 0xd4)
+        // 16: DELETE (0xc0 | 16 = 0xd0)
+        // 18: HEAD (0xc0 | 18 = 0xd2)
+        // 22: PUT (0xc0 | 22 = 0xd6)
+        if (std.ascii.eqlIgnoreCase(method, "GET")) {
+            if (idx >= buf.len) return error.BufferTooSmall;
+            buf[idx] = 0xd1;
+            idx += 1;
+        } else if (std.ascii.eqlIgnoreCase(method, "POST")) {
+            if (idx >= buf.len) return error.BufferTooSmall;
+            buf[idx] = 0xd4;
+            idx += 1;
+        } else {
+            // Literal with name reference 15 (:method -> 0x50 | 15 = 0x5f)
+            if (idx + 2 + method.len > buf.len) return error.BufferTooSmall;
+            buf[idx] = 0x5f;
+            idx += 1;
+            buf[idx] = @intCast(method.len);
+            idx += 1;
+            @memcpy(buf[idx .. idx + method.len], method);
+            idx += method.len;
+        }
 
         // 3. :scheme https -> 0xd7 (0xc0 | 23)
         if (idx >= buf.len) return error.BufferTooSmall;
@@ -61,6 +95,43 @@ pub const Qpack = struct {
         idx += 1;
         @memcpy(buf[idx .. idx + host.len], host);
         idx += host.len;
+
+        // 6. content-length (当且仅当包含请求体时添加)
+        if (data_len > 0) {
+            var cl_buf: [32]u8 = undefined;
+            const cl_str = std.fmt.bufPrint(&cl_buf, "{d}", .{data_len}) catch return error.BufferTooSmall;
+            // 静态表索引 4: content-length (0x54)
+            if (idx + 2 + cl_str.len > buf.len) return error.BufferTooSmall;
+            buf[idx] = 0x54; // 0x50 | 4
+            idx += 1;
+            buf[idx] = @intCast(cl_str.len);
+            idx += 1;
+            @memcpy(buf[idx .. idx + cl_str.len], cl_str);
+            idx += cl_str.len;
+        }
+
+        // 7. 自定义请求标头
+        for (headers) |hdr| {
+            if (std.mem.indexOfScalar(u8, hdr, ':')) |colon| {
+                const name = std.mem.trim(u8, hdr[0..colon], " \t");
+                const val = std.mem.trim(u8, hdr[colon + 1 ..], " \t");
+                if (name.len == 0) continue;
+                // Literal Header Field with Literal Name (0x20)
+                if (idx + 2 + name.len + 1 + val.len > buf.len) return error.BufferTooSmall;
+                buf[idx] = 0x20;
+                idx += 1;
+                buf[idx] = @intCast(name.len);
+                idx += 1;
+                for (name, 0..) |c, ci| {
+                    buf[idx + ci] = std.ascii.toLower(c);
+                }
+                idx += name.len;
+                buf[idx] = @intCast(val.len);
+                idx += 1;
+                @memcpy(buf[idx .. idx + val.len], val);
+                idx += val.len;
+            }
+        }
 
         return idx;
     }
@@ -210,4 +281,18 @@ test "QPACK static name reference accepts never-index bit and strict decimal fie
 
     const signed_content_length = [_]u8{ 0x00, 0x00, 0x54, 0x02, '+', '1' };
     try std.testing.expectError(error.InvalidContentLength, Qpack.decodeResponseHeaders(&signed_content_length, std.testing.allocator));
+}
+
+test "Qpack encodeRequest with POST, headers, and content-length" {
+    var buf: [512]u8 = undefined;
+    const headers = [_][]const u8{ "Authorization: Bearer test", "X-Custom: val" };
+    const len = try Qpack.encodeRequest(&buf, "POST", "example.com", "/api/v1", &headers, 128);
+    try std.testing.expect(len > 15);
+    // prefix
+    try std.testing.expectEqual(@as(u8, 0x00), buf[0]);
+    try std.testing.expectEqual(@as(u8, 0x00), buf[1]);
+    // :method POST -> 0xd4
+    try std.testing.expectEqual(@as(u8, 0xd4), buf[2]);
+    // :scheme https -> 0xd7
+    try std.testing.expectEqual(@as(u8, 0xd7), buf[3]);
 }

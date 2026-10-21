@@ -38,17 +38,19 @@ pub const Http3State = enum {
 pub const StreamSlot = struct {
     stream_id: i64 = -1,
     start_ns: u64 = 0,
+    sched_ns: u64 = 0,
     active: bool = false,
     measured: bool = false,
     recv_offset: u64 = 0,
     response: H3ResponseParser = .{},
 };
 
-fn prepareStreamSlot(slot: *StreamSlot, stream_id: i64, start_ns: u64, measured: bool, allocator: std.mem.Allocator) void {
+fn prepareStreamSlot(slot: *StreamSlot, stream_id: i64, start_ns: u64, sched_ns: u64, measured: bool, allocator: std.mem.Allocator) void {
     slot.response.deinit(allocator);
     slot.* = .{
         .stream_id = stream_id,
         .start_ns = start_ns,
+        .sched_ns = sched_ns,
         .active = true,
         .measured = measured,
         .recv_offset = 0,
@@ -67,10 +69,11 @@ fn completeStreamSlot(slot: *StreamSlot, status: u16, now: u64, m: *metrics.Work
     if (!slot.active) return false;
     if (slot.measured) {
         const latency_ns = now - slot.start_ns;
+        const latency_co_ns = if (slot.sched_ns > 0 and now >= slot.sched_ns) now - slot.sched_ns else latency_ns;
         if (status == 0) {
-            m.recordFailureAt(latency_ns, now);
+            m.recordFailureAtWithCo(latency_ns, latency_co_ns, now);
         } else {
-            m.recordCompletionAt(status, latency_ns, now);
+            m.recordCompletionAtWithCo(status, latency_ns, latency_co_ns, now);
         }
     }
     retireStreamSlot(slot, allocator);
@@ -80,6 +83,7 @@ fn completeStreamSlot(slot: *StreamSlot, status: u16, now: u64, m: *metrics.Work
 pub const H3ResponseParser = struct {
     const State = enum { frame_type, frame_length, payload };
     const MAX_HEADER_BLOCK = 16 * 1024;
+    const INLINE_HEADER_CAP = 2048;
 
     state: State = .frame_type,
     varint: [8]u8 = undefined,
@@ -87,7 +91,8 @@ pub const H3ResponseParser = struct {
     varint_need: usize = 0,
     frame_type: u64 = 0,
     frame_remaining: u64 = 0,
-    header: []u8 = &.{},
+    inline_header: [INLINE_HEADER_CAP]u8 = undefined,
+    heap_header: ?[]u8 = null,
     header_len: usize = 0,
     final_status: u16 = 0,
     seen_trailers: bool = false,
@@ -128,10 +133,7 @@ pub const H3ResponseParser = struct {
                 },
                 .payload => {
                     if (self.frame_type == 0x01) {
-                        if (self.header_len == MAX_HEADER_BLOCK) return error.HeaderBlockTooLarge;
-                        if (self.header_len == self.header.len) try self.growHeader(allocator);
-                        self.header[self.header_len] = byte;
-                        self.header_len += 1;
+                        try self.appendHeaderByte(byte, allocator);
                     }
                     self.frame_remaining -= 1;
                     if (self.frame_remaining == 0) {
@@ -153,7 +155,7 @@ pub const H3ResponseParser = struct {
         if (self.frame_type == 0x00) return;
         if (self.frame_type != 0x01) return;
         if (self.seen_trailers) return error.InvalidHttp3HeadersOrder;
-        const decoded = try qpack.Qpack.decodeResponseHeaders(self.header[0..self.header_len], allocator);
+        const decoded = try qpack.Qpack.decodeResponseHeaders(self.headerSlice(), allocator);
         const status = decoded.status orelse {
             if (self.final_status != 0 and decoded.content_length == null) {
                 self.seen_trailers = true;
@@ -179,18 +181,42 @@ pub const H3ResponseParser = struct {
             self.frame_type == 0x08 or self.frame_type == 0x09 or self.frame_type == 0x0d;
     }
 
-    fn growHeader(self: *H3ResponseParser, allocator: std.mem.Allocator) !void {
-        const next_capacity = @min(MAX_HEADER_BLOCK, @max(256, self.header.len * 2));
-        if (next_capacity <= self.header.len) return error.HeaderBlockTooLarge;
-        self.header = if (self.header.len == 0)
-            try allocator.alloc(u8, next_capacity)
-        else
-            try allocator.realloc(self.header, next_capacity);
+    fn appendHeaderByte(self: *H3ResponseParser, byte: u8, allocator: std.mem.Allocator) !void {
+        if (self.header_len == MAX_HEADER_BLOCK) return error.HeaderBlockTooLarge;
+        if (self.header_len < INLINE_HEADER_CAP and self.heap_header == null) {
+            self.inline_header[self.header_len] = byte;
+            self.header_len += 1;
+            return;
+        }
+        if (self.heap_header == null) {
+            const h = try allocator.alloc(u8, INLINE_HEADER_CAP * 2);
+            @memcpy(h[0..self.header_len], self.inline_header[0..self.header_len]);
+            h[self.header_len] = byte;
+            self.header_len += 1;
+            self.heap_header = h;
+            return;
+        }
+        var h = self.heap_header.?;
+        if (self.header_len == h.len) {
+            const next_capacity = @min(MAX_HEADER_BLOCK, h.len * 2);
+            if (next_capacity <= h.len) return error.HeaderBlockTooLarge;
+            h = try allocator.realloc(h, next_capacity);
+            self.heap_header = h;
+        }
+        h[self.header_len] = byte;
+        self.header_len += 1;
+    }
+
+    pub fn headerSlice(self: *const H3ResponseParser) []const u8 {
+        if (self.heap_header) |h| return h[0..self.header_len];
+        return self.inline_header[0..self.header_len];
     }
 
     pub fn deinit(self: *H3ResponseParser, allocator: std.mem.Allocator) void {
-        if (self.header.len > 0) allocator.free(self.header);
-        self.header = &.{};
+        if (self.heap_header) |h| {
+            allocator.free(h);
+            self.heap_header = null;
+        }
         self.header_len = 0;
     }
 
@@ -231,9 +257,11 @@ pub const Http3Conn = struct {
     fill_pend_sid: [16]i64 = undefined,
     fill_pend_slot: [16]?*StreamSlot = undefined,
     fill_pend_start: [16]u64 = undefined,
+    fill_pend_sched: [16]u64 = undefined,
 
-    qpack_req_buf: [256]u8 = undefined,
+    qpack_req_buf: [2048]u8 = undefined,
     qpack_req_len: usize = 0,
+    data: ?[]const u8 = null,
 
     metrics: ?*metrics.WorkerMetrics = null,
     hs_flight_buf: [4096]u8 = undefined,
@@ -258,6 +286,9 @@ pub const Http3Conn = struct {
         path: []const u8,
         host: []const u8,
         max_streams: usize,
+        method: []const u8,
+        headers: []const []const u8,
+        data: ?[]const u8,
     ) !Http3Conn {
         var addr: c.sockaddr_in = std.mem.zeroes(c.sockaddr_in);
         addr.sin_family = c.AF_INET;
@@ -278,16 +309,38 @@ pub const Http3Conn = struct {
             .tls = quic_tls.QuicClientTls.init(),
             .crypto_prov = prov,
             .allocator = allocator,
+            .data = data,
         };
 
         for (conn.stream_slots) |*s| {
             s.* = .{};
         }
 
-        // 预生成标准 GET 请求的 QPACK 头块
-        conn.qpack_req_len = try qpack.Qpack.encodeGetRequest(&conn.qpack_req_buf, host, path);
+        // 预生成标准请求的 QPACK 头块
+        const data_len = if (data) |d| d.len else 0;
+        conn.qpack_req_len = try qpack.Qpack.encodeRequest(
+            &conn.qpack_req_buf,
+            method,
+            host,
+            path,
+            headers,
+            data_len,
+        );
 
         return conn;
+    }
+
+    pub fn initDefault(
+        allocator: std.mem.Allocator,
+        id: usize,
+        target_ip: []const u8,
+        port: u16,
+        bind_ip: ?[]const u8,
+        path: []const u8,
+        host: []const u8,
+        max_streams: usize,
+    ) !Http3Conn {
+        return init(allocator, id, target_ip, port, bind_ip, path, host, max_streams, "GET", &.{}, null);
     }
 
     pub fn deinit(self: *Http3Conn) void {
@@ -528,13 +581,44 @@ pub const Http3Conn = struct {
         self.openControlStreams();
 
         const now = time.nanoTimestamp();
-        var h3_header_frame: [512]u8 = undefined;
+        var h3_header_frame: [2048 + 8]u8 = undefined;
         // HTTP/3 HEADERS Frame: Type=0x01 (VarInt 1B) + Length (VarInt) + QPACK Payload
         h3_header_frame[0] = 0x01;
         const qpack_len = self.qpack_req_len;
-        h3_header_frame[1] = @intCast(qpack_len & 0x3F); // < 64 bytes
-        @memcpy(h3_header_frame[2 .. 2 + qpack_len], self.qpack_req_buf[0..qpack_len]);
-        const frame_total_len = 2 + qpack_len;
+        var header_frame_prefix_len: usize = 0;
+        if (qpack_len < 64) {
+            h3_header_frame[1] = @intCast(qpack_len);
+            header_frame_prefix_len = 2;
+        } else {
+            h3_header_frame[1] = @intCast(0x40 | ((qpack_len >> 8) & 0x3F));
+            h3_header_frame[2] = @intCast(qpack_len & 0xFF);
+            header_frame_prefix_len = 3;
+        }
+        @memcpy(h3_header_frame[header_frame_prefix_len .. header_frame_prefix_len + qpack_len], self.qpack_req_buf[0..qpack_len]);
+        const frame_total_len = header_frame_prefix_len + qpack_len;
+
+        const data_payload = self.data orelse &.{};
+        const has_data = data_payload.len > 0;
+        var h3_data_header: [16]u8 = undefined;
+        var h3_data_header_len: usize = 0;
+        if (has_data) {
+            // HTTP/3 DATA Frame: Type=0x00 (VarInt) + Length (VarInt) + Payload
+            h3_data_header[0] = 0x00;
+            if (data_payload.len < 64) {
+                h3_data_header[1] = @intCast(data_payload.len);
+                h3_data_header_len = 2;
+            } else if (data_payload.len < 16384) {
+                h3_data_header[1] = @intCast(0x40 | ((data_payload.len >> 8) & 0x3F));
+                h3_data_header[2] = @intCast(data_payload.len & 0xFF);
+                h3_data_header_len = 3;
+            } else {
+                h3_data_header[1] = @intCast(0x80 | ((data_payload.len >> 24) & 0x3F));
+                h3_data_header[2] = @intCast((data_payload.len >> 16) & 0xFF);
+                h3_data_header[3] = @intCast((data_payload.len >> 8) & 0xFF);
+                h3_data_header[4] = @intCast(data_payload.len & 0xFF);
+                h3_data_header_len = 5;
+            }
+        }
 
         const BATCH_SIZE = 16;
         var pkt_bufs: [BATCH_SIZE][1500]u8 = undefined;
@@ -559,15 +643,29 @@ pub const Http3Conn = struct {
                 var stream_id: i64 = -1;
                 const open_rc = c.ngtcp2_conn_open_bidi_stream(self.conn.?, &stream_id, null);
                 if (open_rc != 0) {
-                    std.debug.print("[ZLBENCH_ERR] open_bidi_stream failed: rc={} stream_id={}\n", .{ open_rc, stream_id });
                     m.refundRequestTokens(1);
                     break;
                 }
 
-                var vec = c.ngtcp2_vec{
+                var vecs: [3]c.ngtcp2_vec = undefined;
+                vecs[0] = c.ngtcp2_vec{
                     .base = @constCast(&h3_header_frame),
                     .len = frame_total_len,
                 };
+                var vec_count: usize = 1;
+                var total_expected_bytes = frame_total_len;
+                if (has_data) {
+                    vecs[1] = c.ngtcp2_vec{
+                        .base = @constCast(&h3_data_header),
+                        .len = h3_data_header_len,
+                    };
+                    vecs[2] = c.ngtcp2_vec{
+                        .base = @constCast(data_payload.ptr),
+                        .len = data_payload.len,
+                    };
+                    vec_count = 3;
+                    total_expected_bytes += h3_data_header_len + data_payload.len;
+                }
                 var pdatalen: c.ngtcp2_ssize = 0;
                 const nwrite = c.ngtcp2_conn_writev_stream_versioned(
                     self.conn.?,
@@ -579,20 +677,19 @@ pub const Http3Conn = struct {
                     &pdatalen,
                     c.NGTCP2_WRITE_STREAM_FLAG_FIN,
                     stream_id,
-                    &vec,
-                    1,
+                    &vecs,
+                    vec_count,
                     now,
                 );
 
 
                 if (nwrite <= 0 or pdatalen <= 0) {
-                    std.debug.print("[ZLBENCH_ERR] writev_stream failed: nwrite={} pdatalen={} stream_id={}\n", .{ nwrite, pdatalen, stream_id });
                     // ngtcp2 无法生成包（拥塞控制等）：回滚刚打开的流，避免挂起
                     _ = c.ngtcp2_conn_shutdown_stream(self.conn.?, 0, stream_id, c.NGTCP2_NO_ERROR);
                     m.refundRequestTokens(1);
                     break;
                 }
-                if (pdatalen != @as(c.ngtcp2_ssize, @intCast(frame_total_len))) {
+                if (pdatalen != @as(c.ngtcp2_ssize, @intCast(total_expected_bytes))) {
                     // Do not count a partially serialized HEADERS frame as a request.
                     _ = c.ngtcp2_conn_shutdown_stream(self.conn.?, 0, stream_id, c.NGTCP2_NO_ERROR);
                     m.refundRequestTokens(1);
@@ -604,6 +701,7 @@ pub const Http3Conn = struct {
                 self.fill_pend_sid[batch_count] = stream_id;
                 self.fill_pend_slot[batch_count] = slot;
                 self.fill_pend_start[batch_count] = now;
+                self.fill_pend_sched[batch_count] = m.last_acquired_sched_ns;
 
                 iovs[batch_count].base = &pkt_bufs[batch_count];
                 iovs[batch_count].len = @intCast(nwrite);
@@ -649,7 +747,7 @@ pub const Http3Conn = struct {
         while (i < ok) : (i += 1) {
             const sent_at = time.nanoTimestamp();
             if (self.fill_pend_slot[i]) |slot| {
-                prepareStreamSlot(slot, self.fill_pend_sid[i], sent_at, m.isMeasurementOpenAt(sent_at), self.allocator);
+                prepareStreamSlot(slot, self.fill_pend_sid[i], sent_at, self.fill_pend_sched[i], m.isMeasurementOpenAt(sent_at), self.allocator);
                 self.active_stream_count += 1;
                 if (slot.measured) m.requests_sent += 1;
             }
@@ -660,6 +758,13 @@ pub const Http3Conn = struct {
             _ = c.ngtcp2_conn_shutdown_stream(self.conn.?, 0, self.fill_pend_sid[i], c.NGTCP2_NO_ERROR);
         }
         m.refundRequestTokens(count - ok);
+    }
+
+    pub fn isExpiryDue(self: *const Http3Conn, now: u64) bool {
+        if (self.conn) |cn| {
+            return c.ngtcp2_conn_get_expiry(cn) <= now;
+        }
+        return false;
     }
 
     pub fn driveSend(self: *Http3Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) anyerror!void {
@@ -1035,10 +1140,10 @@ test "HTTP/3 informational headers and trailers cannot change final metadata" {
 
 test "HTTP/3 reused stream slot resets response parser and receive offset" {
     var slot = StreamSlot{};
-    prepareStreamSlot(&slot, 0, 10, true, std.testing.allocator);
+    prepareStreamSlot(&slot, 0, 10, 10, true, std.testing.allocator);
     slot.recv_offset = 123;
     retireStreamSlot(&slot, std.testing.allocator);
-    prepareStreamSlot(&slot, 4, 20, false, std.testing.allocator);
+    prepareStreamSlot(&slot, 4, 20, 20, false, std.testing.allocator);
     try std.testing.expectEqual(@as(u64, 0), slot.recv_offset);
     try std.testing.expect(!slot.measured);
     try std.testing.expectEqual(@as(?u16, 200), try slot.response.feed(&[_]u8{ 0x01, 0x03, 0x00, 0x00, 0xd9 }, true, std.testing.allocator));
@@ -1047,7 +1152,7 @@ test "HTTP/3 reused stream slot resets response parser and receive offset" {
 
 test "HTTP/3 FIN and close duplicate terminal callback counts once" {
     var slot = StreamSlot{};
-    prepareStreamSlot(&slot, 0, 10, true, std.testing.allocator);
+    prepareStreamSlot(&slot, 0, 10, 10, true, std.testing.allocator);
     var m = metrics.WorkerMetrics{ .measurement_active = true };
     try std.testing.expect(completeStreamSlot(&slot, 200, 20, &m, std.testing.allocator));
     try std.testing.expect(!completeStreamSlot(&slot, 0, 21, &m, std.testing.allocator));
@@ -1094,7 +1199,6 @@ fn recvCryptoDataCallback(
                 // 等待后续分片到达
                 return 0;
             }
-            std.debug.print("processHandshakeFlight err: {any}\n", .{err});
             return c.NGTCP2_ERR_CRYPTO;
         };
 
