@@ -198,6 +198,7 @@ pub const Worker = struct {
             const rate_limited = self.metrics.rate_limit_per_worker > 0;
             const any_awaiting = self.metrics.awaiting_rate_count > 0;
             const timeout: c_int = blk: {
+                if (self.http3_conns != null) break :blk 1;
                 if (rate_limited and any_awaiting) break :blk 1;
                 if (idle_streak > 5) break :blk 50;
                 break :blk 10;
@@ -247,11 +248,18 @@ pub const Worker = struct {
                 self.tickAwaitingConns();
             }
 
-            // H3 握手重试：ngtcp2 首次 write_pkt 可能返回 0（CRYPTO 帧尚未排队），
-            // ET 模式下 EPOLLOUT 只投递一次，需主动重试 driveSend 驱动握手完成
+            // H3 状态驱动：ET 模式下 UDP 的 EPOLLOUT 不会重复触发，
+            // 当处于 active 且在途流数未达到上限时，主动补充新流；
+            // 无论在途流数多少，均调用 driveSend 驱动定时器到期、丢包重传及 ACK 发送；
+            // 握手阶段继续重试 driveSend 驱动握手完成
             if (self.http3_conns) |conns| {
                 for (conns) |*conn| {
-                    if (conn.state == .handshaking) {
+                    if (conn.state == .active) {
+                        if (conn.active_stream_count < conn.max_streams) {
+                            conn.fillStreams(&self.metrics);
+                        }
+                        conn.driveSend(self.epoll_fd, &self.metrics) catch {};
+                    } else if (conn.state == .handshaking) {
                         conn.driveSend(self.epoll_fd, &self.metrics) catch {};
                     }
                 }

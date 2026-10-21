@@ -432,12 +432,12 @@ pub const Http3Conn = struct {
         settings.initial_ts = time.nanoTimestamp();
         settings.handshake_timeout = 5 * 1_000_000_000;
 
-        params.initial_max_streams_bidi = 1000;
-        params.initial_max_streams_uni = 1000;
-        params.initial_max_stream_data_bidi_local = 10 * 1024 * 1024;
-        params.initial_max_stream_data_bidi_remote = 10 * 1024 * 1024;
-        params.initial_max_stream_data_uni = 10 * 1024 * 1024;
-        params.initial_max_data = 100 * 1024 * 1024;
+        params.initial_max_streams_bidi = 262144;
+        params.initial_max_streams_uni = 262144;
+        params.initial_max_stream_data_bidi_local = 32 * 1024 * 1024;
+        params.initial_max_stream_data_bidi_remote = 32 * 1024 * 1024;
+        params.initial_max_stream_data_uni = 32 * 1024 * 1024;
+        params.initial_max_data = 1024 * 1024 * 1024;
         params.max_idle_timeout = 30 * 1_000_000_000;
         params.active_connection_id_limit = 4;
         params.max_datagram_frame_size = 1500;
@@ -523,7 +523,7 @@ pub const Http3Conn = struct {
     }
 
     /// 发射 HTTP/3 请求流，填充在途并发槽位
-    fn fillStreams(self: *Http3Conn, m: *metrics.WorkerMetrics) void {
+    pub fn fillStreams(self: *Http3Conn, m: *metrics.WorkerMetrics) void {
         if (self.state != .active or self.conn == null) return;
         self.openControlStreams();
 
@@ -557,7 +557,9 @@ pub const Http3Conn = struct {
                     m.awaiting_rate_count -= 1;
                 }
                 var stream_id: i64 = -1;
-                if (c.ngtcp2_conn_open_bidi_stream(self.conn.?, &stream_id, null) != 0) {
+                const open_rc = c.ngtcp2_conn_open_bidi_stream(self.conn.?, &stream_id, null);
+                if (open_rc != 0) {
+                    std.debug.print("[ZLBENCH_ERR] open_bidi_stream failed: rc={} stream_id={}\n", .{ open_rc, stream_id });
                     m.refundRequestTokens(1);
                     break;
                 }
@@ -584,6 +586,7 @@ pub const Http3Conn = struct {
 
 
                 if (nwrite <= 0 or pdatalen <= 0) {
+                    std.debug.print("[ZLBENCH_ERR] writev_stream failed: nwrite={} pdatalen={} stream_id={}\n", .{ nwrite, pdatalen, stream_id });
                     // ngtcp2 无法生成包（拥塞控制等）：回滚刚打开的流，避免挂起
                     _ = c.ngtcp2_conn_shutdown_stream(self.conn.?, 0, stream_id, c.NGTCP2_NO_ERROR);
                     m.refundRequestTokens(1);
@@ -1134,10 +1137,16 @@ fn recvStreamDataCallback(
     user_data: ?*anyopaque,
     stream_user_data: ?*anyopaque,
 ) callconv(.c) c_int {
-    _ = conn;
     _ = stream_user_data;
     if (user_data == null) return 0;
     const self: *Http3Conn = @ptrCast(@alignCast(user_data.?));
+
+    if (conn) |c_conn| {
+        if (datalen > 0) {
+            c.ngtcp2_conn_extend_max_offset(c_conn, datalen);
+            _ = c.ngtcp2_conn_extend_max_stream_offset(c_conn, stream_id, datalen);
+        }
+    }
 
     // 检查 FIN 标志位
     if ((flags & c.NGTCP2_STREAM_DATA_FLAG_FIN) != 0) {
