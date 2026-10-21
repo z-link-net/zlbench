@@ -11,6 +11,22 @@ pub const ngtcp2_crypto = zlquic.engine.crypto;
 pub const c = zlquic.engine.crypto.c;
 const linux = std.os.linux;
 
+/// Parse dotted-decimal IPv4 string into in_addr.s_addr (network byte order).
+fn parseIpv4Addr(ip: []const u8) !u32 {
+    var parts: [4]u32 = .{ 0, 0, 0, 0 };
+    var idx: usize = 0;
+    var it = std.mem.splitScalar(u8, ip, '.');
+    while (it.next()) |seg| {
+        if (idx >= 4) return error.InvalidIp;
+        parts[idx] = std.fmt.parseInt(u32, seg, 10) catch return error.InvalidIp;
+        if (parts[idx] > 255) return error.InvalidIp;
+        idx += 1;
+    }
+    if (idx != 4) return error.InvalidIp;
+    // sin_addr.s_addr expects network bytes in memory order: [parts0, parts1, parts2, parts3]
+    return parts[0] | (parts[1] << 8) | (parts[2] << 16) | (parts[3] << 24);
+}
+
 pub const Http3State = enum {
     idle,
     handshaking,
@@ -246,11 +262,7 @@ pub const Http3Conn = struct {
         var addr: c.sockaddr_in = std.mem.zeroes(c.sockaddr_in);
         addr.sin_family = c.AF_INET;
         addr.sin_port = std.mem.nativeToBig(u16, port);
-        const ip_c = try std.fmt.allocPrintSentinel(allocator, "{s}", .{target_ip}, 0);
-        defer allocator.free(ip_c);
-        if (c.inet_pton(c.AF_INET, ip_c.ptr, &addr.sin_addr) <= 0) {
-            return error.InvalidTargetIp;
-        }
+        addr.sin_addr.s_addr = parseIpv4Addr(target_ip) catch return error.InvalidTargetIp;
 
         const prov = try cp.DefaultCryptoProvider.create(allocator);
         ngtcp2_crypto.setCryptoProvider(prov.provider());
@@ -327,9 +339,7 @@ pub const Http3Conn = struct {
             var baddr: c.sockaddr_in = std.mem.zeroes(c.sockaddr_in);
             baddr.sin_family = c.AF_INET;
             baddr.sin_port = 0;
-            const bip_c = try std.fmt.allocPrintSentinel(self.allocator, "{s}", .{bip}, 0);
-            defer self.allocator.free(bip_c);
-            _ = c.inet_pton(c.AF_INET, bip_c.ptr, &baddr.sin_addr);
+            baddr.sin_addr.s_addr = parseIpv4Addr(bip) catch return error.InvalidBindIp;
             _ = c.bind(self.fd, @ptrCast(&baddr), @sizeOf(c.sockaddr_in));
         }
 
@@ -339,6 +349,10 @@ pub const Http3Conn = struct {
             self.scheduleReconnect(epoll_fd);
             return;
         }
+
+        // 获取内核分配的本地地址（UDP connect 后可用）
+        var local_len: c.socklen_t = @sizeOf(c.sockaddr_in);
+        _ = c.getsockname(self.fd, @ptrCast(&self.local_sa), &local_len);
 
         // 注册到 epoll (Edge-Triggered)
         var ev = c.epoll_event{
@@ -371,8 +385,7 @@ pub const Http3Conn = struct {
         self.scid.datalen = 8;
         quic_tls.fillRandom(self.scid.data[0..8]);
 
-        // 2. 初始化网络路径
-        @memset(std.mem.asBytes(&self.local_sa), 0);
+        // 2. 初始化网络路径（local_sa 已由 startConnect 中 getsockname 填充，不再清零）
         self.local_sa.sin_family = c.AF_INET;
         @memset(std.mem.asBytes(&self.remote_sa), 0);
         self.remote_sa = self.target_addr;
@@ -401,11 +414,13 @@ pub const Http3Conn = struct {
         self.callbacks.stream_close = streamCloseCallback;
         self.callbacks.rand = randCallback;
         self.callbacks.get_new_connection_id = getNewConnectionIdCallback;
+        self.callbacks.get_new_connection_id2 = getNewConnectionId2Callback;
         self.callbacks.remove_connection_id = removeConnectionIdCallback;
         self.callbacks.update_key = updateKeyCallback;
         self.callbacks.delete_crypto_aead_ctx = ngtcp2_crypto.deleteCryptoAeadCtxCallback;
         self.callbacks.delete_crypto_cipher_ctx = ngtcp2_crypto.deleteCryptoCipherCtxCallback;
         self.callbacks.get_path_challenge_data = getPathChallengeDataCallback;
+        self.callbacks.get_path_challenge_data2 = getPathChallengeData2Callback;
         self.callbacks.recv_retry = recvRetryCallback;
         self.callbacks.version_negotiation = versionNegotiationCallback;
 
@@ -567,15 +582,16 @@ pub const Http3Conn = struct {
                     now,
                 );
 
+
                 if (nwrite <= 0 or pdatalen <= 0) {
                     // ngtcp2 无法生成包（拥塞控制等）：回滚刚打开的流，避免挂起
-                    _ = c.ngtcp2_conn_shutdown_stream(self.conn.?, stream_id, c.NGTCP2_NO_ERROR);
+                    _ = c.ngtcp2_conn_shutdown_stream(self.conn.?, 0, stream_id, c.NGTCP2_NO_ERROR);
                     m.refundRequestTokens(1);
                     break;
                 }
                 if (pdatalen != @as(c.ngtcp2_ssize, @intCast(frame_total_len))) {
                     // Do not count a partially serialized HEADERS frame as a request.
-                    _ = c.ngtcp2_conn_shutdown_stream(self.conn.?, stream_id, c.NGTCP2_NO_ERROR);
+                    _ = c.ngtcp2_conn_shutdown_stream(self.conn.?, 0, stream_id, c.NGTCP2_NO_ERROR);
                     m.refundRequestTokens(1);
                     m.recordReadWriteErrorAt(time.nanoTimestamp());
                     break;
@@ -613,7 +629,7 @@ pub const Http3Conn = struct {
     ) void {
         if (count == 0) return;
         if (m.measurement_end_ns != 0 and time.nanoTimestamp() >= m.measurement_end_ns) {
-            for (0..count) |i| _ = c.ngtcp2_conn_shutdown_stream(self.conn.?, self.fill_pend_sid[i], c.NGTCP2_NO_ERROR);
+            for (0..count) |i| _ = c.ngtcp2_conn_shutdown_stream(self.conn.?, 0, self.fill_pend_sid[i], c.NGTCP2_NO_ERROR);
             m.refundRequestTokens(count);
             return;
         }
@@ -638,7 +654,7 @@ pub const Http3Conn = struct {
         }
         // 回滚未发送的流：shutdown 以免 ngtcp2 招留挂起流（数据已从流缓冲移出，由后续新流重试）
         while (i < count) : (i += 1) {
-            _ = c.ngtcp2_conn_shutdown_stream(self.conn.?, self.fill_pend_sid[i], c.NGTCP2_NO_ERROR);
+            _ = c.ngtcp2_conn_shutdown_stream(self.conn.?, 0, self.fill_pend_sid[i], c.NGTCP2_NO_ERROR);
         }
         m.refundRequestTokens(count - ok);
     }
@@ -647,11 +663,18 @@ pub const Http3Conn = struct {
         _ = epoll_fd;
         if (self.conn == null) return;
 
+        // 处理 ngtcp2 定时器到期（PTO/loss detection 等）
+        const expiry = c.ngtcp2_conn_get_expiry(self.conn.?);
+        const now = time.nanoTimestamp();
+        if (expiry <= now) {
+            _ = c.ngtcp2_conn_handle_expiry(self.conn.?, now);
+        }
+
+
         const BATCH_SIZE = 16;
         var pkt_bufs: [BATCH_SIZE][1500]u8 = undefined;
         var iovs: [BATCH_SIZE]std.posix.iovec = undefined;
         var msgs: [BATCH_SIZE]linux.mmsghdr = std.mem.zeroes([BATCH_SIZE]linux.mmsghdr);
-        const now = time.nanoTimestamp();
 
         while (true) {
             var count: usize = 0;
@@ -918,7 +941,7 @@ fn clientInitialCallback(conn: ?*c.ngtcp2_conn, user_data: ?*anyopaque) callconv
     const ch_len = self.tls.buildClientHello(&ch_buf, self.host, tp_buf[0..@intCast(tp_len)]) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
 
     // 3. 提交 ClientHello 到 INITIAL 级别
-    const sub_rv = c.ngtcp2_conn_submit_crypto_data(conn.?, c.NGTCP2_CRYPTO_LEVEL_INITIAL, ch_buf[0..ch_len].ptr, ch_len);
+    const sub_rv = c.ngtcp2_conn_submit_crypto_data(conn.?, c.NGTCP2_ENCRYPTION_LEVEL_INITIAL, ch_buf[0..ch_len].ptr, ch_len);
     if (sub_rv != 0) return c.NGTCP2_ERR_CALLBACK_FAILURE;
 
     return 0;
@@ -1032,7 +1055,7 @@ test "HTTP/3 FIN and close duplicate terminal callback counts once" {
 
 fn recvCryptoDataCallback(
     conn: ?*c.ngtcp2_conn,
-    encryption_level: c.ngtcp2_crypto_level,
+    encryption_level: c.ngtcp2_encryption_level,
     offset: u64,
     data: [*c]const u8,
     datalen: usize,
@@ -1042,12 +1065,9 @@ fn recvCryptoDataCallback(
     if (conn == null or data == null or datalen == 0 or user_data == null) return 0;
     const self: *Http3Conn = @ptrCast(@alignCast(user_data.?));
 
-    if (encryption_level == c.NGTCP2_CRYPTO_LEVEL_INITIAL) {
+    if (encryption_level == c.NGTCP2_ENCRYPTION_LEVEL_INITIAL) {
         // 1. 解析 ServerHello 并派生 Handshake 密钥
-        self.tls.processServerHello(data[0..datalen]) catch |err| {
-            std.debug.print("processServerHello err: {any}\n", .{err});
-            return c.NGTCP2_ERR_CRYPTO;
-        };
+        self.tls.processServerHello(data[0..datalen]) catch return c.NGTCP2_ERR_CRYPTO;
 
         const rx_aead = ngtcp2_crypto.createAeadCtx(self.crypto_prov.provider(), &self.tls.hs_rx.key, false) orelse return c.NGTCP2_ERR_CRYPTO;
         const rx_hp = ngtcp2_crypto.createHpCtx(self.crypto_prov.provider(), &self.tls.hs_rx.hp) orelse return c.NGTCP2_ERR_CRYPTO;
@@ -1060,7 +1080,7 @@ fn recvCryptoDataCallback(
         return 0;
     }
 
-    if (encryption_level == c.NGTCP2_CRYPTO_LEVEL_HANDSHAKE) {
+    if (encryption_level == c.NGTCP2_ENCRYPTION_LEVEL_HANDSHAKE) {
         // 2. 缓冲 Handshake Flight 并解析
         if (self.hs_flight_len + datalen > self.hs_flight_buf.len) return c.NGTCP2_ERR_NOMEM;
         @memcpy(self.hs_flight_buf[self.hs_flight_len .. self.hs_flight_len + datalen], data[0..datalen]);
@@ -1077,7 +1097,10 @@ fn recvCryptoDataCallback(
 
         // 解码对端 QUIC 传输参数
         if (self.tls.server_transport_params) |stp| {
-            _ = c.ngtcp2_conn_decode_remote_transport_params(conn.?, stp.ptr, stp.len);
+            const dec_rv = c.ngtcp2_conn_decode_and_set_remote_transport_params(conn.?, stp.ptr, stp.len);
+            if (dec_rv != 0) return c.NGTCP2_ERR_CRYPTO;
+        } else {
+            return c.NGTCP2_ERR_CRYPTO;
         }
 
         // 安装 1-RTT 应用数据密钥
@@ -1090,10 +1113,10 @@ fn recvCryptoDataCallback(
         if (c.ngtcp2_conn_install_tx_key(conn.?, &self.tls.c_ap_traffic, self.tls.c_ap_traffic.len, &tx_aead, &self.tls.app_tx.iv, self.tls.app_tx.iv.len, &tx_hp) != 0) return c.NGTCP2_ERR_CRYPTO;
 
         // 提交 Client Finished 握手消息
-        if (c.ngtcp2_conn_submit_crypto_data(conn.?, c.NGTCP2_CRYPTO_LEVEL_HANDSHAKE, client_fin.ptr, client_fin.len) != 0) return c.NGTCP2_ERR_CRYPTO;
+        if (c.ngtcp2_conn_submit_crypto_data(conn.?, c.NGTCP2_ENCRYPTION_LEVEL_HANDSHAKE, client_fin.ptr, client_fin.len) != 0) return c.NGTCP2_ERR_CRYPTO;
 
         // 通知 ngtcp2 TLS 握手消息已提交
-        c.ngtcp2_conn_handshake_completed(conn.?);
+        c.ngtcp2_conn_tls_handshake_completed(conn.?);
 
         return 0;
     }
@@ -1220,6 +1243,25 @@ fn getNewConnectionIdCallback(
     return 0;
 }
 
+fn getNewConnectionId2Callback(
+    conn: ?*c.ngtcp2_conn,
+    cid: ?*c.ngtcp2_cid,
+    token: ?*c.ngtcp2_stateless_reset_token,
+    cidlen: usize,
+    user_data: ?*anyopaque,
+) callconv(.c) c_int {
+    _ = conn;
+    _ = user_data;
+    if (cid) |c_cid| {
+        c_cid.datalen = @intCast(cidlen);
+        quic_tls.fillRandom(c_cid.data[0..cidlen]);
+    }
+    if (token) |t| {
+        quic_tls.fillRandom(t.data[0..16]);
+    }
+    return 0;
+}
+
 fn removeConnectionIdCallback(conn: ?*c.ngtcp2_conn, cid: [*c]const c.ngtcp2_cid, user_data: ?*anyopaque) callconv(.c) c_int {
     _ = conn;
     _ = cid;
@@ -1289,6 +1331,15 @@ fn getPathChallengeDataCallback(conn: ?*c.ngtcp2_conn, data: [*c]u8, user_data: 
     _ = conn;
     _ = user_data;
     quic_tls.fillRandom(data[0..c.NGTCP2_PATH_CHALLENGE_DATALEN]);
+    return 0;
+}
+
+fn getPathChallengeData2Callback(conn: ?*c.ngtcp2_conn, data: ?*c.ngtcp2_path_challenge_data, user_data: ?*anyopaque) callconv(.c) c_int {
+    _ = conn;
+    _ = user_data;
+    if (data) |d| {
+        quic_tls.fillRandom(d.data[0..c.NGTCP2_PATH_CHALLENGE_DATALEN]);
+    }
     return 0;
 }
 

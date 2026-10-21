@@ -247,6 +247,16 @@ pub const Worker = struct {
                 self.tickAwaitingConns();
             }
 
+            // H3 握手重试：ngtcp2 首次 write_pkt 可能返回 0（CRYPTO 帧尚未排队），
+            // ET 模式下 EPOLLOUT 只投递一次，需主动重试 driveSend 驱动握手完成
+            if (self.http3_conns) |conns| {
+                for (conns) |*conn| {
+                    if (conn.state == .handshaking) {
+                        conn.driveSend(self.epoll_fd, &self.metrics) catch {};
+                    }
+                }
+            }
+
             // 周期性维护（~10Hz）：连接超时检测 + 退避到期重连
             const now = time.nanoTimestamp();
             if (now - self.last_scan_ns >= 100_000_000) {

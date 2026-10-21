@@ -34,7 +34,7 @@ pub fn build(b: *std.Build) void {
     bench_mod.linkSystemLibrary("crypto", .{});
 
     const static_ngtcp2 = b.option(bool, "static-ngtcp2", "Statically link libngtcp2.a") orelse true;
-    const static_ngtcp2_path = "/usr/lib/x86_64-linux-gnu/libngtcp2.a";
+    const static_ngtcp2_path = "/usr/local/lib/libngtcp2.a";
 
     if (static_ngtcp2) {
         bench_mod.addObjectFile(.{ .cwd_relative = static_ngtcp2_path });
@@ -42,7 +42,8 @@ pub fn build(b: *std.Build) void {
         bench_mod.linkSystemLibrary("ngtcp2", .{});
     }
 
-    // 包含 ngtcp2 头文件路径
+    // 包含 ngtcp2 v1.25.0 头文件路径（优先 /usr/local，回退 /usr）
+    bench_mod.addIncludePath(.{ .cwd_relative = "/usr/local/include" });
     bench_mod.addIncludePath(.{ .cwd_relative = "/usr/include" });
     bench_mod.addIncludePath(b.path("../zlquic/src/engine/ngtcp2"));
 
@@ -69,6 +70,7 @@ pub fn build(b: *std.Build) void {
     } else {
         tests_mod.linkSystemLibrary("ngtcp2", .{});
     }
+    tests_mod.addIncludePath(.{ .cwd_relative = "/usr/local/include" });
     tests_mod.addIncludePath(.{ .cwd_relative = "/usr/include" });
     tests_mod.addIncludePath(b.path("../zlquic/src/engine/ngtcp2"));
 
