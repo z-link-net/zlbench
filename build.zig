@@ -1,8 +1,44 @@
 const std = @import("std");
 
+/// 配置 ngtcp2 链接与头文件路径（去除硬编码 /usr/local）：
+/// 1) -Dngtcp2-prefix=<prefix> 指定安装前缀（默认 /usr/local）
+/// 2) -Dngtcp2-lib=<path>      显式指定库文件（.a 或 .so）
+/// 3) -Dstatic-ngtcp2=false    改用 linkSystemLibrary 搜索系统库（如发行版 libngtcp2-dev）
+/// 头文件路径：<prefix>/include 优先，/usr/include 兜底，zlquic 绑定目录补充。
+const Ngtcp2Config = struct {
+    prefix: []const u8,
+    lib_override: ?[]const u8,
+    prefer_static: bool,
+};
+
+fn ngtcp2Config(b: *std.Build) Ngtcp2Config {
+    return .{
+        .prefix = b.option([]const u8, "ngtcp2-prefix", "ngtcp2 install prefix (default: /usr/local)") orelse "/usr/local",
+        .lib_override = b.option([]const u8, "ngtcp2-lib", "Explicit path to libngtcp2 (.a or .so)"),
+        .prefer_static = b.option(bool, "static-ngtcp2", "Link <prefix>/lib/libngtcp2.a (default: true)") orelse true,
+    };
+}
+
+fn configureNgtcp2(b: *std.Build, mod: *std.Build.Module, cfg: Ngtcp2Config) void {
+    if (cfg.lib_override) |p| {
+        mod.addObjectFile(.{ .cwd_relative = p });
+    } else if (cfg.prefer_static) {
+        const p = std.fs.path.join(b.allocator, &.{ cfg.prefix, "lib", "libngtcp2.a" }) catch @panic("OOM");
+        mod.addObjectFile(.{ .cwd_relative = p });
+    } else {
+        mod.addLibraryPath(.{ .cwd_relative = std.fs.path.join(b.allocator, &.{ cfg.prefix, "lib" }) catch @panic("OOM") });
+        mod.linkSystemLibrary("ngtcp2", .{});
+    }
+
+    mod.addIncludePath(.{ .cwd_relative = std.fs.path.join(b.allocator, &.{ cfg.prefix, "include" }) catch @panic("OOM") });
+    mod.addIncludePath(.{ .cwd_relative = "/usr/include" });
+    mod.addIncludePath(b.path("../zlquic/src/engine/ngtcp2"));
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const ngtcp2 = ngtcp2Config(b);
 
     // 依赖 zlcore (posix backend, 不需要 AF_XDP/zlstack 驱动，压机标准 Linux 协议栈)
     const Backend = enum { posix, zlstack };
@@ -33,19 +69,7 @@ pub fn build(b: *std.Build) void {
     bench_mod.linkSystemLibrary("ssl", .{});
     bench_mod.linkSystemLibrary("crypto", .{});
 
-    const static_ngtcp2 = b.option(bool, "static-ngtcp2", "Statically link libngtcp2.a") orelse true;
-    const static_ngtcp2_path = "/usr/local/lib/libngtcp2.a";
-
-    if (static_ngtcp2) {
-        bench_mod.addObjectFile(.{ .cwd_relative = static_ngtcp2_path });
-    } else {
-        bench_mod.linkSystemLibrary("ngtcp2", .{});
-    }
-
-    // 包含 ngtcp2 v1.25.0 头文件路径（优先 /usr/local，回退 /usr）
-    bench_mod.addIncludePath(.{ .cwd_relative = "/usr/local/include" });
-    bench_mod.addIncludePath(.{ .cwd_relative = "/usr/include" });
-    bench_mod.addIncludePath(b.path("../zlquic/src/engine/ngtcp2"));
+    configureNgtcp2(b, bench_mod, ngtcp2);
 
     const exe = b.addExecutable(.{
         .name = "zlbench",
@@ -65,14 +89,8 @@ pub fn build(b: *std.Build) void {
     tests_mod.addImport("zlquic", zlquic_dep.module("zlquic"));
     tests_mod.linkSystemLibrary("ssl", .{});
     tests_mod.linkSystemLibrary("crypto", .{});
-    if (static_ngtcp2) {
-        tests_mod.addObjectFile(.{ .cwd_relative = static_ngtcp2_path });
-    } else {
-        tests_mod.linkSystemLibrary("ngtcp2", .{});
-    }
-    tests_mod.addIncludePath(.{ .cwd_relative = "/usr/local/include" });
-    tests_mod.addIncludePath(.{ .cwd_relative = "/usr/include" });
-    tests_mod.addIncludePath(b.path("../zlquic/src/engine/ngtcp2"));
+
+    configureNgtcp2(b, tests_mod, ngtcp2);
 
     const unit_tests = b.addTest(.{
         .root_module = tests_mod,

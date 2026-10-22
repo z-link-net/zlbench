@@ -18,6 +18,21 @@ pub fn main(init: std.process.Init.Minimal) !void {
         return err;
     };
     defer config.deinit(allocator);
+    // 目标主机名 → IPv4 地址（字面量直接复用；主机名走 getaddrinfo）
+    var target_ip_owned: ?[]u8 = null;
+    defer if (target_ip_owned) |ip| allocator.free(ip);
+    if (config.url.host.len > 0) {
+        const resolved = cli.resolveHostIpv4(allocator, config.url.host) catch |err| {
+            if (err == error.DnsResolutionFailed) {
+                std.debug.print("Error: cannot resolve target host '{s}'\n", .{config.url.host});
+                std.process.exit(1);
+            }
+            return err;
+        };
+        config.target_ip = resolved;
+        // DNS 解析返回的是新分配切片，需回收；字面量情形复用 argv 内存
+        if (resolved.ptr != config.url.host.ptr) target_ip_owned = @constCast(resolved);
+    }
     var effective_config = config;
     effective_config.threads = @min(config.threads, config.connections);
 
@@ -157,7 +172,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
 
     const measured_duration = @as(f64, @floatFromInt(measured_end - start_time)) / 1_000_000_000.0;
-    const agg = metrics.AggregatedMetrics.aggregate(worker_metrics, measured_duration, config.connections, config.streams);
+    const agg = metrics.AggregatedMetrics.aggregate(worker_metrics, measured_duration, config.connections, config.streams, config.tolerate_errors);
 
     if (config.json_output) {
         agg.printJson();

@@ -193,33 +193,6 @@ pub const WorkerMetrics = struct {
         self.rate_tokens = @min(burst, self.rate_tokens + @as(f64, @floatFromInt(count)));
     }
 
-    /// 重置所有度量（用于 warmup 结束后清零再正式计时）。保留限速配置。
-    pub fn resetForWarmup(self: *WorkerMetrics) void {
-        self.requests_sent = 0;
-        self.requests_completed = 0;
-        self.status_2xx = 0;
-        self.status_3xx = 0;
-        self.status_4xx = 0;
-        self.status_5xx = 0;
-        self.status_other = 0;
-        self.errors_connect = 0;
-        self.errors_timeout = 0;
-        self.errors_read_write = 0;
-        self.bytes_received = 0;
-        self.bytes_sent = 0;
-        self.handshake_time_ns_sum = 0;
-        self.handshake_count = 0;
-        self.latency = .{};
-        self.latency_co = .{};
-        self.rate_expected_emit_ns = 0;
-        self.last_acquired_sched_ns = 0;
-        self.requests_failed = 0;
-        self.requests_aborted_at_stop = 0;
-        self.measurement_active = false;
-        self.rate_tokens = 0;
-        self.rate_last_ns = 0;
-    }
-
     pub fn recordCompletion(self: *WorkerMetrics, status: u16, latency_ns: u64) void {
         self.requests_completed += 1;
         self.latency.record(latency_ns);
@@ -364,7 +337,7 @@ pub const AggregatedMetrics = struct {
     latency_co: LatencyHistogram = .{},
     failure_latency: LatencyHistogram = .{},
 
-    pub fn aggregate(workers: []const WorkerMetrics, duration_s: f64, concurrency: usize, streams: usize) AggregatedMetrics {
+    pub fn aggregate(workers: []const WorkerMetrics, duration_s: f64, concurrency: usize, streams: usize, tolerate_errors: bool) AggregatedMetrics {
         var agg = AggregatedMetrics{
             .total_workers = workers.len,
             .concurrency = concurrency,
@@ -402,7 +375,7 @@ pub const AggregatedMetrics = struct {
         const terminal = agg.requests_completed + agg.requests_failed + agg.requests_aborted_at_stop;
         agg.requests_inflight = if (agg.requests_sent >= terminal) agg.requests_sent - terminal else 0;
         const status_total = agg.status_2xx + agg.status_3xx + agg.status_4xx + agg.status_5xx + agg.status_other;
-        agg.validity_reason = agg.computeValidityReason(status_total, terminal);
+        agg.validity_reason = agg.computeValidityReason(status_total, terminal, tolerate_errors);
         agg.valid = std.mem.eql(u8, agg.validity_reason, "valid");
 
         if (duration_s > 0.0) {
@@ -417,14 +390,16 @@ pub const AggregatedMetrics = struct {
         return agg;
     }
 
-    fn computeValidityReason(self: *const AggregatedMetrics, status_total: u64, terminal: u64) []const u8 {
+    fn computeValidityReason(self: *const AggregatedMetrics, status_total: u64, terminal: u64, tolerate_errors: bool) []const u8 {
         if (!std.math.isFinite(self.duration_s) or self.duration_s <= 0.0) return "invalid_measurement_window";
         if (self.requests_sent == 0) return "zero_requests_sent";
-        if (self.requests_completed == 0 or self.status_2xx == 0) return "no_successful_2xx_response";
         if (self.requests_inflight != 0 or self.requests_sent != terminal) return "request_count_not_conserved";
-        if (self.requests_failed != 0 or self.errors_connect != 0 or self.errors_timeout != 0 or self.errors_read_write != 0) return "request_or_transport_errors";
         if (status_total != self.requests_completed) return "response_status_count_mismatch";
         if (self.latency.count != self.requests_completed or self.failure_latency.count != self.requests_failed) return "latency_sample_count_mismatch";
+        if (tolerate_errors) return "valid";
+        // 严格门禁（默认 fail-closed）：
+        if (self.requests_completed == 0 or self.status_2xx == 0) return "no_successful_2xx_response";
+        if (self.requests_failed != 0 or self.errors_connect != 0 or self.errors_timeout != 0 or self.errors_read_write != 0) return "request_or_transport_errors";
         if (self.status_3xx != 0 or self.status_4xx != 0 or self.status_5xx != 0 or self.status_other != 0) return "non_2xx_response";
         return "valid";
     }
@@ -692,12 +667,12 @@ test "fractional per-worker rate composes to aggregate rate without startup burs
 test "sample validity rejects transport errors and request failures" {
     var worker = WorkerMetrics{ .requests_sent = 1, .requests_completed = 1, .status_2xx = 1 };
     worker.latency.record(1_000_000);
-    try std.testing.expect(AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, 1, 1, 1).valid);
+    try std.testing.expect(AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, 1, 1, 1, false).valid);
     worker.errors_connect = 1;
-    try std.testing.expect(!AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, 1, 1, 1).valid);
+    try std.testing.expect(!AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, 1, 1, 1, false).valid);
     worker.errors_connect = 0;
     worker.requests_failed = 1;
-    try std.testing.expect(!AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, 1, 1, 1).valid);
+    try std.testing.expect(!AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, 1, 1, 1, false).valid);
 }
 
 test "sample validity rejects nonpositive or nonfinite measurement windows" {
@@ -711,8 +686,8 @@ test "sample validity rejects nonpositive or nonfinite measurement windows" {
             break :blk hist;
         },
     };
-    try std.testing.expectEqualStrings("invalid_measurement_window", AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, 0, 1, 1).validity_reason);
-    try std.testing.expectEqualStrings("invalid_measurement_window", AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, std.math.nan(f64), 1, 1).validity_reason);
+    try std.testing.expectEqualStrings("invalid_measurement_window", AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, 0, 1, 1, false).validity_reason);
+    try std.testing.expectEqualStrings("invalid_measurement_window", AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, std.math.nan(f64), 1, 1, false).validity_reason);
 }
 
 test "terminals at cutoff are aborted and excluded from response latency" {
@@ -727,9 +702,18 @@ test "terminals at cutoff are aborted and excluded from response latency" {
     try std.testing.expectEqual(@as(u64, 1), worker.requests_completed);
     try std.testing.expectEqual(@as(u64, 1), worker.requests_aborted_at_stop);
     try std.testing.expectEqual(@as(u64, 1), worker.latency.count);
-    const agg = AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, 1, 1, 1);
+    const agg = AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, 1, 1, 1, false);
     try std.testing.expect(agg.valid);
     try std.testing.expectEqual(@as(u64, 0), agg.requests_inflight);
+}
+
+test "tolerate-errors relaxes gating but keeps conservation" {
+    var worker = WorkerMetrics{ .requests_sent = 1, .requests_completed = 1, .status_5xx = 1, .errors_connect = 1 };
+    worker.latency.record(1_000_000);
+    try std.testing.expect(!AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, 1, 1, 1, false).valid);
+    try std.testing.expect(AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, 1, 1, 1, true).valid);
+    worker.requests_sent = 2;
+    try std.testing.expect(!AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, 1, 1, 1, true).valid);
 }
 
 test "coordinated omission records wait plus service latency when rate limited" {
@@ -754,7 +738,7 @@ test "coordinated omission records wait plus service latency when rate limited" 
     try std.testing.expectEqual(@as(u64, 5_000_000), worker.latency.min_ns);
     try std.testing.expectEqual(@as(u64, 25_000_000), worker.latency_co.min_ns);
 
-    const agg = AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, 1, 1, 1);
+    const agg = AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, 1, 1, 1, false);
     try std.testing.expectEqual(@as(u64, 1), agg.latency_co.count);
     try std.testing.expectEqual(@as(u64, 25_000_000), agg.latency_co.min_ns);
 }

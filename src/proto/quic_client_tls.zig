@@ -65,6 +65,8 @@ pub const QuicClientTls = struct {
         host: []const u8,
         local_tp: []const u8,
     ) !usize {
+        if (host.len > 0xFFFF or local_tp.len > 0xFFFF) return error.BufferTooSmall;
+        if (buf.len < 1024) return error.BufferTooSmall;
         var p: usize = 0;
 
         // Handshake Header: Type=0x01 (ClientHello), Length=3 bytes (先留空待回填)
@@ -80,11 +82,9 @@ pub const QuicClientTls = struct {
         fillRandom(buf[p .. p + 32]);
         p += 32;
 
-        // Legacy Session ID (32B)
-        buf[p] = 32;
+        // Legacy Session ID（TLS 1.3 要求为空，否则服务端拒绝）
+        buf[p] = 0;
         p += 1;
-        fillRandom(buf[p .. p + 32]);
-        p += 32;
 
         // Cipher Suites: 1 suite (TLS_AES_128_GCM_SHA256 = 0x1301)
         std.mem.writeInt(u16, buf[p..][0..2], 2, .big);
@@ -104,6 +104,7 @@ pub const QuicClientTls = struct {
         const ext_start = p;
 
         // 1. supported_versions (0x002b) -> TLS 1.3 (0x0304)
+        if (p + 7 > buf.len) return error.BufferTooSmall;
         std.mem.writeInt(u16, buf[p..][0..2], 0x002b, .big);
         p += 2;
         std.mem.writeInt(u16, buf[p..][0..2], 3, .big); // ext len
@@ -114,6 +115,7 @@ pub const QuicClientTls = struct {
         p += 2;
 
         // 2. supported_groups (0x000a) -> X25519 (0x001d)
+        if (p + 8 > buf.len) return error.BufferTooSmall;
         std.mem.writeInt(u16, buf[p..][0..2], 0x000a, .big);
         p += 2;
         std.mem.writeInt(u16, buf[p..][0..2], 4, .big); // ext len
@@ -124,6 +126,7 @@ pub const QuicClientTls = struct {
         p += 2;
 
         // 3. key_share (0x0033) -> X25519 Client Pub Key
+        if (p + 44 > buf.len) return error.BufferTooSmall;
         std.mem.writeInt(u16, buf[p..][0..2], 0x0033, .big);
         p += 2;
         std.mem.writeInt(u16, buf[p..][0..2], 38, .big); // ext len (2+2+2+32)
@@ -139,6 +142,7 @@ pub const QuicClientTls = struct {
 
         // 4. server_name (SNI = 0x0000)
         if (host.len > 0) {
+            if (p + 9 + host.len > buf.len) return error.BufferTooSmall;
             std.mem.writeInt(u16, buf[p..][0..2], 0x0000, .big);
             p += 2;
             const sni_list_len = host.len + 3;
@@ -155,6 +159,7 @@ pub const QuicClientTls = struct {
         }
 
         // 5. ALPN (0x0010) -> "h3"
+        if (p + 9 > buf.len) return error.BufferTooSmall;
         std.mem.writeInt(u16, buf[p..][0..2], 0x0010, .big);
         p += 2;
         std.mem.writeInt(u16, buf[p..][0..2], 5, .big); // ext len
@@ -166,8 +171,24 @@ pub const QuicClientTls = struct {
         @memcpy(buf[p .. p + 2], "h3");
         p += 2;
 
-        // 6. quic_transport_parameters (0x39)
+        // 6. signature_algorithms (0x000d)：TLS 1.3 服务端据此选择 CertificateVerify 算法
+        //    证书不校验，但必须声明支持集合，否则服务端直接握手失败
+        if (p + 16 > buf.len) return error.BufferTooSmall;
+        const sig_algs = [_]u16{ 0x0804, 0x0401, 0x0403, 0x0503, 0x0805 }; // rsa_pss_rsae_sha256, rsa_pkcs1_sha256, ecdsa_sha256, ecdsa_sha384, rsa_pss_rsae_sha384
+        std.mem.writeInt(u16, buf[p..][0..2], 0x000d, .big);
+        p += 2;
+        std.mem.writeInt(u16, buf[p..][0..2], @intCast(2 + sig_algs.len * 2), .big); // ext len
+        p += 2;
+        std.mem.writeInt(u16, buf[p..][0..2], @intCast(sig_algs.len * 2), .big); // vector len
+        p += 2;
+        for (sig_algs) |alg| {
+            std.mem.writeInt(u16, buf[p..][0..2], alg, .big);
+            p += 2;
+        }
+
+        // 7. quic_transport_parameters (0x39)
         if (local_tp.len > 0) {
+            if (p + 4 + local_tp.len > buf.len) return error.BufferTooSmall;
             std.mem.writeInt(u16, buf[p..][0..2], 0x0039, .big);
             p += 2;
             std.mem.writeInt(u16, buf[p..][0..2], @intCast(local_tp.len), .big);
@@ -366,8 +387,12 @@ pub const QuicClientTls = struct {
 
 test "QuicClientTls key generation and ClientHello" {
     var tls_client = QuicClientTls.init();
-    var buf: [512]u8 = undefined;
+    var buf: [4096]u8 = undefined;
     const len = try tls_client.buildClientHello(&buf, "192.168.2.148", &.{ 0x04, 0x04, 0x80, 0x10, 0x00, 0x00 });
     try std.testing.expect(len > 100);
     try std.testing.expectEqual(@as(u8, 0x01), buf[0]);
+
+    // 容量守卫：过小缓冲必须报错而非越界写
+    var small: [512]u8 = undefined;
+    try std.testing.expectError(error.BufferTooSmall, tls_client.buildClientHello(&small, "x", &.{}));
 }

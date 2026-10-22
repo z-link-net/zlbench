@@ -42,6 +42,8 @@ pub const StreamSlot = struct {
     active: bool = false,
     measured: bool = false,
     recv_offset: u64 = 0,
+    // 该流已送入 ngtcp2 的请求流字节数（HEADERS+DATA 前缀+body，见 req_stream）
+    offered: usize = 0,
     response: H3ResponseParser = .{},
 };
 
@@ -256,16 +258,19 @@ pub const Http3Conn = struct {
     // fillStreams 批处理暂存：sendmmsg 成功才提交 active/requests_sent，失败回滚流（P0-4）
     fill_pend_sid: [16]i64 = undefined,
     fill_pend_slot: [16]?*StreamSlot = undefined,
-    fill_pend_start: [16]u64 = undefined,
     fill_pend_sched: [16]u64 = undefined,
+    fill_pend_first: [16]bool = undefined,
 
     qpack_req_buf: [2048]u8 = undefined,
     qpack_req_len: usize = 0,
+    // 预组装的完整请求流字节：HEADERS 帧 + DATA 帧（含 body），全部流共享
+    req_stream: []u8 = &.{},
+    req_stream_len: usize = 0,
     data: ?[]const u8 = null,
 
     metrics: ?*metrics.WorkerMetrics = null,
-    hs_flight_buf: [4096]u8 = undefined,
-    hs_flight_len: usize = 0,
+    // 服务端握手飞行数据缓冲（EE+Cert+CV+Finished），动态增长防大证书链溢出
+    hs_flight: std.ArrayListUnmanaged(u8) = .empty,
 
     hs_start_ns: u64 = 0,
     hs_done: bool = false,
@@ -327,6 +332,45 @@ pub const Http3Conn = struct {
             data_len,
         );
 
+        // 预组装完整请求流字节（HEADERS 帧 + DATA 帧 + body），所有流共享一份
+        {
+            var rs: std.ArrayListUnmanaged(u8) = .empty;
+            errdefer rs.deinit(allocator);
+            // HEADERS 帧：Type=0x01 + VarInt Length + QPACK 头块
+            try rs.append(allocator, 0x01);
+            const qpack_len = conn.qpack_req_len;
+            if (qpack_len < 64) {
+                try rs.append(allocator, @intCast(qpack_len));
+            } else if (qpack_len < 16384) {
+                try rs.append(allocator, @intCast(0x40 | ((qpack_len >> 8) & 0x3F)));
+                try rs.append(allocator, @intCast(qpack_len & 0xFF));
+            } else {
+                try rs.append(allocator, @intCast(0x80 | ((qpack_len >> 24) & 0x3F)));
+                try rs.append(allocator, @intCast((qpack_len >> 16) & 0xFF));
+                try rs.append(allocator, @intCast((qpack_len >> 8) & 0xFF));
+                try rs.append(allocator, @intCast(qpack_len & 0xFF));
+            }
+            try rs.appendSlice(allocator, conn.qpack_req_buf[0..qpack_len]);
+            // DATA 帧：Type=0x00 + VarInt Length + body
+            if (data) |d| {
+                try rs.append(allocator, 0x00);
+                if (d.len < 64) {
+                    try rs.append(allocator, @intCast(d.len));
+                } else if (d.len < 16384) {
+                    try rs.append(allocator, @intCast(0x40 | ((d.len >> 8) & 0x3F)));
+                    try rs.append(allocator, @intCast(d.len & 0xFF));
+                } else {
+                    try rs.append(allocator, @intCast(0x80 | ((d.len >> 24) & 0x3F)));
+                    try rs.append(allocator, @intCast((d.len >> 16) & 0xFF));
+                    try rs.append(allocator, @intCast((d.len >> 8) & 0xFF));
+                    try rs.append(allocator, @intCast(d.len & 0xFF));
+                }
+                try rs.appendSlice(allocator, d);
+            }
+            conn.req_stream = try rs.toOwnedSlice(allocator);
+            conn.req_stream_len = conn.req_stream.len;
+        }
+
         return conn;
     }
 
@@ -348,6 +392,8 @@ pub const Http3Conn = struct {
             c.ngtcp2_conn_del(cn);
             self.conn = null;
         }
+        self.hs_flight.deinit(self.allocator);
+        if (self.req_stream.len > 0) self.allocator.free(self.req_stream);
         self.crypto_prov.destroy();
         self.allocator.free(self.stream_slots);
     }
@@ -573,53 +619,18 @@ pub const Http3Conn = struct {
                 }
             }
         }
+        _ = c.ngtcp2_conn_update_pkt_tx_time(self.conn.?, now);
     }
 
-    /// 发射 HTTP/3 请求流，填充在途并发槽位
+    /// 发射 HTTP/3 请求流，填充在途并发槽位。
+    /// writev_stream 单次只写一个包，因此一个请求可跨多个包：
+    /// 大 body 时循环调用直到写完或流控/拥塞阻塞，剩余字节由后续 fillStreams 续传。
     pub fn fillStreams(self: *Http3Conn, m: *metrics.WorkerMetrics) void {
         if (self.state != .active or self.conn == null) return;
         self.openControlStreams();
 
         const now = time.nanoTimestamp();
-        var h3_header_frame: [2048 + 8]u8 = undefined;
-        // HTTP/3 HEADERS Frame: Type=0x01 (VarInt 1B) + Length (VarInt) + QPACK Payload
-        h3_header_frame[0] = 0x01;
-        const qpack_len = self.qpack_req_len;
-        var header_frame_prefix_len: usize = 0;
-        if (qpack_len < 64) {
-            h3_header_frame[1] = @intCast(qpack_len);
-            header_frame_prefix_len = 2;
-        } else {
-            h3_header_frame[1] = @intCast(0x40 | ((qpack_len >> 8) & 0x3F));
-            h3_header_frame[2] = @intCast(qpack_len & 0xFF);
-            header_frame_prefix_len = 3;
-        }
-        @memcpy(h3_header_frame[header_frame_prefix_len .. header_frame_prefix_len + qpack_len], self.qpack_req_buf[0..qpack_len]);
-        const frame_total_len = header_frame_prefix_len + qpack_len;
-
-        const data_payload = self.data orelse &.{};
-        const has_data = data_payload.len > 0;
-        var h3_data_header: [16]u8 = undefined;
-        var h3_data_header_len: usize = 0;
-        if (has_data) {
-            // HTTP/3 DATA Frame: Type=0x00 (VarInt) + Length (VarInt) + Payload
-            h3_data_header[0] = 0x00;
-            if (data_payload.len < 64) {
-                h3_data_header[1] = @intCast(data_payload.len);
-                h3_data_header_len = 2;
-            } else if (data_payload.len < 16384) {
-                h3_data_header[1] = @intCast(0x40 | ((data_payload.len >> 8) & 0x3F));
-                h3_data_header[2] = @intCast(data_payload.len & 0xFF);
-                h3_data_header_len = 3;
-            } else {
-                h3_data_header[1] = @intCast(0x80 | ((data_payload.len >> 24) & 0x3F));
-                h3_data_header[2] = @intCast((data_payload.len >> 16) & 0xFF);
-                h3_data_header[3] = @intCast((data_payload.len >> 8) & 0xFF);
-                h3_data_header[4] = @intCast(data_payload.len & 0xFF);
-                h3_data_header_len = 5;
-            }
-        }
-
+        const req_len = self.req_stream_len;
         const BATCH_SIZE = 16;
         var pkt_bufs: [BATCH_SIZE][1500]u8 = undefined;
         var iovs: [BATCH_SIZE]std.posix.iovec = undefined;
@@ -628,7 +639,10 @@ pub const Http3Conn = struct {
 
         for (self.stream_slots) |*slot| {
             if (m.measurement_end_ns != 0 and time.nanoTimestamp() >= m.measurement_end_ns) break;
-            if (!slot.active and self.active_stream_count < self.max_streams) {
+            const is_resume = slot.active and slot.offered < req_len;
+            if (slot.active and !is_resume) continue;
+            if (!slot.active) {
+                if (self.active_stream_count >= self.max_streams) break;
                 if (!m.tryAcquireRequest()) {
                     if (!self.awaiting_rate) {
                         self.awaiting_rate = true;
@@ -646,26 +660,32 @@ pub const Http3Conn = struct {
                     m.refundRequestTokens(1);
                     break;
                 }
+                // 先置槽位以绑定 ngtcp2 回调；metric 提交延后到首包 sendmmsg 成功
+                slot.stream_id = stream_id;
+                slot.active = true;
+                slot.measured = false;
+                slot.start_ns = now;
+                slot.sched_ns = m.last_acquired_sched_ns;
+                slot.recv_offset = 0;
+                slot.offered = 0;
+                slot.response.deinit(self.allocator);
+                slot.response = .{};
+                self.active_stream_count += 1;
+            }
 
-                var vecs: [3]c.ngtcp2_vec = undefined;
-                vecs[0] = c.ngtcp2_vec{
-                    .base = @constCast(&h3_header_frame),
-                    .len = frame_total_len,
-                };
-                var vec_count: usize = 1;
-                var total_expected_bytes = frame_total_len;
-                if (has_data) {
-                    vecs[1] = c.ngtcp2_vec{
-                        .base = @constCast(&h3_data_header),
-                        .len = h3_data_header_len,
-                    };
-                    vecs[2] = c.ngtcp2_vec{
-                        .base = @constCast(data_payload.ptr),
-                        .len = data_payload.len,
-                    };
-                    vec_count = 3;
-                    total_expected_bytes += h3_data_header_len + data_payload.len;
+            // 循环 writev_stream 生成该流剩余请求字节的包
+            while (slot.offered < req_len) {
+                if (batch_count >= BATCH_SIZE) {
+                    self.flushRequestBatch(m, batch_count, &msgs);
+                    batch_count = 0;
+                    if (m.measurement_end_ns != 0 and time.nanoTimestamp() >= m.measurement_end_ns) break;
                 }
+                var vecs: [1]c.ngtcp2_vec = undefined;
+                vecs[0] = c.ngtcp2_vec{
+                    .base = @constCast(self.req_stream.ptr + slot.offered),
+                    .len = req_len - slot.offered,
+                };
+                const is_first_packet = slot.offered == 0;
                 var pdatalen: c.ngtcp2_ssize = 0;
                 const nwrite = c.ngtcp2_conn_writev_stream_versioned(
                     self.conn.?,
@@ -676,52 +696,51 @@ pub const Http3Conn = struct {
                     pkt_bufs[batch_count].len,
                     &pdatalen,
                     c.NGTCP2_WRITE_STREAM_FLAG_FIN,
-                    stream_id,
+                    slot.stream_id,
                     &vecs,
-                    vec_count,
+                    1,
                     now,
                 );
 
-
                 if (nwrite <= 0 or pdatalen <= 0) {
-                    // ngtcp2 无法生成包（拥塞控制等）：回滚刚打开的流，避免挂起
-                    _ = c.ngtcp2_conn_shutdown_stream(self.conn.?, 0, stream_id, c.NGTCP2_NO_ERROR);
-                    m.refundRequestTokens(1);
+                    // ngtcp2 无法生成更多包（拥塞/流控等）：
+                    // 首包未发出的流回滚（避免挂起），已发出首包的流保留，剩余数据后续续传
+                    if (slot.offered == 0) {
+                        _ = c.ngtcp2_conn_shutdown_stream(self.conn.?, 0, slot.stream_id, c.NGTCP2_NO_ERROR);
+                        self.active_stream_count -= 1;
+                        slot.active = false;
+                        slot.measured = false;
+                        m.refundRequestTokens(1);
+                    }
                     break;
                 }
-                if (pdatalen != @as(c.ngtcp2_ssize, @intCast(total_expected_bytes))) {
-                    // Do not count a partially serialized HEADERS frame as a request.
-                    _ = c.ngtcp2_conn_shutdown_stream(self.conn.?, 0, stream_id, c.NGTCP2_NO_ERROR);
-                    m.refundRequestTokens(1);
-                    m.recordReadWriteErrorAt(time.nanoTimestamp());
-                    break;
-                }
+                const pdlen: usize = @intCast(pdatalen);
+                if (pdlen == 0) break;
+                slot.offered += pdlen;
 
-                // 暂存待提交：仅 sendmmsg 成功后才置 active 与 requests_sent（P0-4）
-                self.fill_pend_sid[batch_count] = stream_id;
-                self.fill_pend_slot[batch_count] = slot;
-                self.fill_pend_start[batch_count] = now;
-                self.fill_pend_sched[batch_count] = m.last_acquired_sched_ns;
-
+                // 暂存待提交：仅 sendmmsg 成功后才置 measured/requests_sent（P0-4）
                 iovs[batch_count].base = &pkt_bufs[batch_count];
                 iovs[batch_count].len = @intCast(nwrite);
                 msgs[batch_count].hdr.iov = @ptrCast(&iovs[batch_count]);
                 msgs[batch_count].hdr.iovlen = 1;
+                self.fill_pend_sid[batch_count] = slot.stream_id;
+                self.fill_pend_slot[batch_count] = slot;
+                self.fill_pend_sched[batch_count] = slot.sched_ns;
+                self.fill_pend_first[batch_count] = is_first_packet;
                 batch_count += 1;
 
-                if (batch_count >= BATCH_SIZE) {
-                    self.flushRequestBatch(m, batch_count, &msgs);
-                    batch_count = 0;
-                }
+                if (slot.offered >= req_len) break; // FIN 已随末包发出
             }
         }
 
         if (batch_count > 0) {
             self.flushRequestBatch(m, batch_count, &msgs);
         }
+        _ = c.ngtcp2_conn_update_pkt_tx_time(self.conn.?, now);
     }
 
-    /// 提交批处理：sendmmsg 成功的流置 active + requests_sent，未发送的流 shutdown 回滚
+    /// 提交批处理：sendmmsg 成功的首包提交流（measured/requests_sent），
+    /// 未发出的首包 shutdown 回滚并退还令牌；续传包的丢失由 QUIC 丢包恢复处理
     fn flushRequestBatch(
         self: *Http3Conn,
         m: *metrics.WorkerMetrics,
@@ -730,8 +749,21 @@ pub const Http3Conn = struct {
     ) void {
         if (count == 0) return;
         if (m.measurement_end_ns != 0 and time.nanoTimestamp() >= m.measurement_end_ns) {
-            for (0..count) |i| _ = c.ngtcp2_conn_shutdown_stream(self.conn.?, 0, self.fill_pend_sid[i], c.NGTCP2_NO_ERROR);
-            m.refundRequestTokens(count);
+            // 窗口关闭：回滚本批首包未发出的流；已提交的流由 worker stop 收尾
+            for (0..count) |i| {
+                if (!self.fill_pend_first[i]) continue;
+                _ = c.ngtcp2_conn_shutdown_stream(self.conn.?, 0, self.fill_pend_sid[i], c.NGTCP2_NO_ERROR);
+                if (self.fill_pend_slot[i]) |slot| {
+                    if (slot.active) self.active_stream_count -= 1;
+                    slot.active = false;
+                    slot.measured = false;
+                }
+            }
+            var refunded: usize = 0;
+            for (0..count) |i| {
+                if (self.fill_pend_first[i]) refunded += 1;
+            }
+            m.refundRequestTokens(refunded);
             return;
         }
         const sent_raw = linux.sendmmsg(self.fd, msgs, @intCast(count), 0);
@@ -742,22 +774,34 @@ pub const Http3Conn = struct {
         }
         if (ok > count) ok = count;
 
-        // 提交成功发送的流
+        // 提交成功发出首包的流
         var i: usize = 0;
         while (i < ok) : (i += 1) {
             const sent_at = time.nanoTimestamp();
-            if (self.fill_pend_slot[i]) |slot| {
-                prepareStreamSlot(slot, self.fill_pend_sid[i], sent_at, self.fill_pend_sched[i], m.isMeasurementOpenAt(sent_at), self.allocator);
-                self.active_stream_count += 1;
-                if (slot.measured) m.requests_sent += 1;
+            if (self.fill_pend_first[i]) {
+                if (self.fill_pend_slot[i]) |slot| {
+                    slot.start_ns = sent_at;
+                    slot.measured = m.isMeasurementOpenAt(sent_at);
+                    if (slot.measured) m.requests_sent += 1;
+                }
             }
             m.recordBytesSentAt(@intCast(msgs[i].len), sent_at);
         }
-        // 回滚未发送的流：shutdown 以免 ngtcp2 招留挂起流（数据已从流缓冲移出，由后续新流重试）
+        // 回滚未发出首包的流：shutdown 以免 ngtcp2 招留挂起流
         while (i < count) : (i += 1) {
+            if (!self.fill_pend_first[i]) continue;
             _ = c.ngtcp2_conn_shutdown_stream(self.conn.?, 0, self.fill_pend_sid[i], c.NGTCP2_NO_ERROR);
+            if (self.fill_pend_slot[i]) |slot| {
+                if (slot.active) self.active_stream_count -= 1;
+                slot.active = false;
+                slot.measured = false;
+            }
         }
-        m.refundRequestTokens(count - ok);
+        var unsent_first: usize = 0;
+        for (i..count) |j| {
+            if (self.fill_pend_first[j]) unsent_first += 1;
+        }
+        m.refundRequestTokens(unsent_first);
     }
 
     pub fn isExpiryDue(self: *const Http3Conn, now: u64) bool {
@@ -993,7 +1037,7 @@ pub const Http3Conn = struct {
         self.state = .closed;
         self.active_stream_count = 0;
         self.control_streams_opened = false;
-        self.hs_flight_len = 0;
+        self.hs_flight.clearRetainingCapacity();
         self.last_activity_ns = 0;
         for (self.stream_slots) |*slot| {
             retireStreamSlot(slot, self.allocator);
@@ -1045,7 +1089,7 @@ fn clientInitialCallback(conn: ?*c.ngtcp2_conn, user_data: ?*anyopaque) callconv
     if (tp_len < 0) return c.NGTCP2_ERR_CALLBACK_FAILURE;
 
     self.tls = quic_tls.QuicClientTls.init();
-    var ch_buf: [512]u8 = undefined;
+    var ch_buf: [4096]u8 = undefined;
     const ch_len = self.tls.buildClientHello(&ch_buf, self.host, tp_buf[0..@intCast(tp_len)]) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
 
     // 3. 提交 ClientHello 到 INITIAL 级别
@@ -1189,12 +1233,12 @@ fn recvCryptoDataCallback(
     }
 
     if (encryption_level == c.NGTCP2_ENCRYPTION_LEVEL_HANDSHAKE) {
-        // 2. 缓冲 Handshake Flight 并解析
-        if (self.hs_flight_len + datalen > self.hs_flight_buf.len) return c.NGTCP2_ERR_NOMEM;
-        @memcpy(self.hs_flight_buf[self.hs_flight_len .. self.hs_flight_len + datalen], data[0..datalen]);
-        self.hs_flight_len += datalen;
+        // 2. 缓冲 Handshake Flight 并解析（动态增长，防大证书链溢出）
+        const HS_FLIGHT_MAX = 512 * 1024;
+        if (self.hs_flight.items.len + datalen > HS_FLIGHT_MAX) return c.NGTCP2_ERR_NOMEM;
+        self.hs_flight.appendSlice(self.allocator, data[0..datalen]) catch return c.NGTCP2_ERR_NOMEM;
 
-        const client_fin = self.tls.processHandshakeFlight(self.hs_flight_buf[0..self.hs_flight_len]) catch |err| {
+        const client_fin = self.tls.processHandshakeFlight(self.hs_flight.items) catch |err| {
             if (err == error.ServerFinishedNotFound) {
                 // 等待后续分片到达
                 return 0;
@@ -1457,9 +1501,40 @@ fn getPathChallengeData2Callback(conn: ?*c.ngtcp2_conn, data: ?*c.ngtcp2_path_ch
 }
 
 fn recvRetryCallback(conn: ?*c.ngtcp2_conn, hd: [*c]const c.ngtcp2_pkt_hd, user_data: ?*anyopaque) callconv(.c) c_int {
-    _ = conn;
-    _ = hd;
-    _ = user_data;
+    // RFC 9000 §17.2.5：收到 Retry 后必须以 Retry SCID 作为新 DCID 重派生 Initial 密钥
+    // 并重新安装（ngtcp2.h 明确要求），否则 Initial 包无法解密、握手必然失败。
+    if (conn == null or hd == null or user_data == null) return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    const self: *Http3Conn = @ptrCast(@alignCast(user_data.?));
+    const retry_hd = hd.*;
+
+    self.dcid = retry_hd.scid;
+    const dcid_slice = self.dcid.data[0..self.dcid.datalen];
+    const initial_sec = cp.deriveInitialSecrets(self.crypto_prov.provider(), dcid_slice) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
+
+    const tx_aead = ngtcp2_crypto.createAeadCtx(self.crypto_prov.provider(), &initial_sec.client_key, true) orelse return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    const tx_hp = ngtcp2_crypto.createHpCtx(self.crypto_prov.provider(), &initial_sec.client_hp) orelse return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    const rx_aead = ngtcp2_crypto.createAeadCtx(self.crypto_prov.provider(), &initial_sec.server_key, false) orelse return c.NGTCP2_ERR_CALLBACK_FAILURE;
+    const rx_hp = ngtcp2_crypto.createHpCtx(self.crypto_prov.provider(), &initial_sec.server_hp) orelse return c.NGTCP2_ERR_CALLBACK_FAILURE;
+
+    var initial_crypto_ctx = std.mem.zeroes(c.ngtcp2_crypto_ctx);
+    initial_crypto_ctx.aead.max_overhead = 16;
+    initial_crypto_ctx.max_encryption = (1 << 23);
+    initial_crypto_ctx.max_decryption_failure = (1 << 52);
+    c.ngtcp2_conn_set_initial_crypto_ctx(conn.?, &initial_crypto_ctx);
+    c.ngtcp2_conn_set_crypto_ctx(conn.?, &initial_crypto_ctx);
+
+    const irv = c.ngtcp2_conn_install_initial_key(
+        conn.?,
+        &rx_aead,
+        &initial_sec.server_iv,
+        &rx_hp,
+        &tx_aead,
+        &initial_sec.client_iv,
+        &tx_hp,
+        cp.IV_LEN,
+    );
+    if (irv != 0) return c.NGTCP2_ERR_CALLBACK_FAILURE;
+
     return 0;
 }
 

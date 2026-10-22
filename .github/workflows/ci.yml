@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    env:
+      NGTCP2_VERSION: 1.25.0
+      ZIG_VERSION: 0.16.0
+    steps:
+      - name: Checkout zlbench
+        uses: actions/checkout@v4
+        with:
+          repository: z-link-net/zlbench
+          path: zlbench
+      - name: Checkout zlcore
+        uses: actions/checkout@v4
+        with:
+          repository: z-link-net/zlcore
+          path: zlcore
+      - name: Checkout zlquic
+        uses: actions/checkout@v4
+        with:
+          repository: z-link-net/zlquic
+          path: zlquic
+      - name: Checkout zlstack-abi
+        uses: actions/checkout@v4
+        with:
+          repository: z-link-net/zlstack-abi
+          path: zlstack-abi
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            autoconf automake libtool pkg-config cmake build-essential \
+            libssl-dev nginx python3 python3-pip
+
+      - name: Install Zig ${{ env.ZIG_VERSION }}
+        run: |
+          curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-x86_64-${ZIG_VERSION}.tar.xz" -o /tmp/zig.tar.xz
+          sudo tar -xf /tmp/zig.tar.xz -C /opt
+          sudo ln -sf "/opt/zig-linux-x86_64-${ZIG_VERSION}/zig" /usr/local/bin/zig
+          zig version
+
+      - name: Build ngtcp2 ${{ env.NGTCP2_VERSION }} from source
+        run: |
+          git clone --depth 1 --branch "v${NGTCP2_VERSION}" https://github.com/ngtcp2/ngtcp2.git /tmp/ngtcp2
+          cd /tmp/ngtcp2
+          autoreconf -i
+          ./configure --prefix=/usr/local --enable-static --disable-shared --without-openssl --without-gnutls
+          make -j"$(nproc)"
+          sudo make install
+
+      - name: Install aioquic (H3 e2e server)
+        run: |
+          python3 -m pip install --break-system-packages aioquic || python3 -m pip install aioquic
+
+      - name: Build + unit tests
+        working-directory: zlbench
+        run: zig build test --summary all
+
+      - name: Build release binary
+        working-directory: zlbench
+        run: zig build -Doptimize=ReleaseFast
+
+      - name: CLI correctness gate (H1, strict fail-closed)
+        working-directory: zlbench
+        run: python3 scripts/test_cli_gate.py
+
+      - name: H2/H3 integration gate (nginx + aioquic)
+        working-directory: zlbench
+        run: bash scripts/test_integration.sh

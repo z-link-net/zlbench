@@ -25,6 +25,8 @@ pub const StreamSlot = struct {
     last_status: u16 = 0,
     measured: bool = false,
     wu_pending: u64 = 0, // 该流已消费但尚未回 WINDOW_UPDATE 的 DATA 字节
+    win: u64 = 65535, // 该流可发送的剩余字节（服务端初始窗口，WINDOW_UPDATE 递增）
+    data_sent: usize = 0, // 该流已排队发送的请求体字节数
 };
 
 fn prepareRequestSlotAt(slot: *StreamSlot, stream_id: u32, dispatch_ns: u64, sched_ns: u64, m: *metrics.WorkerMetrics) bool {
@@ -76,6 +78,12 @@ pub const Http2Conn = struct {
 
     // 连接级 flow control 已消费未回 WINDOW_UPDATE 的 DATA 字节
     conn_wu_pending: u64 = 0,
+    // 发送侧 flow control（服务端声明的窗口）：连接级 / 每流 / MAX_FRAME_SIZE
+    srv_conn_window: u64 = 65535,
+    srv_initial_window_size: u64 = 65535,
+    srv_max_frame_size: u32 = 16384,
+    // 服务端 GOAWAY：停止新建流，等在途流完结后优雅重连
+    goaway: bool = false,
 
     hs_start_ns: u64 = 0,
     hs_done: bool = false,
@@ -275,6 +283,14 @@ pub const Http2Conn = struct {
                 const alpn_h2 = "\x02h2";
                 _ = c.SSL_set_alpn_protos(self.ssl, alpn_h2, alpn_h2.len);
                 _ = c.SSL_set_connect_state(self.ssl);
+                // SNI（虚拟主机/CDN 必需；IP 时服务端忽略）
+                if (self.host.len > 0) {
+                    const host_c = std.fmt.allocPrintSentinel(std.heap.c_allocator, "{s}", .{self.host}, 0) catch null;
+                    if (host_c) |h| {
+                        _ = c.SSL_set_tlsext_host_name(self.ssl, h.ptr);
+                        std.heap.c_allocator.free(h);
+                    }
+                }
             }
 
             self.state = .tls_handshaking;
@@ -349,17 +365,20 @@ pub const Http2Conn = struct {
         try self.driveLoop(epoll_fd, m);
     }
 
-    /// 开启并发流填充管道
+    /// 开启并发流填充管道：既开新流（HEADERS），也续传因流控/缓冲阻塞的请求体 DATA
     fn fillStreams(self: *Http2Conn, m: *metrics.WorkerMetrics) void {
+        if (self.state != .active) return;
+        if (self.goaway) return;
+        const data_len = if (self.data) |d| d.len else 0;
         for (self.stream_slots) |*slot| {
-            if (!slot.active and self.active_stream_count < self.max_streams) {
+            const has_pending_data = slot.active and slot.data_sent < data_len;
+            if (slot.active and !has_pending_data) continue;
+            if (!slot.active) {
                 // Stream ID limit (RFC 7540 §5.1.1): client stream IDs cannot exceed 2^31 - 1
                 if (self.next_stream_id >= 0x7FFF_FF00) break;
-                const data_payload = self.data orelse &.{};
-                const has_data = data_payload.len > 0;
-                const needed_send = 9 + self.hpack_req_len + (if (has_data) (9 + data_payload.len) else 0);
-                // Check queue capacity before consuming a request token.
-                if (self.send_len + needed_send > self.send_buf.len) break;
+                if (self.active_stream_count >= self.max_streams) break;
+                // 先校验 HEADERS 帧可入队，再消耗请求令牌
+                if (self.send_len + 9 + self.hpack_req_len > self.send_buf.len) break;
                 if (!m.tryAcquireRequest()) {
                     if (!self.awaiting_rate) {
                         self.awaiting_rate = true;
@@ -384,43 +403,67 @@ pub const Http2Conn = struct {
 
                 self.active_stream_count += 1;
                 if (slot.measured) m.requests_sent += 1;
+                slot.win = self.srv_initial_window_size;
+                slot.data_sent = 0;
 
-                // 写入 HEADERS 帧
-                // Length (24b)
+                // 写入 HEADERS 帧（Length 24b / Type 0x01 / Flags）
                 const payload_len = @as(u24, @intCast(self.hpack_req_len));
                 self.send_buf[self.send_len + 0] = @intCast((payload_len >> 16) & 0xFF);
                 self.send_buf[self.send_len + 1] = @intCast((payload_len >> 8) & 0xFF);
                 self.send_buf[self.send_len + 2] = @intCast(payload_len & 0xFF);
-                // Type: 0x01 (HEADERS)
                 self.send_buf[self.send_len + 3] = 0x01;
-                // Flags: 若有 body 仅置 END_HEADERS (0x04)；无 body 时置 END_STREAM | END_HEADERS (0x05)
-                self.send_buf[self.send_len + 4] = if (has_data) 0x04 else 0x05;
-                // Stream ID (31b)
+                // 有 body 时仅 END_HEADERS (0x04)；无 body 时 END_STREAM | END_HEADERS (0x05)
+                self.send_buf[self.send_len + 4] = if (data_len > 0) 0x04 else 0x05;
                 self.send_buf[self.send_len + 5] = @intCast((stream_id >> 24) & 0x7F);
                 self.send_buf[self.send_len + 6] = @intCast((stream_id >> 16) & 0xFF);
                 self.send_buf[self.send_len + 7] = @intCast((stream_id >> 8) & 0xFF);
                 self.send_buf[self.send_len + 8] = @intCast(stream_id & 0xFF);
-
-                // Payload
                 @memcpy(self.send_buf[self.send_len + 9 .. self.send_len + 9 + self.hpack_req_len], self.hpack_req_buf[0..self.hpack_req_len]);
                 self.send_len += 9 + self.hpack_req_len;
-
-                // 若包含请求体，紧随其后发送包含 END_STREAM 的 DATA 帧
-                if (has_data) {
-                    const d_len = @as(u24, @intCast(data_payload.len));
-                    self.send_buf[self.send_len + 0] = @intCast((d_len >> 16) & 0xFF);
-                    self.send_buf[self.send_len + 1] = @intCast((d_len >> 8) & 0xFF);
-                    self.send_buf[self.send_len + 2] = @intCast(d_len & 0xFF);
-                    self.send_buf[self.send_len + 3] = 0x00; // DATA
-                    self.send_buf[self.send_len + 4] = 0x01; // END_STREAM
-                    self.send_buf[self.send_len + 5] = @intCast((stream_id >> 24) & 0x7F);
-                    self.send_buf[self.send_len + 6] = @intCast((stream_id >> 16) & 0xFF);
-                    self.send_buf[self.send_len + 7] = @intCast((stream_id >> 8) & 0xFF);
-                    self.send_buf[self.send_len + 8] = @intCast(stream_id & 0xFF);
-                    @memcpy(self.send_buf[self.send_len + 9 .. self.send_len + 9 + data_payload.len], data_payload);
-                    self.send_len += 9 + data_payload.len;
-                }
             }
+            // 续传/发送请求体：分帧、尊重 MAX_FRAME_SIZE 与流控窗口
+            if (data_len > 0) {
+                self.writeDataFrames(slot);
+            }
+        }
+    }
+
+    /// 按服务端声明的流控窗口与 MAX_FRAME_SIZE 分帧发送请求体 DATA
+    fn writeDataFrames(self: *Http2Conn, slot: *StreamSlot) void {
+        const data_payload = self.data orelse return;
+        const data_len = data_payload.len;
+        while (slot.data_sent < data_len) {
+            if (self.send_len + 9 > self.send_buf.len) return;
+            const window = @min(self.srv_conn_window, slot.win);
+            if (window == 0) return; // 流控阻塞，等待服务端 WINDOW_UPDATE
+            const remaining = data_len - slot.data_sent;
+            var frame_len: usize = @min(remaining, self.srv_max_frame_size);
+            frame_len = @min(frame_len, @as(usize, @intCast(@min(window, @as(u64, std.math.maxInt(usize))))));
+            // 缓冲余量不足时缩小帧长，避免数据被截断入队
+            if (self.send_len + 9 + frame_len > self.send_buf.len) {
+                const space = self.send_buf.len - (self.send_len + 9);
+                if (space == 0) return;
+                frame_len = @min(frame_len, space);
+            }
+            if (frame_len == 0) return;
+            const is_last = slot.data_sent + frame_len == data_len;
+
+            // DATA 帧头
+            self.send_buf[self.send_len + 0] = @intCast((frame_len >> 16) & 0xFF);
+            self.send_buf[self.send_len + 1] = @intCast((frame_len >> 8) & 0xFF);
+            self.send_buf[self.send_len + 2] = @intCast(frame_len & 0xFF);
+            self.send_buf[self.send_len + 3] = 0x00; // DATA
+            self.send_buf[self.send_len + 4] = if (is_last) 0x01 else 0x00; // END_STREAM
+            self.send_buf[self.send_len + 5] = @intCast((slot.stream_id >> 24) & 0x7F);
+            self.send_buf[self.send_len + 6] = @intCast((slot.stream_id >> 16) & 0xFF);
+            self.send_buf[self.send_len + 7] = @intCast((slot.stream_id >> 8) & 0xFF);
+            self.send_buf[self.send_len + 8] = @intCast(slot.stream_id & 0xFF);
+            @memcpy(self.send_buf[self.send_len + 9 .. self.send_len + 9 + frame_len], data_payload[slot.data_sent .. slot.data_sent + frame_len]);
+            self.send_len += 9 + frame_len;
+
+            slot.data_sent += frame_len;
+            slot.win -= frame_len;
+            self.srv_conn_window -= frame_len;
         }
     }
 
@@ -439,14 +482,24 @@ pub const Http2Conn = struct {
                     const flushed = try self.flushSend(epoll_fd, m);
                     // 2. 接收对端数据并处理 HTTP/2 帧（可能累计 WU pending）
                     const read_active = try self.driveRead(epoll_fd, m);
+                    // driveRead 可能已重连/进入退避（fd 已关闭）：立即终止本轮后续操作
+                    if (self.state != .active) return;
                     // 3. 尝试回扩 flow control 窗口（send_buf 可能刚腾出空间）
                     self.trySendWindowUpdates();
                     // 4. 如果有流完结，补充新流
                     self.fillStreams(m);
+                    if (self.state != .active) return;
                     // 5. 发送本轮新排队的 WU / HEADERS
                     const flushed2 = try self.flushSend(epoll_fd, m);
 
-                    // 6. 若 Stream ID 耗尽且在途流已排空，优雅重连 (RFC 7540 §5.1.1)
+                    // 6. GOAWAY 后停止新建流；在途流排空则优雅重连
+                    if (self.goaway and self.active_stream_count == 0) {
+                        self.cleanup(epoll_fd);
+                        try self.startConnect(epoll_fd, m);
+                        return;
+                    }
+
+                    // 7. 若 Stream ID 耗尽且在途流已排空，优雅重连 (RFC 7540 §5.1.1)
                     if (self.next_stream_id >= 0x7FFF_FF00 and self.active_stream_count == 0) {
                         self.cleanup(epoll_fd);
                         try self.startConnect(epoll_fd, m);
@@ -493,7 +546,7 @@ pub const Http2Conn = struct {
                     const err = std.c._errno().*;
                     if (err == c.EAGAIN or err == c.EWOULDBLOCK) return false;
                 }
-                m.recordReadWriteErrorAt(time.nanoTimestamp());
+                if (self.hasMeasuredInflight()) m.recordReadWriteErrorAt(time.nanoTimestamp());
                 self.cleanup(epoll_fd);
                 try self.startConnect(epoll_fd, m);
                 return false;
@@ -511,8 +564,12 @@ pub const Http2Conn = struct {
     fn driveRead(self: *Http2Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) anyerror!bool {
         while (true) {
             if (self.recv_len >= self.recv_buf.len) {
-                // 防御缓冲区溢出，压缩已读数据
-                self.recv_len = 0;
+                // 帧不超过服务端 MAX_FRAME_SIZE(≤16777215) 但缓冲仅 32KB；
+                // 满缓冲说明存在残缺超长帧或解析缺陷，fail-closed 重连而非静默丢数据
+                m.recordReadWriteErrorAt(time.nanoTimestamp());
+                self.cleanup(epoll_fd);
+                try self.startConnect(epoll_fd, m);
+                return false;
             }
             const space = self.recv_buf.len - self.recv_len;
             const ptr = self.recv_buf[self.recv_len..].ptr;
@@ -581,6 +638,26 @@ pub const Http2Conn = struct {
                                 if (val > 0) {
                                     self.max_streams = @min(self.max_streams, @as(usize, @intCast(val)));
                                 }
+                            } else if (id == 0x02) { // SETTINGS_INITIAL_WINDOW_SIZE
+                                // 服务端调整流级发送窗口：对已开流按增量调整（RFC 7540 §6.5.2）
+                                const delta = @as(i64, @intCast(val)) - @as(i64, @intCast(self.srv_initial_window_size));
+                                self.srv_initial_window_size = val;
+                                if (delta != 0) {
+                                    for (self.stream_slots) |*slot| {
+                                        if (slot.active) {
+                                            if (delta > 0) {
+                                                slot.win +|= @intCast(delta);
+                                            } else if (slot.win > @as(u64, @intCast(-delta))) {
+                                                slot.win -= @intCast(-delta);
+                                            } else {
+                                                slot.win = 0;
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if (id == 0x05) { // SETTINGS_MAX_FRAME_SIZE
+                                const v = @max(@as(u32, 16384), @min(val, 16777215));
+                                self.srv_max_frame_size = v;
                             }
                         }
                         // 写入 9B SETTINGS ACK
@@ -614,7 +691,23 @@ pub const Http2Conn = struct {
                     self.completeStream(stream_id, &.{}, m);
                 },
                 0x08 => {
-                    // WINDOW_UPDATE：接受但不主动扩窗（压测响应体通常远小于初始窗口）
+                    // WINDOW_UPDATE：服务端回扩发送窗口，解锁请求体续传（RFC 7540 §6.9）
+                    if (length >= 4) {
+                        const increment = (@as(u64, payload[0] & 0x7F) << 24) |
+                            (@as(u64, payload[1]) << 16) |
+                            (@as(u64, payload[2]) << 8) |
+                            @as(u64, payload[3]);
+                        if (stream_id == 0) {
+                            self.srv_conn_window +|= increment;
+                        } else {
+                            for (self.stream_slots) |*slot| {
+                                if (slot.active and slot.stream_id == stream_id) {
+                                    slot.win +|= increment;
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 },
                 0x01 => {
                     // HEADERS 帧
@@ -680,8 +773,8 @@ pub const Http2Conn = struct {
                     }
                 },
                 0x07 => {
-                    // GOAWAY 帧，服务端要求关闭连接
-                    return error.GoAwayReceived;
+                    // GOAWAY：服务端要求停止新建流；等在途流完结后优雅重连（不记错误）
+                    self.goaway = true;
                 },
                 else => {},
             }
@@ -794,7 +887,8 @@ pub const Http2Conn = struct {
         if ((events & (c.EPOLLERR | c.EPOLLHUP)) != 0) {
             if (self.state == .connecting_tcp) {
                 m.recordConnectErrorAt(time.nanoTimestamp());
-            } else {
+            } else if (self.hasMeasuredInflight()) {
+                // 空闲连接被服务端重置视为正常回收，不污染基准有效性
                 m.recordReadWriteErrorAt(time.nanoTimestamp());
             }
             self.cleanup(epoll_fd);
@@ -824,6 +918,15 @@ pub const Http2Conn = struct {
         }
     }
 
+
+    /// 是否存在测量窗口内的在途流（用于区分"空闲连接被服务端回收"与"在途请求失败"）
+    fn hasMeasuredInflight(self: *const Http2Conn) bool {
+        for (self.stream_slots) |slot| {
+            if (slot.active and slot.measured) return true;
+        }
+        return false;
+    }
+
     pub fn cleanup(self: *Http2Conn, epoll_fd: c_int) void {
         if (self.metrics_ptr) |m| {
             const now = time.nanoTimestamp();
@@ -848,12 +951,18 @@ pub const Http2Conn = struct {
         self.pending_hdr_stream = 0;
         self.pending_hdr_end_stream = false;
         self.conn_wu_pending = 0;
+        self.srv_conn_window = 65535;
+        self.srv_initial_window_size = 65535;
+        self.srv_max_frame_size = 16384;
+        self.goaway = false;
         self.last_activity_ns = 0;
         for (self.stream_slots) |*slot| {
             slot.active = false;
             slot.measured = false;
             slot.last_status = 0;
             slot.wu_pending = 0;
+            slot.win = 65535;
+            slot.data_sent = 0;
         }
     }
 };
@@ -923,4 +1032,106 @@ test "H2 slots use per-dispatch timestamps and stop at the window cutoff" {
     try std.testing.expectEqual(@as(usize, 1), conn.send_len);
     try std.testing.expectEqual(@as(usize, 0), conn.send_pos);
     try std.testing.expect(conn.stream_slots[0].active);
+}
+
+test "H2 GOAWAY stops new streams without error" {
+    var conn = try Http2Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, null, "/", "127.0.0.1", 4);
+    defer conn.deinit();
+    var m: metrics.WorkerMetrics = .{};
+    // 构造 GOAWAY 帧：Length=8, Type=0x07, Stream=0, last_stream_id=1, error_code=0
+    const goaway = [_]u8{ 0x00, 0x00, 0x08, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00 };
+    @memcpy(conn.recv_buf[0..goaway.len], &goaway);
+    conn.recv_len = goaway.len;
+    try conn.processFrames(-1, &m);
+    try std.testing.expect(conn.goaway);
+    // GOAWAY 后不得新建流
+    const before = conn.active_stream_count;
+    conn.fillStreams(&m);
+    try std.testing.expectEqual(before, conn.active_stream_count);
+    try std.testing.expectEqual(@as(u64, 0), m.requests_sent);
+}
+
+test "H2 DATA frames respect MAX_FRAME_SIZE and flow control windows" {
+    const body = [_]u8{'b'} ** 20000;
+    var conn = try Http2Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, null, "/", "127.0.0.1", 2);
+    defer conn.deinit();
+    conn.data = &body;
+    conn.srv_max_frame_size = 16384;
+    conn.srv_conn_window = 65535;
+    const slot = &conn.stream_slots[0];
+    slot.* = .{
+        .stream_id = 1,
+        .start_ns = 1,
+        .sched_ns = 1,
+        .active = true,
+        .measured = true,
+        .win = conn.srv_initial_window_size,
+        .data_sent = 0,
+    };
+    conn.send_len = 0;
+    // 单次调用循环发送直到 body 全部入队：20000 = 16384(首帧) + 3616(末帧)
+    conn.writeDataFrames(slot);
+    try std.testing.expectEqual(@as(usize, 20000), slot.data_sent);
+    try std.testing.expectEqual(@as(u64, 65535 - 20000), conn.srv_conn_window);
+    try std.testing.expectEqual(@as(u64, 65535 - 20000), slot.win);
+    // 2 帧各自带 9B 帧头：20000 + 18
+    try std.testing.expectEqual(@as(usize, 20000 + 18), conn.send_len);
+    // 首帧长度 = MAX_FRAME_SIZE
+    try std.testing.expectEqual(@as(u8, 0x00), conn.send_buf[3]); // type DATA
+    try std.testing.expectEqual(@as(u24, 16384), (@as(u24, conn.send_buf[0]) << 16) | (@as(u24, conn.send_buf[1]) << 8) | @as(u24, conn.send_buf[2]));
+    // 末帧（偏移 9+16384）带 END_STREAM 且长度正确
+    const last_hdr = 9 + 16384;
+    try std.testing.expectEqual(@as(u8, 0x01), conn.send_buf[last_hdr + 4]);
+    try std.testing.expectEqual(@as(u24, 3616), (@as(u24, conn.send_buf[last_hdr]) << 16) | (@as(u24, conn.send_buf[last_hdr + 1]) << 8) | @as(u24, conn.send_buf[last_hdr + 2]));
+}
+
+test "H2 DATA blocked at zero flow control window" {
+    var conn = try Http2Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, null, "/", "127.0.0.1", 2);
+    defer conn.deinit();
+    conn.data = "payload";
+    const slot = &conn.stream_slots[0];
+    slot.* = .{
+        .stream_id = 1,
+        .start_ns = 1,
+        .sched_ns = 1,
+        .active = true,
+        .measured = true,
+        .win = 0,
+        .data_sent = 0,
+    };
+    conn.send_len = 0;
+    conn.writeDataFrames(slot);
+    try std.testing.expectEqual(@as(usize, 0), slot.data_sent);
+    try std.testing.expectEqual(@as(usize, 0), conn.send_len);
+}
+
+test "H2 WINDOW_UPDATE unlocks blocked DATA resume" {
+    var conn = try Http2Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, null, "/", "127.0.0.1", 2);
+    defer conn.deinit();
+    conn.data = "payload";
+    const slot = &conn.stream_slots[0];
+    slot.* = .{
+        .stream_id = 1,
+        .start_ns = 1,
+        .sched_ns = 1,
+        .active = true,
+        .measured = true,
+        .win = 65535,
+        .data_sent = 0,
+    };
+    conn.send_len = 0;
+    conn.srv_conn_window = 0; // 阻塞在连接级窗口
+    conn.writeDataFrames(slot);
+    try std.testing.expectEqual(@as(usize, 0), slot.data_sent);
+    // 服务端 WINDOW_UPDATE（stream 0）：连接级 +100
+    const wu = [_]u8{ 0x00, 0x00, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x64 };
+    @memcpy(conn.recv_buf[0..wu.len], &wu);
+    conn.recv_len = wu.len;
+    var m: metrics.WorkerMetrics = .{};
+    try conn.processFrames(-1, &m);
+    try std.testing.expectEqual(@as(u64, 100), conn.srv_conn_window);
+    conn.writeDataFrames(slot);
+    try std.testing.expectEqual(@as(usize, 7), slot.data_sent);
+    try std.testing.expectEqual(@as(u8, 0x01), conn.send_buf[4]); // END_STREAM
+    try std.testing.expectEqual(@as(u64, 100 - 7), conn.srv_conn_window);
 }

@@ -1,5 +1,36 @@
 const std = @import("std");
 
+pub const c = @cImport({
+    @cInclude("arpa/inet.h");
+    @cInclude("netdb.h");
+    @cInclude("sys/socket.h");
+    @cInclude("netinet/in.h");
+});
+
+/// 解析目标主机为 IPv4 地址：已是字面量则原样返回，否则 getaddrinfo 解析。
+/// 返回的切片生命周期：字面量情形复用 argv 内存；解析情形归调用方所有（allocator 释放）。
+pub fn resolveHostIpv4(allocator: std.mem.Allocator, host: []const u8) ![]const u8 {
+    const host_z = try std.fmt.allocPrintSentinel(allocator, "{s}", .{host}, 0);
+    defer allocator.free(host_z);
+    var lit: c.in_addr = undefined;
+    if (c.inet_pton(c.AF_INET, host_z.ptr, &lit) == 1) {
+        return host;
+    }
+    var hints: c.addrinfo = std.mem.zeroes(c.addrinfo);
+    hints.ai_family = c.AF_INET;
+    hints.ai_socktype = c.SOCK_STREAM;
+    var res: ?*c.addrinfo = null;
+    if (c.getaddrinfo(host_z.ptr, null, &hints, &res) != 0 or res == null) return error.DnsResolutionFailed;
+    defer c.freeaddrinfo(res);
+    const ai = res.?;
+    const sa: *const c.sockaddr_in = @ptrCast(@alignCast(ai.*.ai_addr));
+    var out: [64]u8 = undefined;
+    const p = c.inet_ntop(c.AF_INET, @constCast(@ptrCast(&sa.*.sin_addr)), &out, out.len);
+    if (p == null) return error.DnsResolutionFailed;
+    const s: []const u8 = std.mem.span(@as([*c]const u8, @ptrCast(p)));
+    return try allocator.dupe(u8, s);
+}
+
 pub const Protocol = enum {
     h1,
     h2,
@@ -68,6 +99,9 @@ pub const ParsedUrl = struct {
 pub const Config = struct {
     url: ParsedUrl,
     raw_url: []const u8,
+    // 目标 IPv4 地址（字面量或 DNS 解析结果），引擎建立连接使用；
+    // url.host 保留用于 Host 头 / SNI
+    target_ip: []const u8 = "",
     connections: usize = 100,
     streams: usize = 1,
     threads: usize = 4,
@@ -84,6 +118,8 @@ pub const Config = struct {
     method: []const u8 = "GET",
     headers: []const []const u8 = &.{},
     data: ?[]const u8 = null,
+    // 放宽校验门禁：保留守恒/窗口检查，但忽略非 2xx 与传输错误导致的 fail-closed
+    tolerate_errors: bool = false,
 
     pub fn deinit(self: *Config, allocator: std.mem.Allocator) void {
         if (self.headers.len > 0) {
@@ -174,6 +210,8 @@ pub const Config = struct {
                 config.rate_limit = try std.fmt.parseInt(u32, args[i], 10);
             } else if (std.mem.eql(u8, arg, "--latency")) {
                 config.show_latency = true;
+            } else if (std.mem.eql(u8, arg, "--tolerate-errors")) {
+                config.tolerate_errors = true;
             } else if (std.mem.eql(u8, arg, "--json")) {
                 config.json_output = true;
             } else if (std.mem.eql(u8, arg, "--h1")) {
@@ -199,12 +237,12 @@ pub const Config = struct {
 
         config.raw_url = raw_url.?;
         config.url = try ParsedUrl.parse(raw_url.?);
+        config.target_ip = config.url.host;
 
-        // 如果未指定协议，按 URL 推断
+        // 如果未指定协议，按 URL 推断：https 默认 HTTP/2（主流兼容），h3 需显式 --h3
         if (config.proto == .auto) {
             if (config.url.is_tls) {
-                // 默认 TLS 端口 8443 若未指定，优先试 h3/h2
-                config.proto = .h3;
+                config.proto = .h2;
             } else {
                 config.proto = .h1;
             }
@@ -289,12 +327,14 @@ pub const Config = struct {
             \\      --h3                   Shorthand for --proto h3
             \\  -r, --rate <int>           Rate limit in QPS (0 = unlimited / full blast)
             \\      --latency              Print detailed percentile latency table
+            \\      --tolerate-errors      Keep counting but relax fail-closed gating
+            \\                            (ignore non-2xx statuses and transport errors)
             \\      --json                 Output machine-readable JSON metrics report
             \\  -h, --help                 Display this help message
             \\
             \\Examples:
             \\  zlbench -c 1000 -d 30s http://192.168.2.148:8080/
-            \\  zlbench -c 1000 -s 10 -t 4 -d 30s --h2 https://192.168.2.148:8443/
+            \\  zlbench -c 1000 -s 10 -t 4 -d 30s https://bench.example.com/  (auto: h2)
             \\  zlbench -c 1000 -s 50 -t 4 -d 30s --bind 192.168.2.31 --h3 https://192.168.2.148:8443/
             \\
         ;

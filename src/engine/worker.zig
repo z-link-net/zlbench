@@ -78,7 +78,7 @@ pub const Worker = struct {
             if (ctx == null) return error.SslCtxInitFailed;
             c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_NONE, null);
             _ = c.SSL_CTX_set_min_proto_version(ctx, c.TLS1_3_VERSION);
-            // 启用客户端会话缓存：TLS 1.3 下 OpenSSL 自动复用 ticket，重连握手省 1 RTT
+            // 启用客户端会话缓存：每个连接独立 SSL*，OpenSSL 内部缓存保持 ticket
             _ = c.SSL_CTX_set_session_cache_mode(ctx, c.SSL_SESS_CACHE_CLIENT);
             _ = c.SSL_CTX_sess_set_cache_size(ctx, 1024);
             w.ssl_ctx = ctx;
@@ -91,7 +91,7 @@ pub const Worker = struct {
                 w.http3_conns.?[i] = try http3.Http3Conn.init(
                     allocator,
                     i,
-                    config.url.host,
+                    config.target_ip,
                     config.url.port,
                     conn_bind_ip,
                     config.url.path,
@@ -109,7 +109,7 @@ pub const Worker = struct {
                 w.http2_conns.?[i] = try http2.Http2Conn.init(
                     allocator,
                     i,
-                    config.url.host,
+                    config.target_ip,
                     config.url.port,
                     conn_bind_ip,
                     w.ssl_ctx,
@@ -128,7 +128,7 @@ pub const Worker = struct {
                 w.http1_conns.?[i] = try http1.Http1Conn.init(
                     allocator,
                     i,
-                    config.url.host,
+                    config.target_ip,
                     config.url.port,
                     conn_bind_ip,
                     config.url.is_tls,
@@ -234,10 +234,25 @@ pub const Worker = struct {
             const any_awaiting = self.metrics.awaiting_rate_count > 0;
             const timeout: c_int = blk: {
                 if (rate_limited and any_awaiting) break :blk 1;
-                if (self.http3_conns != null) {
-                    if (idle_streak > 10) break :blk 10;
-                    if (idle_streak > 2) break :blk 5;
-                    break :blk 1;
+                if (self.http3_conns) |conns| {
+                    // QUIC 定时器驱动：epoll 超时取最近到期时间，避免空闲 1ms 空转
+                    var min_expiry_ns: u64 = std.math.maxInt(u64);
+                    var has_timer = false;
+                    for (conns) |*conn| {
+                        if (conn.conn) |cn| {
+                            const e = http3.c.ngtcp2_conn_get_expiry(cn);
+                            if (e < min_expiry_ns) min_expiry_ns = e;
+                            has_timer = true;
+                        }
+                    }
+                    if (has_timer) {
+                        const now_ns = time.nanoTimestamp();
+                        const until_ms = if (min_expiry_ns > now_ns) (min_expiry_ns - now_ns) / 1_000_000 else 0;
+                        const clamped = @min(@as(u64, 100), @max(@as(u64, 1), until_ms));
+                        break :blk @intCast(clamped);
+                    }
+                    if (idle_streak > 5) break :blk 50;
+                    break :blk 10;
                 }
                 if (idle_streak > 5) break :blk 50;
                 break :blk 10;

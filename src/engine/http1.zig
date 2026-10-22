@@ -34,7 +34,7 @@ pub const BodyMode = enum {
     until_close, // 无显式分帧，至连接关闭
 };
 
-pub const ChunkState = enum { size, data, crlf };
+pub const ChunkState = enum { size, data, crlf, trailer };
 
 pub const RequestSample = struct {
     start_ns: u64,
@@ -53,6 +53,8 @@ pub const Http1Conn = struct {
 
     target_addr: c.sockaddr_in,
     bind_ip: ?[]const u8 = null,
+    host: []const u8 = "",
+    method_is_head: bool = false,
     request_buf: []u8 = &.{},
     request_len: usize = 0,
     request_sent: usize = 0,
@@ -64,6 +66,10 @@ pub const Http1Conn = struct {
     body_remaining: usize = 0, // fixed 模式剩余 body 字节
     chunk_remaining: usize = 0, // chunked 当前 chunk 剩余数据字节
     chunk_state: ChunkState = .size,
+    // 1xx 中间响应：跳过该头块继续解析后续响应
+    interim_1xx: bool = false,
+    // 204/304/HEAD：无 body，头块解析完成即完成响应
+    no_body: bool = false,
 
     start_time_ns: u64 = 0,
     hs_start_ns: u64 = 0,
@@ -117,6 +123,8 @@ pub const Http1Conn = struct {
             .id = id,
             .target_addr = addr,
             .bind_ip = bind_ip,
+            .host = host_header,
+            .method_is_head = std.ascii.eqlIgnoreCase(method, "HEAD"),
             .is_tls = is_tls,
             .ssl_ctx = ssl_ctx,
             .pipeline = pipeline_capacity,
@@ -289,6 +297,14 @@ pub const Http1Conn = struct {
                 self.ssl = c.SSL_new(self.ssl_ctx);
                 _ = c.SSL_set_fd(self.ssl, self.fd);
                 _ = c.SSL_set_connect_state(self.ssl);
+                // SNI（虚拟主机/CDN 必需；IP 时服务端忽略）
+                if (self.host.len > 0) {
+                    const host_c = std.fmt.allocPrintSentinel(std.heap.c_allocator, "{s}", .{self.host}, 0) catch null;
+                    if (host_c) |h| {
+                        _ = c.SSL_set_tlsext_host_name(self.ssl, h.ptr);
+                        std.heap.c_allocator.free(h);
+                    }
+                }
             }
             self.state = .tls_handshaking;
             _ = try self.driveTlsHandshake(epoll_fd, m);
@@ -335,6 +351,17 @@ pub const Http1Conn = struct {
         }
     }
 
+
+    /// 是否存在测量窗口内的在途请求（用于区分"空闲连接被服务端回收"与"在途请求失败"）
+    fn hasMeasuredInflight(self: *const Http1Conn) bool {
+        var i: usize = 0;
+        while (i < self.sample_count) : (i += 1) {
+            const s = self.request_samples[(self.sample_head + i) % self.request_samples.len];
+            if (s.measured) return true;
+        }
+        return false;
+    }
+
     fn resetForNewRequest(self: *Http1Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) void {
         _ = epoll_fd;
         _ = m;
@@ -345,6 +372,8 @@ pub const Http1Conn = struct {
         self.body_remaining = 0;
         self.chunk_remaining = 0;
         self.chunk_state = .size;
+        self.interim_1xx = false;
+        self.no_body = false;
         self.start_time_ns = time.nanoTimestamp();
     }
 
@@ -480,7 +509,7 @@ pub const Http1Conn = struct {
                         _ = c.epoll_ctl(epoll_fd, c.EPOLL_CTL_MOD, self.fd, &ev);
                         return false;
                     }
-                    m.recordReadWriteErrorAt(time.nanoTimestamp());
+                    if (self.hasMeasuredInflight())                     if (self.hasMeasuredInflight()) m.recordReadWriteErrorAt(time.nanoTimestamp());
                     self.cleanup(epoll_fd);
                     try self.startConnect(epoll_fd, m);
                     return false;
@@ -577,6 +606,13 @@ pub const Http1Conn = struct {
                         std.mem.copyForwards(u8, self.recv_buf[0..leftover], self.recv_buf[header_total..self.recv_len]);
                     }
                     self.recv_len = leftover;
+                    // 1xx 中间响应：丢弃该头块，继续解析后续响应
+                    if (self.interim_1xx) continue;
+                    // 204/304/HEAD：无 body，立即完成
+                    if (self.no_body) {
+                        self.body_mode = .headers;
+                        return true;
+                    }
                     // 无 body（Content-Length: 0）即完成
                     if (self.body_mode == .fixed and self.body_remaining == 0) {
                         self.body_mode = .headers;
@@ -618,11 +654,26 @@ pub const Http1Conn = struct {
 
     /// 从响应头解析状态码，并据此设定 body 分帧模式
     fn parseStatusAndHeaders(self: *Http1Conn, headers: []const u8) void {
+        self.interim_1xx = false;
+        self.no_body = false;
         if (headers.len >= 12 and std.mem.startsWith(u8, headers, "HTTP/1.") and headers[8] == ' ' and isAsciiDecimal(headers[9..12])) {
             self.last_status = std.fmt.parseInt(u16, headers[9..12], 10) catch 0;
             if (self.last_status < 100 or self.last_status > 599) self.last_status = 0;
         } else {
             self.last_status = 0;
+        }
+
+        // 1xx 中间响应：无 body，跳过该响应继续解析（RFC 7230 §3.3）
+        if (self.last_status >= 100 and self.last_status < 200) {
+            self.interim_1xx = true;
+            self.body_mode = .headers;
+            return;
+        }
+        // 204/304/HEAD：响应无 body，头块结束即完成（204 禁止带 Content-Length）
+        if (self.last_status == 204 or self.last_status == 304 or self.method_is_head) {
+            self.no_body = true;
+            self.body_mode = .headers;
+            return;
         }
 
         // Transfer-Encoding: chunked 优先于 Content-Length
@@ -702,24 +753,11 @@ pub const Http1Conn = struct {
                     self.recv_len = leftover;
 
                     if (chunk_size == 0) {
-                        // 末尾 chunk；跳过可能的 trailer，至空行 \r\n
-                        const tail = self.recv_buf[0..self.recv_len];
-                        if (std.mem.indexOf(u8, tail, "\r\n")) |te| {
-                            const consume = te + 2;
-                            const l2 = self.recv_len - consume;
-                            if (l2 > 0) {
-                                std.mem.copyForwards(u8, self.recv_buf[0..l2], self.recv_buf[consume..self.recv_len]);
-                            }
-                            self.recv_len = l2;
-                            self.chunk_state = .size;
-                            return true;
-                        }
-                        // 仅有 "0\r\n" 后尚无 CRLF；保留状态等待后续数据
-                        self.chunk_remaining = 0;
-                        return false;
+                        // 末尾 chunk：进入 trailer 区扫描，直到空行（无 trailer 时首行即空行）
+                        self.chunk_state = .trailer;
                     }
                     self.chunk_remaining = chunk_size;
-                    self.chunk_state = .data;
+                    if (chunk_size > 0) self.chunk_state = .data;
                 },
                 .data => {
                     if (self.recv_len == 0) return false;
@@ -748,6 +786,27 @@ pub const Http1Conn = struct {
                     self.recv_len = l;
                     self.chunk_state = .size;
                 },
+                .trailer => {
+                    // 跳过 trailer 区直到空行；空行（"\r\n"）即 chunked body 结束
+                    // 处理"0\r\n"与空行分片到达以及下一条响应已在缓冲中的情况
+                    var pos: usize = 0;
+                    while (true) {
+                        if (pos + 2 > self.recv_len) return false; // 等待更多数据（含 CRLF 分片）
+                        const eol = std.mem.indexOfPos(u8, self.recv_buf[0..self.recv_len], pos, "\r\n") orelse return false;
+                        if (eol == pos) {
+                            // 空行：body 结束，其后的字节属于下一响应
+                            const consume = eol + 2;
+                            const l2 = self.recv_len - consume;
+                            if (l2 > 0) {
+                                std.mem.copyForwards(u8, self.recv_buf[0..l2], self.recv_buf[consume..self.recv_len]);
+                            }
+                            self.recv_len = l2;
+                            self.chunk_state = .size;
+                            return true;
+                        }
+                        pos = eol + 2; // 跳过一条 trailer 行
+                    }
+                },
             }
         }
     }
@@ -758,7 +817,8 @@ pub const Http1Conn = struct {
         if ((events & (c.EPOLLERR | c.EPOLLHUP)) != 0) {
             if (self.state == .connecting_tcp) {
                 m.recordConnectErrorAt(time.nanoTimestamp());
-            } else {
+            } else if (self.hasMeasuredInflight()) {
+                // 空闲连接被服务端重置视为正常回收，不污染基准有效性
                 m.recordReadWriteErrorAt(time.nanoTimestamp());
             }
             self.cleanup(epoll_fd);
@@ -826,6 +886,8 @@ pub const Http1Conn = struct {
         self.body_remaining = 0;
         self.chunk_remaining = 0;
         self.chunk_state = .size;
+        self.interim_1xx = false;
+        self.no_body = false;
         self.last_activity_ns = 0;
     }
 };
@@ -993,4 +1055,95 @@ test "H1 cleanup fails only sent measurement requests and clears FIFO" {
     try std.testing.expectEqual(@as(usize, 0), conn.sample_count);
     conn.cleanup(-1);
     try std.testing.expectEqual(@as(u64, 2), m.requests_failed);
+}
+
+test "H1 204 without Content-Length completes immediately" {
+    var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
+    defer conn.deinit();
+    var m: metrics.WorkerMetrics = .{};
+    const resp = "HTTP/1.1 204 No Content\r\n\r\n";
+    @memcpy(conn.recv_buf[0..resp.len], resp);
+    conn.recv_len = resp.len;
+    try std.testing.expect(try conn.checkResponseComplete(&m));
+    try std.testing.expectEqual(@as(u16, 204), conn.last_status);
+    try std.testing.expectEqual(@as(usize, 0), conn.recv_len);
+}
+
+test "H1 304 without Content-Length completes immediately" {
+    var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
+    defer conn.deinit();
+    var m: metrics.WorkerMetrics = .{};
+    const resp = "HTTP/1.1 304 Not Modified\r\n\r\n";
+    @memcpy(conn.recv_buf[0..resp.len], resp);
+    conn.recv_len = resp.len;
+    try std.testing.expect(try conn.checkResponseComplete(&m));
+    try std.testing.expectEqual(@as(u16, 304), conn.last_status);
+    try std.testing.expectEqual(@as(usize, 0), conn.recv_len);
+}
+
+test "H1 HEAD response with Content-Length has no body" {
+    var conn = try Http1Conn.init(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1, "HEAD", &.{}, null);
+    defer conn.deinit();
+    var m: metrics.WorkerMetrics = .{};
+    const resp = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n";
+    @memcpy(conn.recv_buf[0..resp.len], resp);
+    conn.recv_len = resp.len;
+    try std.testing.expect(try conn.checkResponseComplete(&m));
+    try std.testing.expectEqual(@as(u16, 200), conn.last_status);
+    try std.testing.expectEqual(@as(usize, 0), conn.recv_len);
+}
+
+test "H1 1xx interim response is skipped and final response parsed" {
+    var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
+    defer conn.deinit();
+    var m: metrics.WorkerMetrics = .{};
+    const resp = "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    @memcpy(conn.recv_buf[0..resp.len], resp);
+    conn.recv_len = resp.len;
+    try std.testing.expect(try conn.checkResponseComplete(&m));
+    try std.testing.expectEqual(@as(u16, 200), conn.last_status);
+    try std.testing.expectEqual(@as(usize, 0), conn.recv_len);
+}
+
+test "H1 chunked body completes when final CRLF arrives in a later read" {
+    var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
+    defer conn.deinit();
+    var m: metrics.WorkerMetrics = .{};
+    const part1 = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n";
+    @memcpy(conn.recv_buf[0..part1.len], part1);
+    conn.recv_len = part1.len;
+    try std.testing.expect(!(try conn.checkResponseComplete(&m)));
+    @memcpy(conn.recv_buf[0..2], "\r\n");
+    conn.recv_len = 2;
+    try std.testing.expect(try conn.checkResponseComplete(&m));
+    try std.testing.expectEqual(@as(usize, 0), conn.recv_len);
+}
+
+test "H1 chunked trailers are skipped and do not corrupt next response" {
+    var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
+    defer conn.deinit();
+    var m: metrics.WorkerMetrics = .{};
+    const resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Trailer: 1\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc";
+    @memcpy(conn.recv_buf[0..resp.len], resp);
+    conn.recv_len = resp.len;
+    try std.testing.expect(try conn.checkResponseComplete(&m));
+    try std.testing.expectEqual(@as(u16, 200), conn.last_status);
+    // 保留余下完整响应供下一轮解析
+    try std.testing.expect(conn.recv_len > 0);
+    try std.testing.expect(try conn.checkResponseComplete(&m));
+    try std.testing.expectEqual(@as(usize, 0), conn.recv_len);
+}
+
+test "H1 chunked trailer line split across reads" {
+    var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
+    defer conn.deinit();
+    var m: metrics.WorkerMetrics = .{};
+    const part1 = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Trailer: 1\r\n";
+    @memcpy(conn.recv_buf[0..part1.len], part1);
+    conn.recv_len = part1.len;
+    try std.testing.expect(!(try conn.checkResponseComplete(&m)));
+    @memcpy(conn.recv_buf[0..2], "\r\n");
+    conn.recv_len = 2;
+    try std.testing.expect(try conn.checkResponseComplete(&m));
+    try std.testing.expectEqual(@as(usize, 0), conn.recv_len);
 }
