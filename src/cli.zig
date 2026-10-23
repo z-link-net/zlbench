@@ -9,40 +9,32 @@ pub const c = @cImport({
     @cInclude("netinet/in.h");
 });
 
-/// 解析目标主机为 IPv4 地址：已是字面量则原样返回，否则 getaddrinfo 解析。
-/// 返回的切片生命周期：字面量情形复用 argv 内存；解析情形归调用方所有（allocator 释放）。
+pub const address_mod = @import("proto/address.zig");
+
+/// 解析目标主机为 IPv4/IPv6 地址：支持字面量与双栈 DNS 解析
 pub fn resolveHostIpv4(allocator: std.mem.Allocator, host: []const u8) ![]const u8 {
-    const host_z = try std.fmt.allocPrintSentinel(allocator, "{s}", .{host}, 0);
-    defer allocator.free(host_z);
-    var lit: c.in_addr = undefined;
-    if (c.inet_pton(c.AF_INET, host_z.ptr, &lit) == 1) {
-        return host;
-    }
-    var hints: c.addrinfo = std.mem.zeroes(c.addrinfo);
-    hints.ai_family = c.AF_INET;
-    hints.ai_socktype = c.SOCK_STREAM;
-    var res: ?*c.addrinfo = null;
-    if (c.getaddrinfo(host_z.ptr, null, &hints, &res) != 0 or res == null) return error.DnsResolutionFailed;
-    defer c.freeaddrinfo(res);
-    const ai = res.?;
-    const sa: *const c.sockaddr_in = @ptrCast(@alignCast(ai.*.ai_addr));
-    var out: [64]u8 = undefined;
-    const p = c.inet_ntop(c.AF_INET, @constCast(@ptrCast(&sa.*.sin_addr)), &out, out.len);
-    if (p == null) return error.DnsResolutionFailed;
-    const s: []const u8 = std.mem.span(@as([*c]const u8, @ptrCast(p)));
-    return try allocator.dupe(u8, s);
+    const res = try address_mod.resolveHostDualStack(allocator, host, false);
+    return res.ip;
+}
+
+pub fn resolveHostDual(allocator: std.mem.Allocator, host: []const u8, prefer_ipv6: bool) !address_mod.ResolvedHost {
+    return address_mod.resolveHostDualStack(allocator, host, prefer_ipv6);
 }
 
 pub const Protocol = enum {
     h1,
     h2,
     h3,
+    ws,
+    grpc,
     auto,
 
     pub fn parse(s: []const u8) ?Protocol {
         if (std.ascii.eqlIgnoreCase(s, "h1") or std.ascii.eqlIgnoreCase(s, "http1") or std.ascii.eqlIgnoreCase(s, "http/1.1")) return .h1;
         if (std.ascii.eqlIgnoreCase(s, "h2") or std.ascii.eqlIgnoreCase(s, "http2") or std.ascii.eqlIgnoreCase(s, "http/2")) return .h2;
         if (std.ascii.eqlIgnoreCase(s, "h3") or std.ascii.eqlIgnoreCase(s, "http3") or std.ascii.eqlIgnoreCase(s, "http/3")) return .h3;
+        if (std.ascii.eqlIgnoreCase(s, "ws") or std.ascii.eqlIgnoreCase(s, "websocket")) return .ws;
+        if (std.ascii.eqlIgnoreCase(s, "grpc")) return .grpc;
         if (std.ascii.eqlIgnoreCase(s, "auto")) return .auto;
         return null;
     }
@@ -60,6 +52,7 @@ pub const Subcommand = enum {
     report,
     adaptive,
     ui,
+    agent,
     init,
     version,
     help,
@@ -76,6 +69,7 @@ pub const Subcommand = enum {
         if (std.mem.eql(u8, s, "report")) return .report;
         if (std.mem.eql(u8, s, "adaptive")) return .adaptive;
         if (std.mem.eql(u8, s, "ui") or std.mem.eql(u8, s, "web")) return .ui;
+        if (std.mem.eql(u8, s, "agent")) return .agent;
         if (std.mem.eql(u8, s, "init")) return .init;
         if (std.mem.eql(u8, s, "version") or std.mem.eql(u8, s, "--version") or std.mem.eql(u8, s, "-v")) return .version;
         if (std.mem.eql(u8, s, "help") or std.mem.eql(u8, s, "--help") or std.mem.eql(u8, s, "-h")) return .help;
@@ -89,6 +83,7 @@ pub const ParsedUrl = struct {
     port: u16 = 80,
     path: []const u8 = "/",
     is_tls: bool = false,
+    is_ipv6: bool = false,
 
     pub fn parse(url: []const u8) !ParsedUrl {
         var scheme: []const u8 = "http";
@@ -102,6 +97,22 @@ pub const ParsedUrl = struct {
         } else if (std.mem.startsWith(u8, url, "http://")) {
             scheme = "http";
             rest = url["http://".len..];
+            is_tls = false;
+        } else if (std.mem.startsWith(u8, url, "wss://")) {
+            scheme = "wss";
+            rest = url["wss://".len..];
+            is_tls = true;
+        } else if (std.mem.startsWith(u8, url, "ws://")) {
+            scheme = "ws";
+            rest = url["ws://".len..];
+            is_tls = false;
+        } else if (std.mem.startsWith(u8, url, "grpcs://")) {
+            scheme = "grpcs";
+            rest = url["grpcs://".len..];
+            is_tls = true;
+        } else if (std.mem.startsWith(u8, url, "grpc://")) {
+            scheme = "grpc";
+            rest = url["grpc://".len..];
             is_tls = false;
         }
 
@@ -117,7 +128,18 @@ pub const ParsedUrl = struct {
             path = "/";
         }
 
-        if (std.mem.indexOfScalar(u8, host, ':')) |colon_idx| {
+        var is_ipv6 = false;
+        if (std.mem.startsWith(u8, host, "[")) {
+            if (std.mem.indexOfScalar(u8, host, ']')) |end_bracket| {
+                const ipv6_addr = host[1..end_bracket];
+                if (end_bracket + 1 < host.len and host[end_bracket + 1] == ':') {
+                    const port_str = host[end_bracket + 2 ..];
+                    port = try std.fmt.parseInt(u16, port_str, 10);
+                }
+                host = ipv6_addr;
+                is_ipv6 = true;
+            }
+        } else if (std.mem.indexOfScalar(u8, host, ':')) |colon_idx| {
             const port_str = host[colon_idx + 1 ..];
             port = try std.fmt.parseInt(u16, port_str, 10);
             host = host[0..colon_idx];
@@ -129,6 +151,7 @@ pub const ParsedUrl = struct {
             .port = port,
             .path = path,
             .is_tls = is_tls,
+            .is_ipv6 = is_ipv6,
         };
     }
 };
@@ -139,9 +162,12 @@ pub const Config = struct {
     url: ParsedUrl = .{},
     raw_url: []const u8 = "",
     raw_url_owned: ?[]u8 = null,
-    // 目标 IPv4 地址（字面量或 DNS 解析结果），引擎建立连接使用；
+    // 目标 IPv4/IPv6 地址（字面量或 DNS 解析结果），引擎建立连接使用；
     // url.host 保留用于 Host 头 / SNI
     target_ip: []const u8 = "",
+    target_ip_owned: ?[]const u8 = null,
+    is_ipv6: bool = false,
+    prefer_ipv6: bool = false,
     connections: usize = 100,
     streams: usize = 1,
     threads: usize = 4,
@@ -194,6 +220,10 @@ pub const Config = struct {
     ui_port: u16 = 8091,
     ui_bind_ip: []const u8 = "0.0.0.0",
 
+    // Enterprise Agent Daemon 参数 (v1.0.0)
+    agent_port: u16 = 9091,
+    agent_bind_ip: []const u8 = "0.0.0.0",
+
     // 追踪显式命令行覆盖标记
     duration_explicit: bool = false,
     connections_explicit: bool = false,
@@ -213,12 +243,17 @@ pub const Config = struct {
             allocator.free(u);
             self.raw_url_owned = null;
         }
+        if (self.target_ip_owned) |ip| {
+            allocator.free(ip);
+            self.target_ip_owned = null;
+        }
     }
 
     pub fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) !Config {
         var config = Config{
             .threads = @max(1, std.Thread.getCpuCount() catch 4),
         };
+        errdefer config.deinit(allocator);
 
         if (args.len <= 1) {
             printHelp();
@@ -249,6 +284,7 @@ pub const Config = struct {
                         .report => printReportHelp(),
                         .adaptive => printAdaptiveHelp(),
                         .ui => printUiHelp(),
+                        .agent => printAgentHelp(),
                         else => printHelp(),
                     }
                     return config;
@@ -289,6 +325,7 @@ pub const Config = struct {
                     .capacity => printCapacityHelp(),
                     .doctor => printDoctorHelp(),
                     .chaos => printChaosHelp(),
+                    .agent => printAgentHelp(),
                     else => printHelp(),
                 }
                 std.process.exit(0);
@@ -407,6 +444,14 @@ pub const Config = struct {
                 config.proto = .h2;
             } else if (std.mem.eql(u8, arg, "--h3")) {
                 config.proto = .h3;
+            } else if (std.mem.eql(u8, arg, "--ws") or std.mem.eql(u8, arg, "--websocket")) {
+                config.proto = .ws;
+            } else if (std.mem.eql(u8, arg, "--grpc")) {
+                config.proto = .grpc;
+            } else if (std.mem.eql(u8, arg, "-6") or std.mem.eql(u8, arg, "--ipv6")) {
+                config.prefer_ipv6 = true;
+            } else if (std.mem.eql(u8, arg, "-4") or std.mem.eql(u8, arg, "--ipv4")) {
+                config.prefer_ipv6 = false;
             } else if (std.mem.eql(u8, arg, "--html")) {
                 i += 1;
                 if (i >= args.len) return error.MissingArgumentValue;
@@ -448,11 +493,14 @@ pub const Config = struct {
             } else if (std.mem.eql(u8, arg, "--port")) {
                 i += 1;
                 if (i >= args.len) return error.MissingArgumentValue;
-                config.ui_port = try std.fmt.parseInt(u16, args[i], 10);
+                const p = try std.fmt.parseInt(u16, args[i], 10);
+                config.ui_port = p;
+                config.agent_port = p;
             } else if (std.mem.eql(u8, arg, "--host")) {
                 i += 1;
                 if (i >= args.len) return error.MissingArgumentValue;
                 config.ui_bind_ip = args[i];
+                config.agent_bind_ip = args[i];
             } else if (config.subcommand == .report and config.report_input_json == null and !std.mem.startsWith(u8, arg, "-")) {
                 config.report_input_json = arg;
             } else if (raw_url == null and !std.mem.startsWith(u8, arg, "-")) {
@@ -465,7 +513,7 @@ pub const Config = struct {
 
         config.headers = try headers_list.toOwnedSlice(allocator);
 
-        if (config.subcommand == .report or config.subcommand == .ui) {
+        if (config.subcommand == .report or config.subcommand == .ui or config.subcommand == .agent) {
             return config;
         }
 
@@ -502,10 +550,21 @@ pub const Config = struct {
         config.raw_url = raw_url.?;
         config.url = try ParsedUrl.parse(raw_url.?);
         config.target_ip = config.url.host;
+        config.is_ipv6 = config.url.is_ipv6;
 
-        // 如果未指定协议，按 URL 推断：https 默认 HTTP/2（主流兼容），h3 需显式 --h3
+        if (resolveHostDual(allocator, config.url.host, config.prefer_ipv6)) |res| {
+            config.target_ip = res.ip;
+            config.target_ip_owned = res.ip;
+            if (res.family == .ipv6) config.is_ipv6 = true;
+        } else |_| {}
+
+        // 如果未指定协议，按 URL 推断：https 默认 HTTP/2，ws/grpc 自动识别
         if (config.proto == .auto) {
-            if (config.url.is_tls) {
+            if (std.mem.eql(u8, config.url.scheme, "ws") or std.mem.eql(u8, config.url.scheme, "wss")) {
+                config.proto = .ws;
+            } else if (std.mem.eql(u8, config.url.scheme, "grpc") or std.mem.eql(u8, config.url.scheme, "grpcs")) {
+                config.proto = .grpc;
+            } else if (config.url.is_tls) {
                 config.proto = .h2;
             } else {
                 config.proto = .h1;
@@ -602,6 +661,7 @@ pub const Config = struct {
             \\  baseline  Compare test results against historical SLA baseline or capture new
             \\  adaptive  Autonomous closed-loop load shaping & capacity knee-point discovery
             \\  ui        Start embedded real-time web console dashboard (port 8091)
+            \\  agent     Start standalone lightweight daemon agent for 500+ node scale (port 9091)
             \\
             \\  cluster   Multi-node cluster topology status, deployment & orchestration
             \\  doctor    System environment & hardware performance health doctor
@@ -624,8 +684,9 @@ pub const Config = struct {
             \\  -H, --header <string>      Custom header (e.g. "Authorization: Bearer ...")
             \\  -X, --method <METHOD>      HTTP method, e.g. GET, POST, PUT (default: GET)
             \\      --data, --body <str>   HTTP request payload body (defaults method to POST)
-            \\  -p, --proto <h1|h2|h3>     Explicit protocol (default: auto from scheme/port)
-            \\      --h1 / --h2 / --h3     Shorthand for --proto h1/h2/h3
+            \\  -p, --proto <h1|h2|h3|ws|grpc> Explicit protocol (default: auto from scheme/port)
+            \\      --h1 / --h2 / --h3 / --ws / --grpc Shorthand for protocol choice
+            \\  -6, --ipv6, -4, --ipv4         Force IPv6 or IPv4 address family preference
             \\  -r, --rate <int>           Rate limit in QPS (0 = unlimited / full blast)
             \\      --latency              Print detailed percentile latency table
             \\      --tolerate-errors      Keep counting but relax fail-closed gating
@@ -851,6 +912,22 @@ pub const Config = struct {
             \\      --port <int>             HTTP listen port (default: 8091)
             \\      --host <ip>              HTTP listen host address (default: 0.0.0.0)
             \\  -C, --config <file>          Default config file to load (default: zlbench.toml)
+            \\  -h, --help                   Show this help message
+            \\
+        ;
+        std.debug.print("{s}", .{help_text});
+    }
+
+    pub fn printAgentHelp() void {
+        const help_text =
+            \\zlbench agent - Standalone Lightweight Daemon Agent for 500+ Node Cluster Scale
+            \\
+            \\Usage:
+            \\  zlbench agent [options]
+            \\
+            \\Options:
+            \\      --port <int>             Agent RPC listen port (default: 9091)
+            \\      --host <ip>              Agent RPC listen host (default: 0.0.0.0)
             \\  -h, --help                   Show this help message
             \\
         ;

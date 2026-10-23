@@ -13,7 +13,7 @@ zlbench/
 ├── build.zig.zon                      # Zig 依赖声明 (zlcore, zlquic)
 ├── zlbench.toml                       # 统一声明式压测配置
 ├── zlbench.toml.example               # 配置模板
-├── zlbench -> zig-out/bin/zlbench     # 原生二进制快捷入口
+├── zlbench -> zig-out/bin/zlbench     # 原生二进制快捷入口 (3.1 MB 极速二进制)
 │
 ├── src/                               # 纯 Zig 原生平台代码库 (零外部脚本/零 Python)
 │   ├── main.zig                       # 命令行主入口
@@ -24,13 +24,19 @@ zlbench/
 │   │   ├── http1.zig                  # HTTP/1.1 连接池与 Pipeline
 │   │   ├── http2.zig                  # HTTP/2 多路复用流引擎
 │   │   ├── http3.zig                  # HTTP/3 QUIC 原生引擎
-│   │   ├── udp.zig                    # UDP 高性能发包引擎
-│   │   └── runner.zig                 # 统一执行抽象与负载发生器
+│   │   ├── websocket.zig              # WebSocket RFC 6455 非阻塞 epoll 双向流引擎
+│   │   ├── grpc.zig                   # gRPC 5字节 Envelope 编码与 Protobuf 引擎
+│   │   └── runner.zig                 # 统一执行抽象与多协议路由分发
 │   ├── proto/                         # 协议状态机与编解码
-│   │   ├── hpack.zig
-│   │   ├── qpack.zig
-│   │   └── quic_client_tls.zig
+│   │   ├── address.zig                # IPv4 / IPv6 原生双栈解析器 (支持 [::1] 语法)
+│   │   ├── websocket_frame.zig        # RFC 6455 掩码、帧编解码与 SHA1 握手计算
+│   │   ├── protobuf.zig               # 纯 Zig Protobuf 编解码与 gRPC 帧序列化
+│   │   ├── hpack.zig                  # HTTP/2 HPACK 动态表与霍夫曼编解码
+│   │   ├── qpack.zig                  # HTTP/3 QPACK 静态/动态指令解析
+│   │   └── quic_client_tls.zig        # QUIC 客户端 TLS 1.3 握手
 │   ├── scenarios/                     # 纯 Zig 原生全场景编排
+│   │   ├── template.zig               # 动态模板变量生成 (UUID v4, 时间戳, 计数器)
+│   │   ├── transaction.zig            # 多步上下文会话事务链 (登录 -> 加购 -> 结算)
 │   │   ├── blast.zig                  # 极速压测
 │   │   ├── ladder.zig                 # 自动化并发阶梯扫描与加权 SLA 门禁
 │   │   ├── soak.zig                   # 长期稳定性与周期采样
@@ -38,8 +44,11 @@ zlbench/
 │   │   ├── adaptive.zig               # 动态自适应拐点探测与安全熔断
 │   │   ├── capacity.zig               # C10k~C100k+ 连接容量分级验证
 │   │   └── chaos.zig                  # RST 暴毙与空闲突发混沌注入
+│   ├── agent/                         # 超大规模 Enterprise Daemon Agent (v1.0.0)
+│   │   └── agent.zig                  # 常驻轻量 Agent (监听 9091，提供高效 RPC 控制面)
 │   ├── orchestrator/                  # 纯 Zig 跨节点集群协同
-│   │   └── cluster.zig                # 节点发现、SSH 自动部署、6-IP 分布式发流
+│   │   ├── cluster.zig                # 节点发现、SSH 自动部署、6-IP 分布式发流
+│   │   └── agent_cluster.zig          # 500+ 发压机 T0 纳秒屏障广播调度与指标流式聚合
 │   ├── doctor/                        # 纯 Zig 环境与硬件诊断
 │   │   └── doctor.zig                 # NUMA、大页、NIC 队列与系统调优自动化检查
 │   ├── report/                        # 纯 Zig 商业级多维报表引擎
@@ -75,9 +84,11 @@ zlbench/
 
 | 能力维度 | 特性与设计 | 优势说明 |
 |:---|:---|:---|
-| **纯 Native 架构** | 100% 纯 Zig 0.16 零分配事件驱动模型 | 无 Python 运行环境要求、无 wrk/h2load 依赖、无外部 Shell 胶水 |
-| **全协议栈原生支持** | HTTP/1.1、HTTP/2 (h2c/TLS)、HTTP/3 (QUIC/TLS 1.3)、UDP | 原生实现 HPACK/QPACK 与流复用，超 wrk +25.3% 吞吐 |
-| **分布式跨节点发压** | 原生 `cluster` 管理，`-D` / `--distributed` 跨节点 6-IP 协同 | 原生 SSH 自动化二进制分发部署与拓扑连通性自检 |
+| **纯 Native 架构** | 100% 纯 Zig 0.16 零分配事件驱动模型 | 单二进制 3.1MB，无 Python 环境要求、无 wrk/h2load 依赖、无外部 Shell 胶水 |
+| **全协议栈原生支持** | HTTP/1.1、HTTP/2、HTTP/3 (QUIC)、**WebSocket (RFC 6455)**、**gRPC / Protobuf** | 原生零拷贝帧编解码与多路复用，超 wrk +25.3% 吞吐 |
+| **IPv4 / IPv6 原生双栈** | `address.zig` 支持 `[::1]` 语法、`AF_INET6` 原生套接字、DNS 双栈解析 | 支持 `-6`/`--ipv6` 或 `-4`/`--ipv4` 强制协议栈偏好 |
+| **有状态会话事务链** | 动态模板引擎（UUID v4、递增计数器、毫秒时间戳）+ 上下文变量提取 | 支持多步事务链（登录 $\to$ 提取 Token $\to$ 加购 $\to$ 结算）高保真业务仿真 |
+| **超大规模 Agent 模式** | `agent.zig` 轻量 Daemon Agent + T0 纳秒发射屏障对齐 | 彻底消除跨网络 SSH 启动抖动，支持 500+ 发压机分布式毫秒级微秒级齐发 |
 | **自适应拐点探测** | `adaptive` 闭环引擎，AIMD 加压逼近 Knee-Point 与 70% 安全容量 | SLA 悬崖毫秒级主动熔断保护，杜绝打崩被测生产集群 |
 | **商业级报表生态** | 原生内嵌暗色玻璃拟态 HTML 报表、OpenMetrics、Grafana JSON、Markdown | **零网络/零 CDN 依赖**，内嵌原生交互式 SVG 延迟 CDF 曲线 |
 | **WebUI 实时大屏** | 单二进制直接内置 HTTP 服务与 60FPS Canvas 实时波形 | 支持在线下发压测、终止、指标监控与实时日志追溯 |

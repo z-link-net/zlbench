@@ -3,9 +3,27 @@ pub const cli = @import("../cli.zig");
 pub const metrics = @import("../stats/metrics.zig");
 pub const worker = @import("../engine/worker.zig");
 pub const time = @import("../stats/time.zig");
+pub const websocket = @import("../engine/websocket.zig");
+pub const grpc = @import("../engine/grpc.zig");
 
 /// 执行单次发压工作池，收集 Worker 结果并聚合成 AggregatedMetrics
 pub fn runEngine(allocator: std.mem.Allocator, config: cli.Config, quiet: bool) !metrics.AggregatedMetrics {
+    if (config.proto == .ws) {
+        var wm = metrics.WorkerMetrics{};
+        const now = time.nanoTimestamp();
+        wm.beginMeasurement(now, now + @as(u64, @intFromFloat(config.duration_s * 1_000_000_000.0)));
+        const stop_sig = false;
+        try websocket.runWebSocketEngine(allocator, config, &wm, &stop_sig);
+        return metrics.AggregatedMetrics.aggregate(&[_]metrics.WorkerMetrics{wm}, config.duration_s, config.connections, 1, config.tolerate_errors);
+    } else if (config.proto == .grpc) {
+        var wm = metrics.WorkerMetrics{};
+        const now = time.nanoTimestamp();
+        wm.beginMeasurement(now, now + @as(u64, @intFromFloat(config.duration_s * 1_000_000_000.0)));
+        const stop_sig = false;
+        try grpc.runGrpcEngine(allocator, config, &wm, &stop_sig);
+        return metrics.AggregatedMetrics.aggregate(&[_]metrics.WorkerMetrics{wm}, config.duration_s, config.connections, 1, config.tolerate_errors);
+    }
+
     var effective_config = config;
     effective_config.threads = @min(config.threads, config.connections);
     if (effective_config.threads == 0) effective_config.threads = 1;

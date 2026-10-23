@@ -16,6 +16,10 @@ pub const chaos = @import("scenarios/chaos.zig");
 pub const report = @import("report/report.zig");
 pub const adaptive = @import("scenarios/adaptive.zig");
 pub const webui = @import("webui/webui.zig");
+pub const agent_mod = @import("agent/agent.zig");
+pub const agent_cluster = @import("orchestrator/agent_cluster.zig");
+pub const template = @import("scenarios/template.zig");
+pub const transaction = @import("scenarios/transaction.zig");
 const posix_c = @cImport({
     @cInclude("fcntl.h");
     @cInclude("unistd.h");
@@ -38,7 +42,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     switch (config.subcommand) {
         .help => return,
         .version => {
-            std.debug.print("zlbench v0.2.0 (Zig 0.16.0)\n", .{});
+            std.debug.print("zlbench v0.3.0 (Zig 0.16.0) [IPv6/WS/gRPC/Agent-Ready]\n", .{});
             return;
         },
         .init => {
@@ -215,6 +219,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
             try webui.startServer(allocator, config.ui_bind_ip, config.ui_port, zl_cfg);
             return;
         },
+        .agent => {
+            const port = config.agent_port;
+            try agent_mod.startAgentDaemon(port);
+            return;
+        },
         .ladder => {
             var target_ip_owned: ?[]u8 = null;
             defer if (target_ip_owned) |ip| allocator.free(ip);
@@ -290,7 +299,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
             if (!config.json_output) {
                 std.debug.print("===================================================================\n", .{});
-                std.debug.print("zlbench v0.2.0 - High-Performance Protocol Benchmark (Zig 0.16.0) {s}\n", .{if (config.distributed) "[Distributed Mode]" else ""});
+                std.debug.print("zlbench v0.3.0 - High-Performance Protocol Benchmark (Zig 0.16.0) {s}\n", .{if (config.distributed) "[Distributed Mode]" else ""});
                 std.debug.print("===================================================================\n", .{});
                 std.debug.print("Target:         {s}://{s}:{d}{s}\n", .{
                     config.url.scheme,
@@ -531,11 +540,24 @@ test {
     _ = @import("proto/qpack.zig");
     _ = @import("proto/quic_client_tls.zig");
     _ = @import("engine/http3.zig");
+    _ = @import("engine/websocket.zig");
+    _ = @import("engine/grpc.zig");
     _ = @import("scenarios/runner.zig");
     _ = @import("scenarios/ladder.zig");
     _ = @import("scenarios/soak.zig");
     _ = @import("scenarios/baseline.zig");
     _ = @import("orchestrator/cluster.zig");
     _ = @import("report/report.zig");
+    _ = @import("proto/address.zig");
+    _ = @import("proto/websocket_frame.zig");
+    _ = @import("proto/protobuf.zig");
+    _ = @import("scenarios/template.zig");
+    _ = @import("scenarios/transaction.zig");
+    _ = @import("orchestrator/agent_cluster.zig");
+    _ = @import("agent/agent.zig");
+    _ = @import("scenarios/capacity.zig");
+    _ = @import("scenarios/chaos.zig");
+    _ = @import("scenarios/adaptive.zig");
+    _ = @import("webui/webui.zig");
 }
 
