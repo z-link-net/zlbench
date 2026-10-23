@@ -310,12 +310,14 @@ pub const Worker = struct {
                 const now_h3 = time.nanoTimestamp();
                 for (conns) |*conn| {
                     if (conn.state == .active) {
-                        const has_capacity = conn.active_stream_count < conn.max_streams;
+                        // 只按 active_stream_count 判断会漏掉"槽位已满但请求字节没写完"
+                        // 的续传，那种流会永远挂住；resume_pending 由 fillStreams 维护。
+                        const needs_fill = conn.active_stream_count < conn.max_streams or conn.resume_pending > 0;
                         const timer_expired = conn.isExpiryDue(now_h3);
-                        if (has_capacity) {
+                        if (needs_fill) {
                             conn.fillStreams(&self.metrics);
                         }
-                        if (has_capacity or timer_expired) {
+                        if (needs_fill or timer_expired) {
                             conn.driveSend(self.epoll_fd, &self.metrics) catch {};
                         }
                     } else if (conn.state == .handshaking) {

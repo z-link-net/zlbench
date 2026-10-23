@@ -1,4 +1,8 @@
 const std = @import("std");
+
+/// 响应头解码的临时区：threadlocal 复用，避免每个响应都在栈上压 32KB 帧。
+/// 只在单线程内同步使用（worker 一线程一个，回调不重入）。
+threadlocal var resp_backing: [32768]u8 = undefined;
 pub const zlquic = @import("zlquic");
 const qpack_decoder = zlquic.http3.qpack;
 const qpack_huffman = zlquic.http3.huffman;
@@ -147,8 +151,7 @@ pub const Qpack = struct {
     pub fn decodeResponseHeaders(data: []const u8, allocator: std.mem.Allocator) !DecodedResponseHeaders {
         if (data.len < 2 or data[0] != 0 or data[1] != 0) return error.UnsupportedDynamicQpack;
         var pos: usize = 2;
-        var backing: [32768]u8 = undefined;
-        var fixed = std.heap.FixedBufferAllocator.init(&backing);
+        var fixed = std.heap.FixedBufferAllocator.init(&resp_backing);
         const a = fixed.allocator();
         var headers: std.ArrayListUnmanaged(qpack_decoder.Header) = .empty;
         var owned: std.ArrayListUnmanaged([]const u8) = .empty;

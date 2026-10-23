@@ -1,11 +1,17 @@
 const std = @import("std");
 
-/// 高性能单调纳秒时间戳与高精度休眠
+/// 高性能单调纳秒时间戳与高精度休眠。
+///
+/// 必须走 libc（glibc 会用 vDSO 直接读时钟页），不能用
+/// `std.os.linux.clock_gettime` —— 后者是裸 syscall，在 sendmmsg/recvmmsg
+/// 每包记录时间戳的热路径上实测占压测进程 5.8% CPU，并把
+/// `ktime_get_ts64` / `__x64_sys_clock_gettime` 顶进 perf 前几名。
+/// 本模块只被 link_libc 的二进制编译（见 build.zig）。
 pub fn nanoTimestamp() u64 {
-    var ts: std.os.linux.timespec = undefined;
-    _ = std.os.linux.clock_gettime(std.os.linux.CLOCK.MONOTONIC, &ts);
-    const sec = if (@hasField(std.os.linux.timespec, "sec")) ts.sec else ts.tv_sec;
-    const nsec = if (@hasField(std.os.linux.timespec, "nsec")) ts.nsec else ts.tv_nsec;
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts) != 0) return 0;
+    const sec = if (@hasField(std.c.timespec, "sec")) ts.sec else ts.tv_sec;
+    const nsec = if (@hasField(std.c.timespec, "nsec")) ts.nsec else ts.tv_nsec;
     return @as(u64, @intCast(sec)) * 1_000_000_000 + @as(u64, @intCast(nsec));
 }
 
