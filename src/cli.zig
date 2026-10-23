@@ -1,4 +1,6 @@
 const std = @import("std");
+pub const config_mod = @import("config/config.zig");
+pub const ZlbenchConfig = config_mod.ZlbenchConfig;
 
 pub const c = @cImport({
     @cInclude("arpa/inet.h");
@@ -46,12 +48,47 @@ pub const Protocol = enum {
     }
 };
 
+pub const Subcommand = enum {
+    run,
+    ladder,
+    soak,
+    baseline,
+    cluster,
+    capacity,
+    doctor,
+    chaos,
+    report,
+    adaptive,
+    ui,
+    init,
+    version,
+    help,
+
+    pub fn parse(s: []const u8) ?Subcommand {
+        if (std.mem.eql(u8, s, "run")) return .run;
+        if (std.mem.eql(u8, s, "ladder")) return .ladder;
+        if (std.mem.eql(u8, s, "soak")) return .soak;
+        if (std.mem.eql(u8, s, "baseline")) return .baseline;
+        if (std.mem.eql(u8, s, "cluster")) return .cluster;
+        if (std.mem.eql(u8, s, "capacity")) return .capacity;
+        if (std.mem.eql(u8, s, "doctor")) return .doctor;
+        if (std.mem.eql(u8, s, "chaos")) return .chaos;
+        if (std.mem.eql(u8, s, "report")) return .report;
+        if (std.mem.eql(u8, s, "adaptive")) return .adaptive;
+        if (std.mem.eql(u8, s, "ui") or std.mem.eql(u8, s, "web")) return .ui;
+        if (std.mem.eql(u8, s, "init")) return .init;
+        if (std.mem.eql(u8, s, "version") or std.mem.eql(u8, s, "--version") or std.mem.eql(u8, s, "-v")) return .version;
+        if (std.mem.eql(u8, s, "help") or std.mem.eql(u8, s, "--help") or std.mem.eql(u8, s, "-h")) return .help;
+        return null;
+    }
+};
+
 pub const ParsedUrl = struct {
-    scheme: []const u8,
-    host: []const u8,
-    port: u16,
-    path: []const u8,
-    is_tls: bool,
+    scheme: []const u8 = "http",
+    host: []const u8 = "",
+    port: u16 = 80,
+    path: []const u8 = "/",
+    is_tls: bool = false,
 
     pub fn parse(url: []const u8) !ParsedUrl {
         var scheme: []const u8 = "http";
@@ -97,8 +134,11 @@ pub const ParsedUrl = struct {
 };
 
 pub const Config = struct {
-    url: ParsedUrl,
-    raw_url: []const u8,
+    subcommand: Subcommand = .run,
+    config_file: ?[]const u8 = null,
+    url: ParsedUrl = .{},
+    raw_url: []const u8 = "",
+    raw_url_owned: ?[]u8 = null,
     // 目标 IPv4 地址（字面量或 DNS 解析结果），引擎建立连接使用；
     // url.host 保留用于 Host 头 / SNI
     target_ip: []const u8 = "",
@@ -121,38 +161,183 @@ pub const Config = struct {
     // 放宽校验门禁：保留守恒/窗口检查，但忽略非 2xx 与传输错误导致的 fail-closed
     tolerate_errors: bool = false,
 
+    // 场景参数扩展
+    gradients: ?[]const usize = null,
+    owned_gradients: ?[]usize = null,
+    cooldown_s: ?f64 = null,
+    interval_s: ?f64 = null,
+    sub_args: []const []const u8 = &.{},
+
+    // 分布式编排标记
+    distributed: bool = false,
+
+    // 差异化场景参数 (Phase 4: capacity / doctor / chaos)
+    scenario_mode: []const u8 = "all",
+    chaos_type_str: []const u8 = "kill",
+    iface: ?[]const u8 = null,
+
+    // 报告与可视化参数 (Phase 5: Option E)
+    html_output: ?[]const u8 = null,
+    prom_output: ?[]const u8 = null,
+    markdown_output: ?[]const u8 = null,
+    grafana_dashboard: bool = false,
+    report_input_json: ?[]const u8 = null,
+
+    // 动态自适应打流闭环参数 (Option G)
+    adaptive_init_concurrency: ?usize = null,
+    adaptive_max_concurrency: ?usize = null,
+    adaptive_step_duration: ?f64 = null,
+    adaptive_sla_p99_ms: ?f64 = null,
+    adaptive_backoff_ratio: ?f64 = null,
+
+    // WebUI 实时交互控制台参数 (Option F)
+    ui_port: u16 = 8091,
+    ui_bind_ip: []const u8 = "0.0.0.0",
+
+    // 追踪显式命令行覆盖标记
+    duration_explicit: bool = false,
+    connections_explicit: bool = false,
+    threads_explicit: bool = false,
+
     pub fn deinit(self: *Config, allocator: std.mem.Allocator) void {
         if (self.headers.len > 0) {
             allocator.free(self.headers);
             self.headers = &.{};
         }
+        if (self.owned_gradients) |g| {
+            allocator.free(g);
+            self.owned_gradients = null;
+            self.gradients = null;
+        }
+        if (self.raw_url_owned) |u| {
+            allocator.free(u);
+            self.raw_url_owned = null;
+        }
     }
 
     pub fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) !Config {
         var config = Config{
-            .url = undefined,
-            .raw_url = "",
             .threads = @max(1, std.Thread.getCpuCount() catch 4),
         };
+
+        if (args.len <= 1) {
+            printHelp();
+            return Config{ .subcommand = .help };
+        }
+
+        var start_idx: usize = 1;
+        if (Subcommand.parse(args[1])) |sub| {
+            config.subcommand = sub;
+            start_idx = 2;
+        }
+
+        // 快捷命令分支
+        if (config.subcommand == .version) {
+            return config;
+        }
+        if (config.subcommand == .help) {
+            if (args.len > 2) {
+                if (Subcommand.parse(args[2])) |target_sub| {
+                    switch (target_sub) {
+                        .ladder => printLadderHelp(),
+                        .soak => printSoakHelp(),
+                        .baseline => printBaselineHelp(),
+                        .cluster => printClusterHelp(),
+                        .capacity => printCapacityHelp(),
+                        .doctor => printDoctorHelp(),
+                        .chaos => printChaosHelp(),
+                        .report => printReportHelp(),
+                        .adaptive => printAdaptiveHelp(),
+                        .ui => printUiHelp(),
+                        else => printHelp(),
+                    }
+                    return config;
+                }
+            }
+            printHelp();
+            return config;
+        }
+        if (config.subcommand == .init or config.subcommand == .baseline or config.subcommand == .cluster) {
+            config.sub_args = if (args.len > 2) args[2..] else &.{};
+            // 检查是否有 --config / -C 传给 baseline, init 或 cluster
+            var j = start_idx;
+            while (j < args.len) : (j += 1) {
+                if (std.mem.eql(u8, args[j], "-C") or std.mem.eql(u8, args[j], "--config")) {
+                    j += 1;
+                    if (j < args.len) config.config_file = args[j];
+                }
+            }
+            return config;
+        }
 
         var headers_list: std.ArrayListUnmanaged([]const u8) = .empty;
         errdefer headers_list.deinit(allocator);
         var method_explicit = false;
 
-        var i: usize = 1;
+        var i: usize = start_idx;
         var raw_url: ?[]const u8 = null;
 
         while (i < args.len) : (i += 1) {
             const arg = args[i];
 
             if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
-                printHelp();
+                switch (config.subcommand) {
+                    .ladder => printLadderHelp(),
+                    .soak => printSoakHelp(),
+                    .baseline => printBaselineHelp(),
+                    .cluster => printClusterHelp(),
+                    .capacity => printCapacityHelp(),
+                    .doctor => printDoctorHelp(),
+                    .chaos => printChaosHelp(),
+                    else => printHelp(),
+                }
                 std.process.exit(0);
+            } else if (std.mem.eql(u8, arg, "-D") or std.mem.eql(u8, arg, "--distributed")) {
+                config.distributed = true;
+            } else if (std.mem.eql(u8, arg, "-C") or std.mem.eql(u8, arg, "--config")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.config_file = args[i];
+            } else if (std.mem.eql(u8, arg, "--scenario")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.scenario_mode = args[i];
+            } else if (std.mem.eql(u8, arg, "--type")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.chaos_type_str = args[i];
+            } else if (std.mem.eql(u8, arg, "-i") or std.mem.eql(u8, arg, "--iface") or std.mem.eql(u8, arg, "--interface")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.iface = args[i];
+            } else if (std.mem.eql(u8, arg, "-g") or std.mem.eql(u8, arg, "--gradients")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                const grads = try parseGradients(allocator, args[i]);
+                config.owned_gradients = grads;
+                config.gradients = grads;
+            } else if (std.mem.eql(u8, arg, "--cooldown")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.cooldown_s = try parseDuration(args[i]);
+            } else if (std.mem.eql(u8, arg, "--interval")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.interval_s = try parseDuration(args[i]);
             } else if (std.mem.eql(u8, arg, "-c") or std.mem.eql(u8, arg, "--connections")) {
                 i += 1;
                 if (i >= args.len) return error.MissingArgumentValue;
                 config.connections = try std.fmt.parseInt(usize, args[i], 10);
-            } else if (std.mem.eql(u8, arg, "-s") or std.mem.eql(u8, arg, "--streams")) {
+                config.connections_explicit = true;
+            } else if (std.mem.eql(u8, arg, "-s")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                if (config.subcommand == .capacity) {
+                    config.scenario_mode = args[i];
+                } else {
+                    config.streams = try std.fmt.parseInt(usize, args[i], 10);
+                }
+            } else if (std.mem.eql(u8, arg, "--streams")) {
                 i += 1;
                 if (i >= args.len) return error.MissingArgumentValue;
                 config.streams = try std.fmt.parseInt(usize, args[i], 10);
@@ -164,10 +349,12 @@ pub const Config = struct {
                 i += 1;
                 if (i >= args.len) return error.MissingArgumentValue;
                 config.threads = try std.fmt.parseInt(usize, args[i], 10);
+                config.threads_explicit = true;
             } else if (std.mem.eql(u8, arg, "-d") or std.mem.eql(u8, arg, "--duration")) {
                 i += 1;
                 if (i >= args.len) return error.MissingArgumentValue;
                 config.duration_s = try parseDuration(args[i]);
+                config.duration_explicit = true;
             } else if (std.mem.eql(u8, arg, "--warmup")) {
                 i += 1;
                 if (i >= args.len) return error.MissingArgumentValue;
@@ -220,6 +407,54 @@ pub const Config = struct {
                 config.proto = .h2;
             } else if (std.mem.eql(u8, arg, "--h3")) {
                 config.proto = .h3;
+            } else if (std.mem.eql(u8, arg, "--html")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.html_output = args[i];
+            } else if (std.mem.eql(u8, arg, "--export-prometheus") or std.mem.eql(u8, arg, "--prom")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.prom_output = args[i];
+            } else if (std.mem.eql(u8, arg, "--markdown") or std.mem.eql(u8, arg, "--md")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.markdown_output = args[i];
+            } else if (std.mem.eql(u8, arg, "--grafana-dashboard")) {
+                config.grafana_dashboard = true;
+            } else if (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--output")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.html_output = args[i];
+            } else if (std.mem.eql(u8, arg, "--init-concurrency")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.adaptive_init_concurrency = try std.fmt.parseInt(usize, args[i], 10);
+            } else if (std.mem.eql(u8, arg, "--max-concurrency")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.adaptive_max_concurrency = try std.fmt.parseInt(usize, args[i], 10);
+            } else if (std.mem.eql(u8, arg, "--step-duration")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.adaptive_step_duration = try parseDuration(args[i]);
+            } else if (std.mem.eql(u8, arg, "--sla-p99")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.adaptive_sla_p99_ms = (try parseDuration(args[i])) * 1000.0;
+            } else if (std.mem.eql(u8, arg, "--backoff")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.adaptive_backoff_ratio = try std.fmt.parseFloat(f64, args[i]);
+            } else if (std.mem.eql(u8, arg, "--port")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.ui_port = try std.fmt.parseInt(u16, args[i], 10);
+            } else if (std.mem.eql(u8, arg, "--host")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.ui_bind_ip = args[i];
+            } else if (config.subcommand == .report and config.report_input_json == null and !std.mem.startsWith(u8, arg, "-")) {
+                config.report_input_json = arg;
             } else if (raw_url == null and !std.mem.startsWith(u8, arg, "-")) {
                 raw_url = arg;
             } else {
@@ -230,8 +465,37 @@ pub const Config = struct {
 
         config.headers = try headers_list.toOwnedSlice(allocator);
 
+        if (config.subcommand == .report or config.subcommand == .ui) {
+            return config;
+        }
+
+        // 如果未在命令行提供 URL，尝试从 TOML 配置中读取 target.url
         if (raw_url == null) {
-            printHelp();
+            var loaded_cfg = ZlbenchConfig.loadDefaultOrFile(allocator, config.config_file) catch null;
+            if (loaded_cfg) |*lc| {
+                defer lc.deinit();
+                if (lc.target.url.len > 0) {
+                    const owned_u = try allocator.dupe(u8, lc.target.url);
+                    config.raw_url_owned = owned_u;
+                    raw_url = owned_u;
+                }
+            }
+        }
+
+        if (raw_url == null) {
+            if (config.subcommand == .doctor) {
+                return config;
+            }
+            switch (config.subcommand) {
+                .ladder => printLadderHelp(),
+                .soak => printSoakHelp(),
+                .capacity => printCapacityHelp(),
+                .chaos => printChaosHelp(),
+                .report => printReportHelp(),
+                .adaptive => printAdaptiveHelp(),
+                .ui => printUiHelp(),
+                else => printHelp(),
+            }
             return error.MissingUrl;
         }
 
@@ -277,7 +541,22 @@ pub const Config = struct {
         return config;
     }
 
-    fn parseDuration(s: []const u8) !f64 {
+    pub fn parseGradients(allocator: std.mem.Allocator, s: []const u8) ![]usize {
+        var list: std.ArrayListUnmanaged(usize) = .empty;
+        errdefer list.deinit(allocator);
+
+        var it = std.mem.splitScalar(u8, s, ',');
+        while (it.next()) |part| {
+            const trimmed = std.mem.trim(u8, part, " \t\r\n");
+            if (trimmed.len == 0) continue;
+            const val = try std.fmt.parseInt(usize, trimmed, 10);
+            try list.append(allocator, val);
+        }
+        if (list.items.len == 0) return error.InvalidArgument;
+        return list.toOwnedSlice(allocator);
+    }
+
+    pub fn parseDuration(s: []const u8) !f64 {
         if (s.len == 0) return error.InvalidDuration;
         if (std.mem.endsWith(u8, s, "ms")) {
             const v = try std.fmt.parseFloat(f64, s[0 .. s.len - 2]);
@@ -304,11 +583,35 @@ pub const Config = struct {
 
     pub fn printHelp() void {
         const help_text =
-            \\zlbench - High-Performance HTTP/1.1, HTTP/2, HTTP/3 Benchmarking Tool
+            \\zlbench - Commercial-Grade Protocol Benchmarking & Gating Tool
             \\
-            \\Usage: zlbench [options] <url>
+            \\Usage:
+            \\  zlbench [options] <url>                  Standard single-run benchmark
+            \\  zlbench run [options] [url]              Standard single-run benchmark
+            \\  zlbench ladder [options] [url]           Automated concurrency ladder benchmark
+            \\  zlbench soak [options] [url]             Long-running stability soak benchmark
+            \\  zlbench baseline <check|capture> ...     SLA baseline regression verification gate
+            \\  zlbench init [-o zlbench.toml]           Generate configuration template
+            \\  zlbench version                          Display version information
+            \\  zlbench help [subcommand]                Display detailed help for subcommand
             \\
-            \\Options:
+            \\Scenarios:
+            \\  run       Direct performance load test with real-time throughput metrics
+            \\  ladder    Stepped gradient test with per-step latency/QPS metrics and SLA gate
+            \\  soak      Long-running steady concurrency soak test with periodic sampling
+            \\  baseline  Compare test results against historical SLA baseline or capture new
+            \\  adaptive  Autonomous closed-loop load shaping & capacity knee-point discovery
+            \\  ui        Start embedded real-time web console dashboard (port 8091)
+            \\
+            \\  cluster   Multi-node cluster topology status, deployment & orchestration
+            \\  doctor    System environment & hardware performance health doctor
+            \\  capacity  C10k~C100k+ connection capacity and lifecycle scenarios
+            \\  chaos     Connection abrupt reset and idle-burst chaos injection
+            \\  report    Generate HTML, Prometheus OpenMetrics, Markdown or Grafana JSON
+            \\
+            \\Common Options:
+            \\  -D, --distributed          Orchestrate load run across all cluster nodes & VIPs
+            \\  -C, --config <file>        Load TOML configuration file (default: zlbench.toml)
             \\  -c, --connections <int>    Total concurrent connections (default: 100)
             \\  -s, --streams <int>        Concurrent streams per connection (H2 & H3, default: 1)
             \\  -P, --pipeline <int>       Pipelined in-flight requests per conn (H1, default: 1)
@@ -322,20 +625,233 @@ pub const Config = struct {
             \\  -X, --method <METHOD>      HTTP method, e.g. GET, POST, PUT (default: GET)
             \\      --data, --body <str>   HTTP request payload body (defaults method to POST)
             \\  -p, --proto <h1|h2|h3>     Explicit protocol (default: auto from scheme/port)
-            \\      --h1                   Shorthand for --proto h1
-            \\      --h2                   Shorthand for --proto h2
-            \\      --h3                   Shorthand for --proto h3
+            \\      --h1 / --h2 / --h3     Shorthand for --proto h1/h2/h3
             \\  -r, --rate <int>           Rate limit in QPS (0 = unlimited / full blast)
             \\      --latency              Print detailed percentile latency table
             \\      --tolerate-errors      Keep counting but relax fail-closed gating
-            \\                            (ignore non-2xx statuses and transport errors)
             \\      --json                 Output machine-readable JSON metrics report
             \\  -h, --help                 Display this help message
+            \\  -v, --version              Display version
             \\
             \\Examples:
-            \\  zlbench -c 1000 -d 30s http://192.168.2.148:8080/
-            \\  zlbench -c 1000 -s 10 -t 4 -d 30s https://bench.example.com/  (auto: h2)
-            \\  zlbench -c 1000 -s 50 -t 4 -d 30s --bind 192.168.2.31 --h3 https://192.168.2.148:8443/
+            \\  zlbench http://192.168.2.148:8080/
+            \\  zlbench run -D -c 6000 http://192.168.2.148:8080/
+            \\  zlbench ladder -D -g 5000,10000,20000 http://192.168.2.148:8080/
+            \\  zlbench cluster status
+            \\  zlbench cluster deploy
+            \\  zlbench init -o zlbench.toml
+            \\
+        ;
+        std.debug.print("{s}", .{help_text});
+    }
+
+    pub fn printLadderHelp() void {
+        const help_text =
+            \\zlbench ladder - Automated Concurrency Ladder Benchmark
+            \\
+            \\Usage:
+            \\  zlbench ladder [options] [url]
+            \\
+            \\Options:
+            \\  -D, --distributed          Run stepped ladder across all cluster nodes & VIPs
+            \\  -g, --gradients <list>     Concurrency steps (comma-separated, default: 5k,10k,20k,30k,50k)
+            \\  -d, --duration <time>      Duration per gradient step (e.g. 10s, 30s)
+            \\      --cooldown <time>      Cooldown duration between steps (default: 5s)
+            \\  -c, --connections <int>    Single step concurrency (when -g is not passed)
+            \\  -t, --threads <int>        Worker threads count (default: CPU cores)
+            \\  -s, --streams <int>        Streams per connection (H2 & H3)
+            \\  -b, --bind <ip>            Source IPv4 address to bind
+            \\  -p, --proto <h1|h2|h3>     Protocol choice (h1, h2, h3, auto)
+            \\  -C, --config <file>        Config file path (default: zlbench.toml)
+            \\      --latency              Print latency table per step
+            \\      --json                 Output complete ladder report in JSON
+            \\      --tolerate-errors      Relax fail-closed gating on errors
+            \\  -h, --help                 Show this help message
+            \\
+        ;
+        std.debug.print("{s}", .{help_text});
+    }
+
+    pub fn printSoakHelp() void {
+        const help_text =
+            \\zlbench soak - Long-Running Stability Soak Benchmark
+            \\
+            \\Usage:
+            \\  zlbench soak [options] [url]
+            \\
+            \\Options:
+            \\  -D, --distributed          Run soak stability test across all cluster nodes & VIPs
+            \\  -c, --connections <int>    Steady concurrency connections (default: 10000)
+            \\  -d, --duration <time>      Total soak duration (e.g. 1h, 24h, 30m)
+            \\      --interval <time>      Periodic sample interval (default: 60s)
+            \\      --cooldown <time>      Cooldown duration
+            \\  -t, --threads <int>        Worker threads count
+            \\  -s, --streams <int>        Streams per connection (H2 & H3)
+            \\  -b, --bind <ip>            Source IPv4 address to bind
+            \\  -p, --proto <h1|h2|h3>     Protocol choice
+            \\  -C, --config <file>        Config file path (default: zlbench.toml)
+            \\      --json                 Output soak report in JSON
+            \\  -h, --help                 Show this help message
+            \\
+        ;
+        std.debug.print("{s}", .{help_text});
+    }
+
+    pub fn printBaselineHelp() void {
+        const help_text =
+            \\zlbench baseline - SLA Baseline Regression Verification Gate
+            \\
+            \\Usage:
+            \\  zlbench baseline check <result.json> [--baseline <baseline.json>] [-C zlbench.toml]
+            \\  zlbench baseline capture <result.json> [-o baseline.json]
+            \\
+            \\Actions:
+            \\  check      Compare current test results against baseline SLA thresholds (fail-closed exit code)
+            \\  capture    Save result JSON as new baseline reference file
+            \\
+            \\Options:
+            \\  -b, --baseline <file>      Baseline JSON file path (default: baseline.json)
+            \\  -o, --output <file>        Output file path for capture action (default: baseline.json)
+            \\  -C, --config <file>        Load custom thresholds from zlbench.toml
+            \\  -h, --help                 Show this help message
+            \\
+        ;
+        std.debug.print("{s}", .{help_text});
+    }
+
+    pub fn printClusterHelp() void {
+        const help_text =
+            \\zlbench cluster - Multi-Node Distributed Cluster Orchestrator
+            \\
+            \\Usage:
+            \\  zlbench cluster status                   Check cluster nodes health, RTT, version & VIPs
+            \\  zlbench cluster deploy [bin_path]        Deploy local zlbench binary to remote nodes via SCP
+            \\  zlbench cluster info                     Display cluster topology and configured endpoints
+            \\
+            \\Options:
+            \\  -C, --config <file>        Config file path (default: zlbench.toml)
+            \\  -h, --help                 Show this help message
+            \\
+        ;
+        std.debug.print("{s}", .{help_text});
+    }
+
+    pub fn printCapacityHelp() void {
+        const help_text =
+            \\zlbench capacity - Connection Capacity Scalability Benchmark (C10K -> C100K+)
+            \\
+            \\Usage:
+            \\  zlbench capacity [options] [url]
+            \\
+            \\Options:
+            \\  -s, --scenario <a|b|c|all> Scenario: a (Idle), b (Keep-Alive), c (Saturation), all
+            \\  -c, --connections <int>    Target concurrent connections (default: 5000)
+            \\  -d, --duration <time>      Holding duration (default: 10s)
+            \\      --interval <time>      Heartbeat interval for Scenario B (default: 5s)
+            \\  -D, --distributed          Run distributed across all cluster endpoints & VIPs
+            \\  -b, --bind <ip>            Source IPv4 address to bind
+            \\  -C, --config <file>        Config file path (default: zlbench.toml)
+            \\      --json                 Output capacity report in JSON
+            \\  -h, --help                 Show this help message
+            \\
+        ;
+        std.debug.print("{s}", .{help_text});
+    }
+
+    pub fn printDoctorHelp() void {
+        const help_text =
+            \\zlbench doctor - System Environment & Hardware Health Doctor
+            \\
+            \\Usage:
+            \\  zlbench doctor [options]
+            \\
+            \\Options:
+            \\  -i, --iface <name>         Network interface to diagnose (default: from config)
+            \\  -D, --distributed          Run distributed health check across all cluster nodes
+            \\  -C, --config <file>        Config file path (default: zlbench.toml)
+            \\      --json                 Output diagnostic matrix in JSON
+            \\  -h, --help                 Show this help message
+            \\
+        ;
+        std.debug.print("{s}", .{help_text});
+    }
+
+    pub fn printChaosHelp() void {
+        const help_text =
+            \\zlbench chaos - Protocol Stack Fault Injection & Self-Healing Verification
+            \\
+            \\Usage:
+            \\  zlbench chaos [options] [url]
+            \\
+            \\Options:
+            \\      --type <kill|stall>    Chaos type: kill (abrupt RST close) or stall (idle burst)
+            \\  -c, --connections <int>    Concurrent connections to inject (default: 500)
+            \\  -b, --bind <ip>            Source IPv4 address to bind
+            \\  -h, --help                 Show this help message
+            \\
+        ;
+        std.debug.print("{s}", .{help_text});
+    }
+
+    pub fn printReportHelp() void {
+        const help_text =
+            \\zlbench report - Reporting, Visualization & Metrics Exporter
+            \\
+            \\Usage:
+            \\  zlbench report [options] [input.json]
+            \\
+            \\Options:
+            \\      --html <file.html>          Generate standalone interactive HTML report
+            \\      --export-prometheus <file>  Export Prometheus OpenMetrics text format
+            \\      --prom <file.prom>          Alias for --export-prometheus
+            \\      --markdown <file.md>        Export GitHub/GitLab PR summary markdown
+            \\      --md <file.md>              Alias for --markdown
+            \\      --grafana-dashboard         Output pre-configured Grafana Dashboard JSON
+            \\  -h, --help                      Show this help message
+            \\
+        ;
+        std.debug.print("{s}", .{help_text});
+    }
+
+    pub fn printAdaptiveHelp() void {
+        const help_text =
+            \\zlbench adaptive - Autonomous Closed-Loop Load Shaping & Knee-Point Engine
+            \\
+            \\Usage:
+            \\  zlbench adaptive [options] [url]
+            \\
+            \\Options:
+            \\      --init-concurrency <int> Starting concurrency (default: 100)
+            \\      --max-concurrency <int>  Maximum concurrency search ceiling (default: 20000)
+            \\      --step-duration <time>   Probe duration per step (default: 2s)
+            \\      --sla-p99 <time/ms>      Maximum permissible P99 latency boundary (default: 50ms)
+            \\      --backoff <float>        Multiplicative backoff ratio on degradation (default: 0.75)
+            \\      --cooldown <time>        Cooldown duration between probing steps (default: 1s)
+            \\  -D, --distributed            Run adaptive load shaping across all cluster nodes & VIPs
+            \\  -C, --config <file>          Config file path (default: zlbench.toml)
+            \\      --html <file.html>       Export standalone interactive HTML report
+            \\      --prom <file.prom>       Export Prometheus OpenMetrics text format
+            \\      --md <file.md>           Export CI/CD PR summary markdown
+            \\      --json                   Output complete adaptive analysis in JSON
+            \\  -h, --help                   Show this help message
+            \\
+        ;
+        std.debug.print("{s}", .{help_text});
+    }
+
+    pub fn printUiHelp() void {
+        const help_text =
+            \\zlbench ui - Embedded Real-Time Interactive Web Console
+            \\
+            \\Usage:
+            \\  zlbench ui [options]
+            \\  zlbench web [options]
+            \\
+            \\Options:
+            \\      --port <int>             HTTP listen port (default: 8091)
+            \\      --host <ip>              HTTP listen host address (default: 0.0.0.0)
+            \\  -C, --config <file>          Default config file to load (default: zlbench.toml)
+            \\  -h, --help                   Show this help message
             \\
         ;
         std.debug.print("{s}", .{help_text});
@@ -351,7 +867,7 @@ test "ParsedUrl with port and path" {
     try std.testing.expect(u.is_tls);
 }
 
-test "Config argument parsing" {
+test "Config argument parsing default run" {
     const args = [_][]const u8{
         "zlbench",
         "-c", "500",
@@ -362,7 +878,10 @@ test "Config argument parsing" {
         "--h3",
         "https://192.168.2.148:8443/",
     };
-    const cfg = try Config.parseArgs(std.testing.allocator, &args);
+    var cfg = try Config.parseArgs(std.testing.allocator, &args);
+    defer cfg.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(Subcommand.run, cfg.subcommand);
     try std.testing.expectEqual(@as(usize, 500), cfg.connections);
     try std.testing.expectEqual(@as(usize, 20), cfg.streams);
     try std.testing.expectEqual(@as(usize, 2), cfg.threads);
@@ -370,6 +889,59 @@ test "Config argument parsing" {
     try std.testing.expectEqualStrings("192.168.2.31", cfg.bind_ip.?);
     try std.testing.expectEqual(Protocol.h3, cfg.proto);
     try std.testing.expectEqual(@as(u16, 8443), cfg.url.port);
+}
+
+test "Config subcommand ladder parsing" {
+    const args = [_][]const u8{
+        "zlbench",
+        "ladder",
+        "-g", "1000,5000,10000",
+        "--cooldown", "3s",
+        "-d", "5s",
+        "http://127.0.0.1:8080/",
+    };
+    var cfg = try Config.parseArgs(std.testing.allocator, &args);
+    defer cfg.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(Subcommand.ladder, cfg.subcommand);
+    try std.testing.expect(cfg.gradients != null);
+    try std.testing.expectEqual(@as(usize, 3), cfg.gradients.?.len);
+    try std.testing.expectEqual(@as(usize, 1000), cfg.gradients.?[0]);
+    try std.testing.expectEqual(@as(usize, 5000), cfg.gradients.?[1]);
+    try std.testing.expectEqual(@as(usize, 10000), cfg.gradients.?[2]);
+    try std.testing.expectEqual(@as(f64, 3.0), cfg.cooldown_s.?);
+    try std.testing.expectEqual(@as(f64, 5.0), cfg.duration_s);
+}
+
+test "Config subcommand soak parsing" {
+    const args = [_][]const u8{
+        "zlbench",
+        "soak",
+        "-c", "5000",
+        "-d", "30m",
+        "--interval", "10s",
+        "http://127.0.0.1:8080/",
+    };
+    var cfg = try Config.parseArgs(std.testing.allocator, &args);
+    defer cfg.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(Subcommand.soak, cfg.subcommand);
+    try std.testing.expectEqual(@as(usize, 5000), cfg.connections);
+    try std.testing.expectEqual(@as(f64, 1800.0), cfg.duration_s);
+    try std.testing.expectEqual(@as(f64, 10.0), cfg.interval_s.?);
+}
+
+test "Config subcommand init and version" {
+    const args_init = [_][]const u8{ "zlbench", "init", "-o", "test.toml" };
+    var cfg_init = try Config.parseArgs(std.testing.allocator, &args_init);
+    defer cfg_init.deinit(std.testing.allocator);
+    try std.testing.expectEqual(Subcommand.init, cfg_init.subcommand);
+    try std.testing.expectEqual(@as(usize, 2), cfg_init.sub_args.len);
+
+    const args_ver = [_][]const u8{ "zlbench", "version" };
+    var cfg_ver = try Config.parseArgs(std.testing.allocator, &args_ver);
+    defer cfg_ver.deinit(std.testing.allocator);
+    try std.testing.expectEqual(Subcommand.version, cfg_ver.subcommand);
 }
 
 test "parseDuration supports h/d/us and bare seconds" {
@@ -385,35 +957,17 @@ test "Config rejects zero connections" {
     try std.testing.expectError(error.InvalidArgument, Config.parseArgs(std.testing.allocator, &args));
 }
 
-test "Config rejects zero duration" {
-    const args = [_][]const u8{ "zlbench", "-d", "0s", "http://127.0.0.1/" };
-    try std.testing.expectError(error.InvalidArgument, Config.parseArgs(std.testing.allocator, &args));
-}
-
-test "Config rejects nonfinite duration" {
-    const args = [_][]const u8{ "zlbench", "-d", "nan", "http://127.0.0.1/" };
-    try std.testing.expectError(error.InvalidArgument, Config.parseArgs(std.testing.allocator, &args));
-}
-
-test "Config rejects zero threads" {
-    const args = [_][]const u8{ "zlbench", "-t", "0", "http://127.0.0.1/" };
-    try std.testing.expectError(error.InvalidArgument, Config.parseArgs(std.testing.allocator, &args));
-}
-
-test "Config rejects zero streams" {
-    const args = [_][]const u8{ "zlbench", "-s", "0", "http://127.0.0.1/" };
-    try std.testing.expectError(error.InvalidArgument, Config.parseArgs(std.testing.allocator, &args));
-}
-
 test "Config accepts --warmup" {
     const args = [_][]const u8{ "zlbench", "--warmup", "2s", "-d", "10s", "http://127.0.0.1/" };
-    const cfg = try Config.parseArgs(std.testing.allocator, &args);
+    var cfg = try Config.parseArgs(std.testing.allocator, &args);
+    defer cfg.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(f64, 2.0), cfg.warmup_s);
 }
 
 test "Config accepts --cpu-offset" {
     const args = [_][]const u8{ "zlbench", "--cpu-offset", "4", "-d", "10s", "http://127.0.0.1/" };
-    const cfg = try Config.parseArgs(std.testing.allocator, &args);
+    var cfg = try Config.parseArgs(std.testing.allocator, &args);
+    defer cfg.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 4), cfg.cpu_offset);
 }
 

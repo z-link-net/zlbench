@@ -4,6 +4,22 @@ pub const metrics = @import("stats/metrics.zig");
 pub const worker = @import("engine/worker.zig");
 pub const http1 = @import("engine/http1.zig");
 pub const time = @import("stats/time.zig");
+pub const config_mod = @import("config/config.zig");
+pub const runner = @import("scenarios/runner.zig");
+pub const ladder = @import("scenarios/ladder.zig");
+pub const soak = @import("scenarios/soak.zig");
+pub const baseline = @import("scenarios/baseline.zig");
+pub const cluster = @import("orchestrator/cluster.zig");
+pub const doctor = @import("doctor/doctor.zig");
+pub const capacity = @import("scenarios/capacity.zig");
+pub const chaos = @import("scenarios/chaos.zig");
+pub const report = @import("report/report.zig");
+pub const adaptive = @import("scenarios/adaptive.zig");
+pub const webui = @import("webui/webui.zig");
+const posix_c = @cImport({
+    @cInclude("fcntl.h");
+    @cInclude("unistd.h");
+});
 
 pub fn main(init: std.process.Init.Minimal) !void {
     const allocator = std.heap.c_allocator;
@@ -18,173 +34,496 @@ pub fn main(init: std.process.Init.Minimal) !void {
         return err;
     };
     defer config.deinit(allocator);
-    // 目标主机名 → IPv4 地址（字面量直接复用；主机名走 getaddrinfo）
-    var target_ip_owned: ?[]u8 = null;
-    defer if (target_ip_owned) |ip| allocator.free(ip);
-    if (config.url.host.len > 0) {
-        const resolved = cli.resolveHostIpv4(allocator, config.url.host) catch |err| {
-            if (err == error.DnsResolutionFailed) {
-                std.debug.print("Error: cannot resolve target host '{s}'\n", .{config.url.host});
+
+    switch (config.subcommand) {
+        .help => return,
+        .version => {
+            std.debug.print("zlbench v0.2.0 (Zig 0.16.0)\n", .{});
+            return;
+        },
+        .init => {
+            var out_path: []const u8 = "zlbench.toml";
+            var force = false;
+            var i: usize = 0;
+            while (i < config.sub_args.len) : (i += 1) {
+                if (std.mem.eql(u8, config.sub_args[i], "-o") or std.mem.eql(u8, config.sub_args[i], "--output")) {
+                    i += 1;
+                    if (i < config.sub_args.len) out_path = config.sub_args[i];
+                } else if (std.mem.eql(u8, config.sub_args[i], "-f") or std.mem.eql(u8, config.sub_args[i], "--force")) {
+                    force = true;
+                }
+            }
+            const io = std.Io.Threaded.global_single_threaded.io();
+            if (!force) {
+                if (std.Io.Dir.cwd().statFile(io, out_path, .{})) |_| {
+                    std.debug.print("Error: '{s}' already exists. Use -f or --force to overwrite.\n", .{out_path});
+                    std.process.exit(1);
+                } else |_| {}
+            }
+            std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_path, .data = config_mod.ZlbenchConfig.template() }) catch |err| {
+                std.debug.print("Error: cannot write template file '{s}': {}\n", .{ out_path, err });
                 std.process.exit(1);
+            };
+            std.debug.print("[✓] Generated '{s}' configuration template successfully.\n", .{out_path});
+            return;
+        },
+        .baseline => {
+            var zl_cfg = try config_mod.ZlbenchConfig.loadDefaultOrFile(allocator, config.config_file);
+            defer zl_cfg.deinit();
+            try baseline.runBaseline(allocator, zl_cfg, config.sub_args);
+            return;
+        },
+        .cluster => {
+            var zl_cfg = try config_mod.ZlbenchConfig.loadDefaultOrFile(allocator, config.config_file);
+            defer zl_cfg.deinit();
+
+            if (config.sub_args.len == 0 or std.mem.eql(u8, config.sub_args[0], "status") or std.mem.eql(u8, config.sub_args[0], "ping")) {
+                try cluster.runClusterStatus(allocator, zl_cfg);
+                return;
+            } else if (std.mem.eql(u8, config.sub_args[0], "deploy") or std.mem.eql(u8, config.sub_args[0], "sync")) {
+                const local_bin = if (config.sub_args.len > 1) config.sub_args[1] else null;
+                try cluster.runClusterDeploy(allocator, zl_cfg, local_bin);
+                return;
+            } else if (std.mem.eql(u8, config.sub_args[0], "info")) {
+                const endpoints = try zl_cfg.cluster.getEndpoints(allocator);
+                defer allocator.free(endpoints);
+                std.debug.print("Cluster Controller Bind IP: {s}\n", .{zl_cfg.cluster.bind_ip orelse "0.0.0.0"});
+                std.debug.print("Configured Cluster Endpoints ({d} total):\n", .{endpoints.len});
+                for (endpoints, 0..) |ep, idx| {
+                    std.debug.print("  [{d}] Host: {s:<15} | Bind IP: {s}\n", .{ idx + 1, ep.ssh_host, ep.bind_ip });
+                }
+                return;
+            } else {
+                cli.Config.printClusterHelp();
+                return;
             }
-            return err;
-        };
-        config.target_ip = resolved;
-        // DNS 解析返回的是新分配切片，需回收；字面量情形复用 argv 内存
-        if (resolved.ptr != config.url.host.ptr) target_ip_owned = @constCast(resolved);
-    }
-    var effective_config = config;
-    effective_config.threads = @min(config.threads, config.connections);
+        },
+        .doctor => {
+            var zl_cfg = try config_mod.ZlbenchConfig.loadDefaultOrFile(allocator, config.config_file);
+            defer zl_cfg.deinit();
+            try doctor.runDoctor(allocator, zl_cfg, config.iface, config.json_output, config.distributed);
+            return;
+        },
+        .capacity => {
+            var zl_cfg = try config_mod.ZlbenchConfig.loadDefaultOrFile(allocator, config.config_file);
+            defer zl_cfg.deinit();
 
-    if (!config.json_output) {
-        std.debug.print("===================================================================\n", .{});
-        std.debug.print("zlbench v0.1.0 - High-Performance Protocol Benchmark (Zig 0.16.0)\n", .{});
-        std.debug.print("===================================================================\n", .{});
-        std.debug.print("Target:         {s}://{s}:{d}{s}\n", .{
-            config.url.scheme,
-            config.url.host,
-            config.url.port,
-            config.url.path,
-        });
-        std.debug.print("Protocol:       {s}\n", .{@tagName(config.proto)});
-        std.debug.print("Threads:        {d} workers\n", .{effective_config.threads});
-        std.debug.print("Connections:    {d} total conns\n", .{config.connections});
-        std.debug.print("Streams/conn:   {d}\n", .{config.streams});
-        std.debug.print("Duration:       {d:.1}s\n", .{config.duration_s});
-        if (config.bind_ip) |bip| {
-            std.debug.print("Bind IP:        {s}\n", .{bip});
-        }
-        std.debug.print("Running benchmark for {d:.1}s...\n", .{config.duration_s});
-    }
-
-    const conns_per_worker = config.connections / effective_config.threads;
-    var remainder = config.connections % effective_config.threads;
-
-    var workers = try allocator.alloc(*worker.Worker, effective_config.threads);
-    defer allocator.free(workers);
-    var threads = try allocator.alloc(std.Thread, effective_config.threads);
-    defer allocator.free(threads);
-
-    var stop_flag = std.atomic.Value(bool).init(false);
-    var measurement_active = std.atomic.Value(bool).init(false);
-    var measurement_start_ns = std.atomic.Value(u64).init(0);
-    var measurement_end_ns = std.atomic.Value(u64).init(0);
-
-    for (0..effective_config.threads) |i| {
-        const assigned_conns = conns_per_worker + if (remainder > 0) @as(usize, 1) else @as(usize, 0);
-        if (remainder > 0) remainder -= 1;
-
-        workers[i] = try worker.Worker.init(allocator, i, assigned_conns, effective_config);
-    }
-
-    // One common token epoch keeps phased fractional credits aligned across workers.
-    const rate_epoch_ns = time.nanoTimestamp();
-    for (workers) |w| {
-        if (w.metrics.rate_limit_per_worker > 0) w.metrics.rate_last_ns = rate_epoch_ns;
-    }
-    for (0..effective_config.threads) |i| {
-        threads[i] = try std.Thread.spawn(.{}, worker.Worker.run, .{ workers[i], &stop_flag, &measurement_active, &measurement_start_ns, &measurement_end_ns });
-    }
-
-    // 主线程监控循环：每 1 秒输出动态看板，直到压测时长到达。
-    // Warmup 期间由 worker 自己记录请求 epoch；切换测量期时不跨线程清零统计。
-    if (config.warmup_s > 0.0) {
-        if (!config.json_output) {
-            std.debug.print("Warmup: running for {d:.1}s (not counted)...\n", .{config.warmup_s});
-        }
-        const warmup_end_ns = time.nanoTimestamp() + @as(u64, @intFromFloat(config.warmup_s * 1_000_000_000.0));
-        while (true) {
-            const now = time.nanoTimestamp();
-            if (now >= warmup_end_ns) break;
-            const rem = warmup_end_ns - now;
-            time.sleepNs(@min(1_000_000_000, rem));
-        }
-    }
-
-    const duration_ns: u64 = @intFromFloat(config.duration_s * 1_000_000_000.0);
-    const start_time = time.nanoTimestamp();
-    const end_time = start_time + duration_ns;
-    measurement_start_ns.store(start_time, .release);
-    measurement_end_ns.store(end_time, .release);
-    // Workers own counters. Existing requests retain their warmup epoch, and
-    // terminals observed after this shared cutoff become aborted-at-stop.
-    measurement_active.store(true, .release);
-    var last_time = start_time;
-    var last_completed: u64 = 0;
-    var last_bytes: u64 = 0;
-
-    while (true) {
-        const now = time.nanoTimestamp();
-        if (now >= end_time) break;
-
-        const remaining_ns = end_time - now;
-        const sleep_step_ns = @min(1_000_000_000, remaining_ns);
-        time.sleepNs(sleep_step_ns);
-
-        const current_time = time.nanoTimestamp();
-        if (!config.json_output) {
-            var total_completed: u64 = 0;
-            var total_errors: u64 = 0;
-            var total_bytes: u64 = 0;
-            for (workers) |w| {
-                // 跨线程读 Worker 私有计数器：用 acquire 原子读避免撕裂（Worker 单写者，平台对齐 u64 自然原子写）
-                total_completed += w.progress_completed.load(.acquire);
-                total_errors += w.progress_errors.load(.acquire);
-                total_bytes += w.progress_bytes.load(.acquire);
+            var modes_buf: [3]u8 = undefined;
+            var modes_len: usize = 0;
+            if (std.ascii.eqlIgnoreCase(config.scenario_mode, "a") or std.ascii.eqlIgnoreCase(config.scenario_mode, "idle")) {
+                modes_buf[0] = 'A';
+                modes_len = 1;
+            } else if (std.ascii.eqlIgnoreCase(config.scenario_mode, "b") or std.ascii.eqlIgnoreCase(config.scenario_mode, "heartbeat") or std.ascii.eqlIgnoreCase(config.scenario_mode, "keepalive")) {
+                modes_buf[0] = 'B';
+                modes_len = 1;
+            } else if (std.ascii.eqlIgnoreCase(config.scenario_mode, "c") or std.ascii.eqlIgnoreCase(config.scenario_mode, "saturation")) {
+                modes_buf[0] = 'C';
+                modes_len = 1;
+            } else {
+                modes_buf[0] = 'A';
+                modes_buf[1] = 'B';
+                modes_len = 2;
             }
 
-            const elapsed_s = @as(f64, @floatFromInt(current_time - start_time)) / 1_000_000_000.0;
-            const interval_s = @as(f64, @floatFromInt(current_time - last_time)) / 1_000_000_000.0;
-            const delta_reqs = if (total_completed >= last_completed) total_completed - last_completed else 0;
-            const delta_bytes = if (total_bytes >= last_bytes) total_bytes - last_bytes else 0;
-            const inst_qps = if (interval_s > 0) @as(f64, @floatFromInt(delta_reqs)) / interval_s else 0;
-            const mb_s = if (interval_s > 0) (@as(f64, @floatFromInt(delta_bytes)) / (1024.0 * 1024.0)) / interval_s else 0;
+            var results_list: std.ArrayListUnmanaged(capacity.CapacityResult) = .empty;
+            defer results_list.deinit(allocator);
 
-            last_time = current_time;
-            last_completed = total_completed;
-            last_bytes = total_bytes;
+            for (modes_buf[0..modes_len]) |m| {
+                if (config.distributed) {
+                    const r = try capacity.runDistributedCapacity(allocator, zl_cfg, config, m);
+                    try results_list.append(allocator, r);
+                } else {
+                    const r = try capacity.runLocalCapacity(
+                        allocator,
+                        config.url,
+                        config.connections,
+                        config.duration_s,
+                        config.interval_s orelse 5.0,
+                        config.bind_ip,
+                        m,
+                    );
+                    try results_list.append(allocator, r);
+                }
+            }
 
-            std.debug.print("  [{d:>5.1}s / {d:.1}s] QPS: {d:>8.1} | Rate: {d:>6.2} MB/s | Reqs: {d:>8} | Errs: {d}\n", .{
-                elapsed_s,
-                config.duration_s,
-                inst_qps,
-                mb_s,
-                total_completed,
-                total_errors,
-            });
+            if (config.json_output) {
+                try capacity.printCapacityJson(results_list.items);
+            } else {
+                capacity.printCapacityReport(results_list.items);
+            }
+
+            for (results_list.items) |r| {
+                if (!r.success) std.process.exit(2);
+            }
+            return;
+        },
+        .chaos => {
+            const ct = chaos.ChaosType.parse(config.chaos_type_str) orelse {
+                std.debug.print("Error: unknown chaos type '{s}'. Expected 'kill' or 'stall'.\n", .{config.chaos_type_str});
+                std.process.exit(1);
+            };
+            const r = try chaos.runChaos(allocator, config.url, ct, config.connections, config.bind_ip);
+            if (config.json_output) {
+                try chaos.printChaosJson(r);
+            }
+            if (!r.success) std.process.exit(2);
+            return;
+        },
+        .report => {
+            if (config.grafana_dashboard) {
+                const out_path = config.html_output orelse "grafana_dashboard.json";
+                try report.exportGrafanaDashboard(allocator, out_path);
+                return;
+            }
+
+            if (config.report_input_json) |input_path| {
+                try handleJsonReportConversion(allocator, input_path, config);
+                return;
+            }
+
+            cli.Config.printReportHelp();
+            return;
+        },
+        .adaptive => {
+            var target_ip_owned: ?[]u8 = null;
+            defer if (target_ip_owned) |ip| allocator.free(ip);
+            if (config.url.host.len > 0) {
+                const resolved = cli.resolveHostIpv4(allocator, config.url.host) catch |err| {
+                    if (err == error.DnsResolutionFailed) {
+                        std.debug.print("Error: cannot resolve target host '{s}'\n", .{config.url.host});
+                        std.process.exit(1);
+                    }
+                    return err;
+                };
+                config.target_ip = resolved;
+                if (resolved.ptr != config.url.host.ptr) target_ip_owned = @constCast(resolved);
+            }
+
+            var zl_cfg = try config_mod.ZlbenchConfig.loadDefaultOrFile(allocator, config.config_file);
+            defer zl_cfg.deinit();
+
+            const res = try adaptive.runAdaptive(allocator, zl_cfg, config);
+            if (config.html_output != null or config.prom_output != null or config.markdown_output != null) {
+                try report.exportAdaptiveReports(allocator, config.html_output, config.prom_output, config.markdown_output, res);
+            }
+            return;
+        },
+        .ui => {
+            var zl_cfg = try config_mod.ZlbenchConfig.loadDefaultOrFile(allocator, config.config_file);
+            defer zl_cfg.deinit();
+
+            try webui.startServer(allocator, config.ui_bind_ip, config.ui_port, zl_cfg);
+            return;
+        },
+        .ladder => {
+            var target_ip_owned: ?[]u8 = null;
+            defer if (target_ip_owned) |ip| allocator.free(ip);
+            if (config.url.host.len > 0) {
+                const resolved = cli.resolveHostIpv4(allocator, config.url.host) catch |err| {
+                    if (err == error.DnsResolutionFailed) {
+                        std.debug.print("Error: cannot resolve target host '{s}'\n", .{config.url.host});
+                        std.process.exit(1);
+                    }
+                    return err;
+                };
+                config.target_ip = resolved;
+                if (resolved.ptr != config.url.host.ptr) target_ip_owned = @constCast(resolved);
+            }
+
+            var zl_cfg = try config_mod.ZlbenchConfig.loadDefaultOrFile(allocator, config.config_file);
+            defer zl_cfg.deinit();
+
+            // 合并命令行覆盖项
+            if (config.gradients) |g| zl_cfg.ladder.gradients = g;
+            if (config.cooldown_s) |c| zl_cfg.ladder.cooldown_s = c;
+            if (config.duration_explicit) zl_cfg.ladder.duration_s = config.duration_s;
+            if (config.threads_explicit) zl_cfg.ladder.threads = config.threads;
+
+            try ladder.runLadder(allocator, zl_cfg, config);
+            return;
+        },
+        .soak => {
+            var target_ip_owned: ?[]u8 = null;
+            defer if (target_ip_owned) |ip| allocator.free(ip);
+            if (config.url.host.len > 0) {
+                const resolved = cli.resolveHostIpv4(allocator, config.url.host) catch |err| {
+                    if (err == error.DnsResolutionFailed) {
+                        std.debug.print("Error: cannot resolve target host '{s}'\n", .{config.url.host});
+                        std.process.exit(1);
+                    }
+                    return err;
+                };
+                config.target_ip = resolved;
+                if (resolved.ptr != config.url.host.ptr) target_ip_owned = @constCast(resolved);
+            }
+
+            var zl_cfg = try config_mod.ZlbenchConfig.loadDefaultOrFile(allocator, config.config_file);
+            defer zl_cfg.deinit();
+
+            // 合并命令行覆盖项
+            if (config.duration_explicit) zl_cfg.soak.duration_s = config.duration_s;
+            if (config.connections_explicit) zl_cfg.soak.concurrency = config.connections;
+            if (config.interval_s) |i| zl_cfg.soak.interval_s = i;
+            if (config.cooldown_s) |c| zl_cfg.soak.cooldown_s = c;
+
+            try soak.runSoak(allocator, zl_cfg, config);
+            return;
+        },
+        .run => {
+            var target_ip_owned: ?[]u8 = null;
+            defer if (target_ip_owned) |ip| allocator.free(ip);
+            if (config.url.host.len > 0) {
+                const resolved = cli.resolveHostIpv4(allocator, config.url.host) catch |err| {
+                    if (err == error.DnsResolutionFailed) {
+                        std.debug.print("Error: cannot resolve target host '{s}'\n", .{config.url.host});
+                        std.process.exit(1);
+                    }
+                    return err;
+                };
+                config.target_ip = resolved;
+                if (resolved.ptr != config.url.host.ptr) target_ip_owned = @constCast(resolved);
+            }
+
+            var effective_config = config;
+            effective_config.threads = @min(config.threads, config.connections);
+            if (effective_config.threads == 0) effective_config.threads = 1;
+
+            if (!config.json_output) {
+                std.debug.print("===================================================================\n", .{});
+                std.debug.print("zlbench v0.2.0 - High-Performance Protocol Benchmark (Zig 0.16.0) {s}\n", .{if (config.distributed) "[Distributed Mode]" else ""});
+                std.debug.print("===================================================================\n", .{});
+                std.debug.print("Target:         {s}://{s}:{d}{s}\n", .{
+                    config.url.scheme,
+                    config.url.host,
+                    config.url.port,
+                    config.url.path,
+                });
+                std.debug.print("Protocol:       {s}\n", .{@tagName(config.proto)});
+                std.debug.print("Threads:        {d} workers\n", .{effective_config.threads});
+                std.debug.print("Connections:    {d} total conns\n", .{config.connections});
+                std.debug.print("Streams/conn:   {d}\n", .{config.streams});
+                std.debug.print("Duration:       {d:.1}s\n", .{config.duration_s});
+                if (config.bind_ip) |bip| {
+                    std.debug.print("Bind IP:        {s}\n", .{bip});
+                }
+                std.debug.print("Running benchmark for {d:.1}s...\n", .{config.duration_s});
+            }
+
+            const agg = if (config.distributed) blk: {
+                var zl_cfg = try config_mod.ZlbenchConfig.loadDefaultOrFile(allocator, config.config_file);
+                defer zl_cfg.deinit();
+                break :blk try cluster.runDistributed(allocator, zl_cfg, effective_config, false);
+            } else try runner.runEngine(allocator, effective_config, false);
+
+            if (config.json_output) {
+                agg.printJson();
+            } else {
+                agg.printSummary(config.show_latency);
+            }
+
+            if (config.html_output != null or config.prom_output != null or config.markdown_output != null) {
+                const meta = report.ReportMetadata{
+                    .target_url = config.raw_url,
+                    .proto = @tagName(config.proto),
+                    .duration_s = config.duration_s,
+                    .concurrency = config.connections,
+                    .workers = effective_config.threads,
+                    .sla_pass = agg.valid,
+                    .sla_verdict = if (agg.valid) "PASS" else "FAIL",
+                };
+                try report.exportRunReports(allocator, config.html_output, config.prom_output, config.markdown_output, meta, &agg);
+            }
+
+            if (!agg.valid) std.process.exit(2);
+        },
+    }
+}
+
+fn handleJsonReportConversion(allocator: std.mem.Allocator, input_path: []const u8, config: cli.Config) !void {
+    const p_z = try std.fmt.allocPrintSentinel(allocator, "{s}", .{input_path}, 0);
+    defer allocator.free(p_z);
+    const fd = posix_c.open(p_z.ptr, posix_c.O_RDONLY);
+    if (fd < 0) {
+        std.debug.print("Error: cannot open input file '{s}'\n", .{input_path});
+        std.process.exit(1);
+    }
+    defer _ = posix_c.close(fd);
+
+    var file_buf: [128 * 1024]u8 = undefined;
+    var total_read: usize = 0;
+    while (total_read < file_buf.len) {
+        const n = posix_c.read(fd, file_buf[total_read..].ptr, file_buf.len - total_read);
+        if (n <= 0) break;
+        total_read += @intCast(n);
+    }
+    if (total_read == 0) {
+        std.debug.print("Error: input file '{s}' is empty\n", .{input_path});
+        std.process.exit(1);
+    }
+
+    const json_content = file_buf[0..total_read];
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_content, .{}) catch |err| {
+        std.debug.print("Error: invalid JSON in '{s}': {}\n", .{ input_path, err });
+        std.process.exit(1);
+    };
+    defer parsed.deinit();
+
+    const root = parsed.value;
+    if (root != .object) {
+        std.debug.print("Error: JSON root must be an object\n", .{});
+        std.process.exit(1);
+    }
+
+    // 检测是否为 ladder 报告
+    if (root.object.get("scenario")) |scen_v| {
+        if (scen_v == .string and std.mem.eql(u8, scen_v.string, "ladder")) {
+            const steps_v = root.object.get("steps") orelse {
+                std.debug.print("Error: ladder JSON missing 'steps'\n", .{});
+                return;
+            };
+            if (steps_v != .array) return;
+            var steps_list: std.ArrayListUnmanaged(report.LadderStepData) = .empty;
+            defer steps_list.deinit(allocator);
+
+            for (steps_v.array.items) |item| {
+                if (item != .object) continue;
+                var step = report.LadderStepData{
+                    .concurrency = 0,
+                    .qps = 0,
+                    .p50_ms = 0,
+                    .p90_ms = 0,
+                    .p99_ms = 0,
+                    .errors = 0,
+                    .error_rate_pct = 0,
+                    .sla_pass = true,
+                };
+                if (item.object.get("concurrency")) |v| if (v == .integer) {
+                    step.concurrency = @intCast(v.integer);
+                };
+                if (item.object.get("qps")) |v| {
+                    if (v == .float) step.qps = v.float;
+                    if (v == .integer) step.qps = @as(f64, @floatFromInt(v.integer));
+                }
+                if (item.object.get("p50_ms")) |v| {
+                    if (v == .float) step.p50_ms = v.float;
+                    if (v == .integer) step.p50_ms = @as(f64, @floatFromInt(v.integer));
+                }
+                if (item.object.get("p90_ms")) |v| {
+                    if (v == .float) step.p90_ms = v.float;
+                    if (v == .integer) step.p90_ms = @as(f64, @floatFromInt(v.integer));
+                }
+                if (item.object.get("p99_ms")) |v| {
+                    if (v == .float) step.p99_ms = v.float;
+                    if (v == .integer) step.p99_ms = @as(f64, @floatFromInt(v.integer));
+                }
+                if (item.object.get("errors")) |v| if (v == .integer) {
+                    step.errors = @intCast(v.integer);
+                };
+                if (item.object.get("error_rate_pct")) |v| {
+                    if (v == .float) step.error_rate_pct = v.float;
+                    if (v == .integer) step.error_rate_pct = @as(f64, @floatFromInt(v.integer));
+                }
+                if (item.object.get("sla_pass")) |v| if (v == .bool) {
+                    step.sla_pass = v.bool;
+                };
+                try steps_list.append(allocator, step);
+            }
+
+            const meta = report.ReportMetadata{
+                .target_url = "JSON Import",
+                .proto = "Auto",
+                .sla_pass = true,
+                .sla_verdict = "PASS",
+            };
+            try report.exportLadderReports(allocator, config.html_output, config.prom_output, config.markdown_output, meta, steps_list.items);
+            return;
         }
     }
 
-    // 发出停止信号并等待各 Worker 线程退出
-    stop_flag.store(true, .release);
-    const measured_end = end_time;
-    for (threads) |t| {
-        t.join();
+    // 默认作为 run 结果处理：重建 AggregatedMetrics 并导出
+    var agg = metrics.AggregatedMetrics{};
+    if (root.object.get("qps")) |v| {
+        if (v == .float) agg.qps = v.float;
+        if (v == .integer) agg.qps = @as(f64, @floatFromInt(v.integer));
     }
-
-    // 收集所有 Worker 的度量数据
-    var worker_metrics = try allocator.alloc(metrics.WorkerMetrics, effective_config.threads);
-    defer allocator.free(worker_metrics);
-
-    for (0..effective_config.threads) |i| {
-        worker_metrics[i] = workers[i].metrics;
-        workers[i].deinit();
+    if (root.object.get("throughput_mb_s")) |v| {
+        if (v == .float) agg.throughput_mb_s = v.float;
+        if (v == .integer) agg.throughput_mb_s = @as(f64, @floatFromInt(v.integer));
     }
-
-    const measured_duration = @as(f64, @floatFromInt(measured_end - start_time)) / 1_000_000_000.0;
-    const agg = metrics.AggregatedMetrics.aggregate(worker_metrics, measured_duration, config.connections, config.streams, config.tolerate_errors);
-
-    if (config.json_output) {
-        agg.printJson();
-    } else {
-        agg.printSummary(config.show_latency);
+    if (root.object.get("connections")) |v| if (v == .integer) {
+        agg.concurrency = @intCast(v.integer);
+    };
+    if (root.object.get("duration_s")) |v| {
+        if (v == .float) agg.duration_s = v.float;
+        if (v == .integer) agg.duration_s = @as(f64, @floatFromInt(v.integer));
     }
-    if (!agg.valid) std.process.exit(2);
+    if (root.object.get("requests_completed")) |v| if (v == .integer) {
+        agg.requests_completed = @intCast(v.integer);
+    };
+    if (root.object.get("requests_failed")) |v| if (v == .integer) {
+        agg.requests_failed = @intCast(v.integer);
+    };
+    if (root.object.get("status_2xx")) |v| if (v == .integer) {
+        agg.status_2xx = @intCast(v.integer);
+    };
+    if (root.object.get("status_3xx")) |v| if (v == .integer) {
+        agg.status_3xx = @intCast(v.integer);
+    };
+    if (root.object.get("status_4xx")) |v| if (v == .integer) {
+        agg.status_4xx = @intCast(v.integer);
+    };
+    if (root.object.get("status_5xx")) |v| if (v == .integer) {
+        agg.status_5xx = @intCast(v.integer);
+    };
+    if (root.object.get("errors_connect")) |v| if (v == .integer) {
+        agg.errors_connect = @intCast(v.integer);
+    };
+    if (root.object.get("errors_timeout")) |v| if (v == .integer) {
+        agg.errors_timeout = @intCast(v.integer);
+    };
+    if (root.object.get("errors_read_write")) |v| if (v == .integer) {
+        agg.errors_read_write = @intCast(v.integer);
+    };
+
+    if (root.object.get("latency_ms")) |lat_obj| {
+        if (lat_obj == .object) {
+            if (lat_obj.object.get("min")) |v| {
+                const f = if (v == .float) v.float else if (v == .integer) @as(f64, @floatFromInt(v.integer)) else 0.0;
+                agg.latency.min_ns = @as(u64, @intFromFloat(f * 1_000_000.0));
+            }
+            if (lat_obj.object.get("max")) |v| {
+                const f = if (v == .float) v.float else if (v == .integer) @as(f64, @floatFromInt(v.integer)) else 0.0;
+                agg.latency.max_ns = @as(u64, @intFromFloat(f * 1_000_000.0));
+            }
+            if (lat_obj.object.get("p50")) |v| {
+                const f = if (v == .float) v.float else if (v == .integer) @as(f64, @floatFromInt(v.integer)) else 0.0;
+                agg.latency.record(@as(u64, @intFromFloat(f * 1_000_000.0)));
+            }
+            if (lat_obj.object.get("p99")) |v| {
+                const f = if (v == .float) v.float else if (v == .integer) @as(f64, @floatFromInt(v.integer)) else 0.0;
+                agg.latency.record(@as(u64, @intFromFloat(f * 1_000_000.0)));
+            }
+        }
+    }
+    agg.valid = (agg.requests_completed > 0 and agg.requests_failed == 0);
+
+    const meta = report.ReportMetadata{
+        .target_url = "JSON Import",
+        .proto = "Auto",
+        .duration_s = agg.duration_s,
+        .concurrency = agg.concurrency,
+        .workers = agg.total_workers,
+        .sla_pass = agg.valid,
+        .sla_verdict = if (agg.valid) "PASS" else "FAIL",
+    };
+    try report.exportRunReports(allocator, config.html_output, config.prom_output, config.markdown_output, meta, &agg);
 }
 
 test {
     _ = @import("cli.zig");
     _ = @import("stats/metrics.zig");
+    _ = @import("config/toml.zig");
+    _ = @import("config/config.zig");
     _ = @import("engine/http1.zig");
     _ = @import("engine/http2.zig");
     _ = @import("engine/worker.zig");
@@ -192,4 +531,11 @@ test {
     _ = @import("proto/qpack.zig");
     _ = @import("proto/quic_client_tls.zig");
     _ = @import("engine/http3.zig");
+    _ = @import("scenarios/runner.zig");
+    _ = @import("scenarios/ladder.zig");
+    _ = @import("scenarios/soak.zig");
+    _ = @import("scenarios/baseline.zig");
+    _ = @import("orchestrator/cluster.zig");
+    _ = @import("report/report.zig");
 }
+

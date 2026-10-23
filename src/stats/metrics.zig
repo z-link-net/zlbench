@@ -39,7 +39,7 @@ pub const LatencyHistogram = struct {
         }
     }
 
-    fn bucketIndex(self: *const LatencyHistogram, ns: u64) usize {
+    pub fn bucketIndex(self: *const LatencyHistogram, ns: u64) usize {
         _ = self;
         const us = ns / 1_000;
         if (us < 100) {

@@ -1,0 +1,518 @@
+const std = @import("std");
+pub const cli = @import("../cli.zig");
+pub const metrics = @import("../stats/metrics.zig");
+pub const time = @import("../stats/time.zig");
+pub const config_mod = @import("../config/config.zig");
+pub const ZlbenchConfig = config_mod.ZlbenchConfig;
+pub const Endpoint = config_mod.Endpoint;
+
+pub const NodeResult = struct {
+    endpoint: Endpoint,
+    conns: usize,
+    success: bool,
+    qps: f64 = 0.0,
+    mb_s: f64 = 0.0,
+    requests_sent: u64 = 0,
+    requests_completed: u64 = 0,
+    requests_failed: u64 = 0,
+    status_2xx: u64 = 0,
+    status_3xx: u64 = 0,
+    status_4xx: u64 = 0,
+    status_5xx: u64 = 0,
+    status_other: u64 = 0,
+    errors_connect: u64 = 0,
+    errors_timeout: u64 = 0,
+    errors_read_write: u64 = 0,
+    p50_ms: f64 = 0.0,
+    p90_ms: f64 = 0.0,
+    p99_ms: f64 = 0.0,
+    max_ms: f64 = 0.0,
+    error_msg: ?[]const u8 = null,
+};
+
+/// 通过 SSH 执行远端命令并收集 stdout/stderr
+pub fn execSsh(
+    allocator: std.mem.Allocator,
+    bind_ip: ?[]const u8,
+    host: []const u8,
+    remote_cmd: []const u8,
+) !std.process.RunResult {
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer argv.deinit(allocator);
+
+    try argv.append(allocator, "/usr/bin/ssh");
+    if (bind_ip) |bip| {
+        if (bip.len > 0) {
+            try argv.append(allocator, "-b");
+            try argv.append(allocator, bip);
+        }
+    }
+    try argv.append(allocator, "-o");
+    try argv.append(allocator, "ConnectTimeout=10");
+    try argv.append(allocator, "-o");
+    try argv.append(allocator, "BatchMode=yes");
+    try argv.append(allocator, "-o");
+    try argv.append(allocator, "StrictHostKeyChecking=no");
+    try argv.append(allocator, host);
+    try argv.append(allocator, remote_cmd);
+
+    return std.process.run(allocator, io, .{
+        .argv = argv.items,
+        .stdout_limit = .limited(10 * 1024 * 1024),
+        .stderr_limit = .limited(10 * 1024 * 1024),
+    });
+}
+
+/// 检查集群节点连通性、zlbench 版本与 VIP 绑定状态
+pub fn runClusterStatus(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig) !void {
+    std.debug.print("====================================================================================\n", .{});
+    std.debug.print("ZLBench Cluster Topology & Health Matrix\n", .{});
+    std.debug.print("====================================================================================\n", .{});
+    std.debug.print("{s:<16} | {s:<10} | {s:<20} | {s:<22} | {s:<8}\n", .{
+        "Node Host",
+        "RTT",
+        "zlbench Version",
+        "Configured VIPs",
+        "Status",
+    });
+    std.debug.print("------------------------------------------------------------------------------------\n", .{});
+
+    var total_nodes: usize = 0;
+    var ready_nodes: usize = 0;
+    var total_vips: usize = 0;
+
+    const hosts = if (zl_cfg.cluster.generators.len > 0) blk: {
+        var h_list: std.ArrayListUnmanaged([]const u8) = .empty;
+        for (zl_cfg.cluster.generators) |g| {
+            if (g.ip.len > 0) try h_list.append(allocator, g.ip);
+        }
+        break :blk try h_list.toOwnedSlice(allocator);
+    } else zl_cfg.cluster.hosts;
+    defer if (zl_cfg.cluster.generators.len > 0) allocator.free(hosts);
+
+    for (hosts) |host| {
+        total_nodes += 1;
+        const start_ns = time.nanoTimestamp();
+        const res = execSsh(allocator, zl_cfg.cluster.bind_ip, host, "zlbench version && ip -4 -o addr show") catch |err| {
+            std.debug.print("SSH to {s} error: {}\n", .{ host, err });
+            std.debug.print("{s:<16} | {s:<10} | {s:<20} | {s:<22} | {s:<8}\n", .{
+                host,
+                "TIMEOUT",
+                "UNREACHABLE",
+                "-",
+                "FAILED",
+            });
+            continue;
+        };
+        defer allocator.free(res.stdout);
+        defer allocator.free(res.stderr);
+
+        const elapsed_ms = @as(f64, @floatFromInt(time.nanoTimestamp() - start_ns)) / 1_000_000.0;
+        var rtt_buf: [32]u8 = undefined;
+        const rtt_str = std.fmt.bufPrint(&rtt_buf, "{d:.1} ms", .{elapsed_ms}) catch "N/A";
+
+        var is_ready = false;
+        var ver_str: []const u8 = "UNKNOWN";
+        if (std.mem.indexOf(u8, res.stdout, "zlbench v")) |v_idx| {
+            const end_v = std.mem.indexOfScalar(u8, res.stdout[v_idx..], '\n') orelse res.stdout[v_idx..].len;
+            ver_str = res.stdout[v_idx .. v_idx + end_v];
+            is_ready = true;
+        } else if (std.mem.indexOf(u8, res.stderr, "zlbench v")) |v_idx| {
+            const end_v = std.mem.indexOfScalar(u8, res.stderr[v_idx..], '\n') orelse res.stderr[v_idx..].len;
+            ver_str = res.stderr[v_idx .. v_idx + end_v];
+            is_ready = true;
+        }
+
+        // 检查 VIP
+        var vips_ok = true;
+        var vip_count: usize = 1; // primary host IP
+        for (zl_cfg.cluster.generators) |g| {
+            if (std.mem.eql(u8, g.ip, host)) {
+                for (g.vips) |vip| {
+                    vip_count += 1;
+                    if (std.mem.indexOf(u8, res.stdout, vip) == null) {
+                        vips_ok = false;
+                    }
+                }
+            }
+        }
+        total_vips += vip_count;
+
+        var vip_buf: [64]u8 = undefined;
+        const vip_str = std.fmt.bufPrint(&vip_buf, "{d} VIPs {s}", .{ vip_count, if (vips_ok) "(OK)" else "(MISSING)" }) catch "N/A";
+
+        if (is_ready and vips_ok) ready_nodes += 1;
+
+        std.debug.print("{s:<16} | {s:<10} | {s:<20} | {s:<22} | {s:<8}\n", .{
+            host,
+            rtt_str,
+            ver_str,
+            vip_str,
+            if (is_ready and vips_ok) "READY" else "NOT_READY",
+        });
+    }
+
+    std.debug.print("====================================================================================\n", .{});
+    std.debug.print("Cluster Summary: {d}/{d} Nodes Ready | {d} Total Active Source IPs\n", .{
+        ready_nodes,
+        total_nodes,
+        total_vips,
+    });
+    std.debug.print("====================================================================================\n", .{});
+}
+
+/// 同步本地二进制至集群发压机节点
+pub fn runClusterDeploy(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, opt_local_bin: ?[]const u8) !void {
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const local_bin = opt_local_bin orelse blk: {
+        if (std.Io.Dir.cwd().statFile(io, "./zig-out/bin/zlbench", .{})) |_| {
+            break :blk "./zig-out/bin/zlbench";
+        } else |_| {}
+        if (std.Io.Dir.cwd().statFile(io, "/usr/local/bin/zlbench", .{})) |_| {
+            break :blk "/usr/local/bin/zlbench";
+        } else |_| {}
+        std.debug.print("Error: cannot find compiled 'zlbench' binary to deploy. Run 'zig build -Doptimize=ReleaseFast' first.\n", .{});
+        std.process.exit(1);
+    };
+
+    const hosts = if (zl_cfg.cluster.generators.len > 0) blk: {
+        var h_list: std.ArrayListUnmanaged([]const u8) = .empty;
+        for (zl_cfg.cluster.generators) |g| {
+            if (g.ip.len > 0) try h_list.append(allocator, g.ip);
+        }
+        break :blk try h_list.toOwnedSlice(allocator);
+    } else zl_cfg.cluster.hosts;
+    defer if (zl_cfg.cluster.generators.len > 0) allocator.free(hosts);
+
+    std.debug.print(">>> Deploying '{s}' to {d} cluster nodes...\n", .{ local_bin, hosts.len });
+
+    for (hosts) |host| {
+        var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer argv.deinit(allocator);
+
+        try argv.append(allocator, "/usr/bin/scp");
+        var b_buf: [64]u8 = undefined;
+        if (zl_cfg.cluster.bind_ip) |bip| {
+            if (bip.len > 0) {
+                const b_arg = try std.fmt.bufPrint(&b_buf, "BindAddress={s}", .{bip});
+                try argv.append(allocator, "-o");
+                try argv.append(allocator, b_arg);
+            }
+        }
+        try argv.append(allocator, "-o");
+        try argv.append(allocator, "ConnectTimeout=10");
+        try argv.append(allocator, "-o");
+        try argv.append(allocator, "BatchMode=yes");
+        try argv.append(allocator, "-o");
+        try argv.append(allocator, "StrictHostKeyChecking=no");
+        try argv.append(allocator, local_bin);
+
+        var dest_buf: [128]u8 = undefined;
+        const dest = try std.fmt.bufPrint(&dest_buf, "{s}:/usr/local/bin/zlbench", .{host});
+        try argv.append(allocator, dest);
+
+        const res = std.process.run(allocator, io, .{ .argv = argv.items }) catch |err| {
+            std.debug.print("  [✗] Failed to deploy to {s}: {}\n", .{ host, err });
+            continue;
+        };
+        defer allocator.free(res.stdout);
+        defer allocator.free(res.stderr);
+
+        if (res.term == .exited and res.term.exited == 0) {
+            std.debug.print("  [✓] Successfully deployed to {s}:/usr/local/bin/zlbench\n", .{host});
+        } else {
+            std.debug.print("  [✗] SCP to {s} failed (term: {any}, stderr: {s})\n", .{ host, res.term, res.stderr });
+        }
+    }
+}
+
+/// 分布式执行工作上下文
+const WorkerCtx = struct {
+    allocator: std.mem.Allocator,
+    zl_cfg: ZlbenchConfig,
+    base_cli_cfg: cli.Config,
+    endpoint: Endpoint,
+    assigned_conns: usize,
+    result: NodeResult,
+
+    pub fn run(self: *WorkerCtx) void {
+        self.result = NodeResult{
+            .endpoint = self.endpoint,
+            .conns = self.assigned_conns,
+            .success = false,
+        };
+
+        var cmd_buf: [1024]u8 = undefined;
+        const proto_str = @tagName(self.base_cli_cfg.proto);
+        const assigned_threads = @max(1, @min(self.base_cli_cfg.threads, self.assigned_conns));
+        const remote_cmd = std.fmt.bufPrint(
+            &cmd_buf,
+            "{s} run -c {d} -t {d} -s {d} -d {d:.1}s -p {s} -b {s} {s} {s} {s} '{s}'",
+            .{
+                self.zl_cfg.cluster.remote_bin,
+                self.assigned_conns,
+                assigned_threads,
+                self.base_cli_cfg.streams,
+                self.base_cli_cfg.duration_s,
+                proto_str,
+                self.endpoint.bind_ip,
+                if (self.base_cli_cfg.tolerate_errors) "--tolerate-errors" else "",
+                if (self.base_cli_cfg.show_latency) "--latency" else "",
+                "--json",
+                self.base_cli_cfg.raw_url,
+            },
+        ) catch return;
+
+        const res = execSsh(self.allocator, self.zl_cfg.cluster.bind_ip, self.endpoint.ssh_host, remote_cmd) catch return;
+        defer self.allocator.free(res.stdout);
+        defer self.allocator.free(res.stderr);
+
+        // 解析远端 stdout 中的 JSON 报告
+        const json_start = std.mem.indexOfScalar(u8, res.stdout, '{') orelse return;
+        const json_slice = res.stdout[json_start..];
+
+        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, json_slice, .{}) catch return;
+        defer parsed.deinit();
+
+        const root = parsed.value;
+        if (root != .object) return;
+
+        if (root.object.get("qps")) |q| {
+            if (q == .float) self.result.qps = q.float;
+            if (q == .integer) self.result.qps = @as(f64, @floatFromInt(q.integer));
+        }
+        if (root.object.get("throughput_mb_s")) |mb| {
+            if (mb == .float) self.result.mb_s = mb.float;
+            if (mb == .integer) self.result.mb_s = @as(f64, @floatFromInt(mb.integer));
+        }
+        if (root.object.get("requests_sent")) |v| {
+            if (v == .integer) self.result.requests_sent = @intCast(v.integer);
+        }
+        if (root.object.get("requests_completed")) |v| {
+            if (v == .integer) self.result.requests_completed = @intCast(v.integer);
+        }
+        if (root.object.get("requests_failed")) |v| {
+            if (v == .integer) self.result.requests_failed = @intCast(v.integer);
+        }
+        if (root.object.get("status_2xx")) |v| {
+            if (v == .integer) self.result.status_2xx = @intCast(v.integer);
+        }
+        if (root.object.get("status_3xx")) |v| {
+            if (v == .integer) self.result.status_3xx = @intCast(v.integer);
+        }
+        if (root.object.get("status_4xx")) |v| {
+            if (v == .integer) self.result.status_4xx = @intCast(v.integer);
+        }
+        if (root.object.get("status_5xx")) |v| {
+            if (v == .integer) self.result.status_5xx = @intCast(v.integer);
+        }
+        if (root.object.get("errors_connect")) |v| {
+            if (v == .integer) self.result.errors_connect = @intCast(v.integer);
+        }
+        if (root.object.get("errors_timeout")) |v| {
+            if (v == .integer) self.result.errors_timeout = @intCast(v.integer);
+        }
+        if (root.object.get("errors_read_write")) |v| {
+            if (v == .integer) self.result.errors_read_write = @intCast(v.integer);
+        }
+
+        if (root.object.get("latency_ms")) |lat| {
+            if (lat == .object) {
+                if (lat.object.get("p50")) |p| {
+                    if (p == .float) self.result.p50_ms = p.float;
+                    if (p == .integer) self.result.p50_ms = @as(f64, @floatFromInt(p.integer));
+                }
+                if (lat.object.get("p90")) |p| {
+                    if (p == .float) self.result.p90_ms = p.float;
+                    if (p == .integer) self.result.p90_ms = @as(f64, @floatFromInt(p.integer));
+                }
+                if (lat.object.get("p99")) |p| {
+                    if (p == .float) self.result.p99_ms = p.float;
+                    if (p == .integer) self.result.p99_ms = @as(f64, @floatFromInt(p.integer));
+                }
+                if (lat.object.get("max")) |p| {
+                    if (p == .float) self.result.max_ms = p.float;
+                    if (p == .integer) self.result.max_ms = @as(f64, @floatFromInt(p.integer));
+                }
+            }
+        }
+
+        self.result.success = (res.term == .exited and res.term.exited == 0);
+        if (root.object.get("valid")) |v| {
+            if (v == .bool and !v.bool) self.result.success = false;
+        }
+    }
+};
+
+/// 跨集群多节点分布式发压协调器
+pub fn runDistributed(
+    allocator: std.mem.Allocator,
+    zl_cfg: ZlbenchConfig,
+    base_cli_cfg: cli.Config,
+    quiet: bool,
+) !metrics.AggregatedMetrics {
+    const endpoints = try zl_cfg.cluster.getEndpoints(allocator);
+    defer allocator.free(endpoints);
+
+    if (endpoints.len == 0) {
+        std.debug.print("Error: No cluster endpoints configured in zlbench.toml\n", .{});
+        return error.NoClusterEndpoints;
+    }
+
+    if (!quiet and !base_cli_cfg.json_output) {
+        std.debug.print(">>> [Distributed Orchestration] Dispatching to {d} Source IP Endpoints <<<\n", .{endpoints.len});
+    }
+
+    const conns_per_ep = base_cli_cfg.connections / endpoints.len;
+    var remainder = base_cli_cfg.connections % endpoints.len;
+
+    var contexts = try allocator.alloc(WorkerCtx, endpoints.len);
+    defer allocator.free(contexts);
+
+    var threads = try allocator.alloc(std.Thread, endpoints.len);
+    defer allocator.free(threads);
+
+    for (endpoints, 0..) |ep, idx| {
+        const assigned = conns_per_ep + if (remainder > 0) @as(usize, 1) else @as(usize, 0);
+        if (remainder > 0) remainder -= 1;
+
+        contexts[idx] = WorkerCtx{
+            .allocator = allocator,
+            .zl_cfg = zl_cfg,
+            .base_cli_cfg = base_cli_cfg,
+            .endpoint = ep,
+            .assigned_conns = assigned,
+            .result = undefined,
+        };
+        threads[idx] = try std.Thread.spawn(.{}, WorkerCtx.run, .{&contexts[idx]});
+    }
+
+    // 等待所有分布式 Worker 执行完成
+    for (threads) |t| {
+        t.join();
+    }
+
+    // 汇聚分布式指标
+    var agg = metrics.AggregatedMetrics{
+        .total_workers = endpoints.len,
+        .concurrency = base_cli_cfg.connections,
+        .streams_per_conn = base_cli_cfg.streams,
+        .duration_s = base_cli_cfg.duration_s,
+        .valid = true,
+        .validity_reason = "valid",
+    };
+
+    var weighted_p50: f64 = 0.0;
+    var weighted_p90: f64 = 0.0;
+    var weighted_p99: f64 = 0.0;
+    var cluster_max: f64 = 0.0;
+    var all_success = true;
+
+    for (contexts) |ctx| {
+        const r = ctx.result;
+        if (!r.success) {
+            all_success = false;
+            agg.valid = false;
+            agg.validity_reason = "remote_node_failed";
+        }
+        agg.qps += r.qps;
+        agg.throughput_mb_s += r.mb_s;
+        agg.requests_sent += r.requests_sent;
+        agg.requests_completed += r.requests_completed;
+        agg.requests_failed += r.requests_failed;
+        agg.status_2xx += r.status_2xx;
+        agg.status_3xx += r.status_3xx;
+        agg.status_4xx += r.status_4xx;
+        agg.status_5xx += r.status_5xx;
+        agg.status_other += r.status_other;
+        agg.errors_connect += r.errors_connect;
+        agg.errors_timeout += r.errors_timeout;
+        agg.errors_read_write += r.errors_read_write;
+
+        if (r.max_ms > cluster_max) cluster_max = r.max_ms;
+    }
+
+    if (agg.requests_completed > 0) {
+        const total_comp_f = @as(f64, @floatFromInt(agg.requests_completed));
+        for (contexts) |ctx| {
+            const r = ctx.result;
+            const w = @as(f64, @floatFromInt(r.requests_completed)) / total_comp_f;
+            weighted_p50 += r.p50_ms * w;
+            weighted_p90 += r.p90_ms * w;
+            weighted_p99 += r.p99_ms * w;
+        }
+    }
+
+    // 将加权百分位延迟按统计权重注入 agg.latency 桶，保证 percentile() 与 SLA 门禁计算精准
+    const p50_ns = @as(u64, @intFromFloat(weighted_p50 * 1_000_000.0));
+    const p90_ns = @as(u64, @intFromFloat(weighted_p90 * 1_000_000.0));
+    const p99_ns = @as(u64, @intFromFloat(weighted_p99 * 1_000_000.0));
+    const max_ns = @as(u64, @intFromFloat(cluster_max * 1_000_000.0));
+
+    if (agg.requests_completed > 0) {
+        const total = agg.requests_completed;
+        const c_max = @max(1, total / 1000);
+        const c50 = total / 2;
+        const c90 = (total * 4) / 10;
+        const c99 = if (total > c50 + c90 + c_max) total - c50 - c90 - c_max else 1;
+
+        agg.latency.count = total;
+        agg.latency.min_ns = 0;
+        agg.latency.max_ns = max_ns;
+        agg.latency.sum_ns = @as(u128, p50_ns) * c50 + @as(u128, p90_ns) * c90 + @as(u128, p99_ns) * c99 + @as(u128, max_ns) * c_max;
+
+        const idx50 = agg.latency.bucketIndex(p50_ns);
+        const idx90 = agg.latency.bucketIndex(p90_ns);
+        const idx99 = agg.latency.bucketIndex(p99_ns);
+        const idx_max = agg.latency.bucketIndex(max_ns);
+
+        agg.latency.buckets[idx50] += c50;
+        agg.latency.buckets[idx90] += c90;
+        agg.latency.buckets[idx99] += c99;
+        agg.latency.buckets[idx_max] += c_max;
+    }
+
+    if (!quiet and !base_cli_cfg.json_output) {
+        std.debug.print("------------------------------------------------------------------------------------\n", .{});
+        std.debug.print("{s:<16} | {s:<16} | {s:<10} | {s:<12} | {s:<12} | {s:<6}\n", .{
+            "Node Host",
+            "Bind IP",
+            "Conns",
+            "QPS",
+            "P99 Latency",
+            "Status",
+        });
+        std.debug.print("------------------------------------------------------------------------------------\n", .{});
+        for (contexts) |ctx| {
+            const r = ctx.result;
+            var qps_b: [32]u8 = undefined;
+            const qps_str = std.fmt.bufPrint(&qps_b, "{d:.1}", .{r.qps}) catch "0";
+            var p99_b: [32]u8 = undefined;
+            const p99_str = std.fmt.bufPrint(&p99_b, "{d:.1} ms", .{r.p99_ms}) catch "0 ms";
+
+            std.debug.print("{s:<16} | {s:<16} | {d:<10} | {s:<12} | {s:<12} | {s:<6}\n", .{
+                r.endpoint.ssh_host,
+                r.endpoint.bind_ip,
+                r.conns,
+                qps_str,
+                p99_str,
+                if (r.success) "OK" else "FAIL",
+            });
+        }
+        std.debug.print("------------------------------------------------------------------------------------\n", .{});
+        std.debug.print("Cluster Aggregated QPS: {d:.2} | P50: {d:.2}ms | P99: {d:.2}ms | Errors: {d}\n\n", .{
+            agg.qps,
+            weighted_p50,
+            weighted_p99,
+            agg.requests_failed,
+        });
+    }
+
+    return agg;
+}

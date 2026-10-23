@@ -1,0 +1,873 @@
+const std = @import("std");
+pub const static = @import("static.zig");
+pub const cli = @import("../cli.zig");
+pub const config_mod = @import("../config/config.zig");
+pub const runner = @import("../scenarios/runner.zig");
+pub const adaptive = @import("../scenarios/adaptive.zig");
+pub const report_mod = @import("../report/report.zig");
+pub const metrics_mod = @import("../stats/metrics.zig");
+pub const time = @import("../stats/time.zig");
+
+const c = @cImport({
+    @cInclude("sys/types.h");
+    @cInclude("sys/socket.h");
+    @cInclude("netinet/in.h");
+    @cInclude("arpa/inet.h");
+    @cInclude("fcntl.h");
+    @cInclude("unistd.h");
+});
+
+pub const SpinLock = struct {
+    state: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    pub fn lock(self: *SpinLock) void {
+        while (self.state.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+    pub fn unlock(self: *SpinLock) void {
+        self.state.store(false, .release);
+    }
+};
+
+pub const JobStatus = enum {
+    QUEUED,
+    RUNNING,
+    COMPLETED,
+    FAILED,
+
+    pub fn asString(self: JobStatus) []const u8 {
+        return switch (self) {
+            .QUEUED => "QUEUED",
+            .RUNNING => "RUNNING",
+            .COMPLETED => "COMPLETED",
+            .FAILED => "FAILED",
+        };
+    }
+};
+
+pub const BenchmarkJob = struct {
+    job_id_buf: [32]u8 = [_]u8{0} ** 32,
+    job_id_len: usize = 0,
+    project_buf: [64]u8 = [_]u8{0} ** 64,
+    project_len: usize = 0,
+    target_url_buf: [256]u8 = [_]u8{0} ** 256,
+    target_url_len: usize = 0,
+    scenario_buf: [32]u8 = [_]u8{0} ** 32,
+    scenario_len: usize = 0,
+    protocol_buf: [16]u8 = [_]u8{0} ** 16,
+    protocol_len: usize = 0,
+    concurrency: usize = 1000,
+    duration_s: f64 = 10.0,
+    max_p99_ms: f64 = 25.0,
+    min_qps: f64 = 100.0,
+    max_error_rate: f64 = 0.5,
+    status: JobStatus = .QUEUED,
+    sla_pass: bool = false,
+    qps: f64 = 0.0,
+    mb_s: f64 = 0.0,
+    p50_ms: f64 = 0.0,
+    p90_ms: f64 = 0.0,
+    p99_ms: f64 = 0.0,
+    errors: u64 = 0,
+    error_rate_pct: f64 = 0.0,
+    knee_conns: usize = 0,
+    safe_conns: usize = 0,
+    total_requests: u64 = 0,
+    elapsed_s: f64 = 0.0,
+    created_at_s: i64 = 0,
+    last_agg: ?metrics_mod.AggregatedMetrics = null,
+
+    pub fn id(self: *const BenchmarkJob) []const u8 {
+        return self.job_id_buf[0..self.job_id_len];
+    }
+    pub fn project(self: *const BenchmarkJob) []const u8 {
+        return if (self.project_len > 0) self.project_buf[0..self.project_len] else "default-project";
+    }
+    pub fn targetUrl(self: *const BenchmarkJob) []const u8 {
+        return self.target_url_buf[0..self.target_url_len];
+    }
+    pub fn scenario(self: *const BenchmarkJob) []const u8 {
+        return if (self.scenario_len > 0) self.scenario_buf[0..self.scenario_len] else "blast";
+    }
+};
+
+pub const MAX_JOBS = 32;
+
+pub const WebUiState = struct {
+    lock: SpinLock = .{},
+    running: bool = false,
+    stop_requested: bool = false,
+    current_job_id_buf: [32]u8 = [_]u8{0} ** 32,
+    current_job_id_len: usize = 0,
+
+    jobs: [MAX_JOBS]BenchmarkJob = [_]BenchmarkJob{.{}} ** MAX_JOBS,
+    job_count: usize = 0,
+    next_id: usize = 1001,
+};
+
+pub var global_ui_state = WebUiState{};
+
+pub fn startServer(allocator: std.mem.Allocator, host: []const u8, port: u16, zl_cfg: config_mod.ZlbenchConfig) !void {
+    _ = zl_cfg;
+    const sock_fd = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
+    if (sock_fd < 0) return error.SocketCreationFailed;
+    defer _ = c.close(sock_fd);
+
+    const optval: c_int = 1;
+    _ = c.setsockopt(sock_fd, c.SOL_SOCKET, c.SO_REUSEADDR, &optval, @sizeOf(c_int));
+    _ = c.setsockopt(sock_fd, c.SOL_SOCKET, c.SO_REUSEPORT, &optval, @sizeOf(c_int));
+
+    var addr: c.sockaddr_in = std.mem.zeroes(c.sockaddr_in);
+    addr.sin_family = c.AF_INET;
+    addr.sin_port = std.mem.nativeToBig(u16, port);
+
+    var host_buf: [64]u8 = undefined;
+    const host_z = try std.fmt.bufPrintZ(&host_buf, "{s}", .{host});
+    if (c.inet_pton(c.AF_INET, host_z.ptr, &addr.sin_addr) <= 0) {
+        addr.sin_addr.s_addr = c.INADDR_ANY;
+    }
+
+    if (c.bind(sock_fd, @ptrCast(&addr), @sizeOf(c.sockaddr_in)) < 0) {
+        return error.BindFailed;
+    }
+
+    if (c.listen(sock_fd, 128) < 0) {
+        return error.ListenFailed;
+    }
+
+    std.debug.print("===================================================================\n", .{});
+    std.debug.print("🌐 ZLBench Enterprise WebUI & CI/CD Automation Gateway\n", .{});
+    std.debug.print("===================================================================\n", .{});
+    std.debug.print("WebUI Dashboard:    http://{s}:{d}/\n", .{ if (std.mem.eql(u8, host, "0.0.0.0")) "127.0.0.1" else host, port });
+    std.debug.print("CI/CD REST API:     POST http://{s}:{d}/api/v1/benchmark (Blocking CI)\n", .{ if (std.mem.eql(u8, host, "0.0.0.0")) "127.0.0.1" else host, port });
+    std.debug.print("Job Queue API:      POST http://{s}:{d}/api/v1/jobs, GET /api/v1/jobs\n", .{ if (std.mem.eql(u8, host, "0.0.0.0")) "127.0.0.1" else host, port });
+    std.debug.print("Status:             Online & Listening for CI/CD invocations\n", .{});
+    std.debug.print("===================================================================\n", .{});
+
+    var client_addr: c.sockaddr_in = undefined;
+    var client_len: c.socklen_t = @sizeOf(c.sockaddr_in);
+
+    while (true) {
+        const client_fd = c.accept(sock_fd, @ptrCast(&client_addr), &client_len);
+        if (client_fd < 0) {
+            time.sleepNs(10_000_000);
+            continue;
+        }
+
+        handleClient(allocator, client_fd) catch |err| {
+            std.debug.print("WebUI API error: {any}\n", .{err});
+        };
+    }
+}
+
+fn handleClient(allocator: std.mem.Allocator, fd: c_int) !void {
+    defer _ = c.close(fd);
+
+    var req_buf: [8192]u8 = undefined;
+    const n = c.recv(fd, &req_buf, req_buf.len - 1, 0);
+    if (n <= 0) return;
+    req_buf[@intCast(n)] = 0;
+    const req = req_buf[0..@intCast(n)];
+
+    var first_line_end: usize = 0;
+    while (first_line_end < req.len and req[first_line_end] != '\r' and req[first_line_end] != '\n') : (first_line_end += 1) {}
+    const first_line = req[0..first_line_end];
+
+    var it = std.mem.splitScalar(u8, first_line, ' ');
+    const method = it.next() orelse return;
+    const raw_path = it.next() orelse return;
+
+    // 路由分发
+    if (std.mem.eql(u8, method, "GET") or std.mem.eql(u8, method, "HEAD")) {
+        const is_head = std.mem.eql(u8, method, "HEAD");
+        if (std.mem.eql(u8, raw_path, "/") or std.mem.eql(u8, raw_path, "/index.html")) {
+            try sendHtmlResponse(fd, static.INDEX_HTML, is_head);
+            return;
+        } else if (std.mem.startsWith(u8, raw_path, "/api/status")) {
+            try sendStatusJson(allocator, fd);
+            return;
+        } else if (std.mem.eql(u8, raw_path, "/api/v1/jobs") or std.mem.eql(u8, raw_path, "/api/jobs")) {
+            try sendJobListJson(fd);
+            return;
+        } else if (std.mem.startsWith(u8, raw_path, "/api/v1/jobs/") or std.mem.startsWith(u8, raw_path, "/api/jobs/")) {
+            try handleJobDetailRoute(allocator, fd, raw_path);
+            return;
+        } else if (std.mem.startsWith(u8, raw_path, "/api/export") or std.mem.eql(u8, raw_path, "/metrics")) {
+            try sendExportResponse(allocator, fd, raw_path);
+            return;
+        }
+    } else if (std.mem.eql(u8, method, "POST")) {
+        if (std.mem.startsWith(u8, raw_path, "/api/v1/benchmark") or std.mem.startsWith(u8, raw_path, "/api/benchmark")) {
+            // CI/CD 核心：阻塞式同步测试出口 (SLA PASS=200, FAIL=412)
+            try handleBlockingBenchmarkApi(allocator, fd, req);
+            return;
+        } else if (std.mem.startsWith(u8, raw_path, "/api/v1/jobs") or std.mem.startsWith(u8, raw_path, "/api/jobs")) {
+            // CI/CD 核心：异步 Job 提交出口
+            try handleAsyncJobSubmit(allocator, fd, req);
+            return;
+        } else if (std.mem.startsWith(u8, raw_path, "/api/start")) {
+            try handleAsyncJobSubmit(allocator, fd, req);
+            return;
+        } else if (std.mem.startsWith(u8, raw_path, "/api/stop")) {
+            global_ui_state.lock.lock();
+            global_ui_state.stop_requested = true;
+            global_ui_state.lock.unlock();
+            try sendJsonResponse(fd, 200, "{\"status\":\"ok\",\"message\":\"Stop requested\"}");
+            return;
+        }
+    }
+
+    try sendNotFound(fd);
+}
+
+fn sendHtmlResponse(fd: c_int, content: []const u8, is_head: bool) !void {
+    var header_buf: [256]u8 = undefined;
+    const header = try std.fmt.bufPrint(&header_buf, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{content.len});
+    _ = c.send(fd, header.ptr, header.len, 0);
+    if (!is_head) {
+        _ = c.send(fd, content.ptr, content.len, 0);
+    }
+}
+
+fn sendJsonResponse(fd: c_int, status_code: u16, json_content: []const u8) !void {
+    var header_buf: [256]u8 = undefined;
+    const status_text = if (status_code == 200)
+        "OK"
+    else if (status_code == 201)
+        "Created"
+    else if (status_code == 412)
+        "Precondition Failed"
+    else if (status_code == 404)
+        "Not Found"
+    else
+        "Bad Request";
+    const header = try std.fmt.bufPrint(&header_buf, "HTTP/1.1 {d} {s}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ status_code, status_text, json_content.len });
+    _ = c.send(fd, header.ptr, header.len, 0);
+    _ = c.send(fd, json_content.ptr, json_content.len, 0);
+}
+
+fn sendNotFound(fd: c_int) !void {
+    const not_found = "HTTP/1.1 404 Not Found\r\nContent-Length: 13\r\nConnection: close\r\n\r\n404 Not Found";
+    _ = c.send(fd, not_found.ptr, not_found.len, 0);
+}
+
+fn sendStatusJson(allocator: std.mem.Allocator, fd: c_int) !void {
+    _ = allocator;
+    global_ui_state.lock.lock();
+    defer global_ui_state.lock.unlock();
+
+    var active_qps: f64 = 0.0;
+    var active_p50: f64 = 0.0;
+    var active_p99: f64 = 0.0;
+    var active_conns: usize = 0;
+    var active_errors: u64 = 0;
+    var active_dur: f64 = 0.0;
+    var active_elapsed: f64 = 0.0;
+
+    if (global_ui_state.job_count > 0) {
+        const last_job = &global_ui_state.jobs[global_ui_state.job_count - 1];
+        active_qps = last_job.qps;
+        active_p50 = last_job.p50_ms;
+        active_p99 = last_job.p99_ms;
+        active_conns = last_job.concurrency;
+        active_errors = last_job.errors;
+        active_dur = last_job.duration_s;
+        active_elapsed = last_job.elapsed_s;
+    }
+
+    var json_buf: [1024]u8 = undefined;
+    const json_str = try std.fmt.bufPrint(&json_buf,
+        \\{{
+        \\  "running": {any},
+        \\  "qps": {d:.2},
+        \\  "mb_s": 0.0,
+        \\  "p50_ms": {d:.2},
+        \\  "p99_ms": {d:.2},
+        \\  "concurrency": {d},
+        \\  "knee_conns": {d},
+        \\  "errors": {d},
+        \\  "error_rate": 0.0,
+        \\  "elapsed_s": {d:.1},
+        \\  "total_duration_s": {d:.1},
+        \\  "total_jobs": {d}
+        \\}}
+    , .{
+        global_ui_state.running,
+        active_qps,
+        active_p50,
+        active_p99,
+        active_conns,
+        active_conns,
+        active_errors,
+        active_elapsed,
+        active_dur,
+        global_ui_state.job_count,
+    });
+
+    try sendJsonResponse(fd, 200, json_str);
+}
+
+fn sendJobListJson(fd: c_int) !void {
+    global_ui_state.lock.lock();
+    defer global_ui_state.lock.unlock();
+
+    var buf: [8192]u8 = undefined;
+    var offset: usize = 0;
+    const header = "[\n";
+    @memcpy(buf[offset .. offset + header.len], header);
+    offset += header.len;
+
+    const count = global_ui_state.job_count;
+    for (0..count) |i| {
+        const j = &global_ui_state.jobs[i];
+        const item_str = try std.fmt.bufPrint(buf[offset..],
+            \\  {{
+            \\    "job_id": "{s}",
+            \\    "project": "{s}",
+            \\    "target_url": "{s}",
+            \\    "scenario": "{s}",
+            \\    "concurrency": {d},
+            \\    "duration_s": {d:.1},
+            \\    "status": "{s}",
+            \\    "sla_pass": {any},
+            \\    "qps": {d:.1},
+            \\    "p50_ms": {d:.2},
+            \\    "p99_ms": {d:.2},
+            \\    "errors": {d}
+            \\  }}{s}
+            \\
+        , .{
+            j.id(),
+            j.project(),
+            j.targetUrl(),
+            j.scenario(),
+            j.concurrency,
+            j.duration_s,
+            j.status.asString(),
+            j.sla_pass,
+            j.qps,
+            j.p50_ms,
+            j.p99_ms,
+            j.errors,
+            if (i + 1 < count) "," else "",
+        });
+        offset += item_str.len;
+    }
+    const footer = "]\n";
+    @memcpy(buf[offset .. offset + footer.len], footer);
+    offset += footer.len;
+
+    try sendJsonResponse(fd, 200, buf[0..offset]);
+}
+
+fn handleJobDetailRoute(allocator: std.mem.Allocator, fd: c_int, path: []const u8) !void {
+    var prefix_len: usize = 0;
+    if (std.mem.startsWith(u8, path, "/api/v1/jobs/")) {
+        prefix_len = 13;
+    } else if (std.mem.startsWith(u8, path, "/api/jobs/")) {
+        prefix_len = 10;
+    } else return sendNotFound(fd);
+
+    const sub = path[prefix_len..];
+    var id_end = sub.len;
+    var is_md = false;
+    var is_html = false;
+    var is_metrics = false;
+
+    if (std.mem.indexOf(u8, sub, "/summary.md")) |idx| {
+        id_end = idx;
+        is_md = true;
+    } else if (std.mem.indexOf(u8, sub, "/report.html")) |idx| {
+        id_end = idx;
+        is_html = true;
+    } else if (std.mem.indexOf(u8, sub, "/metrics")) |idx| {
+        id_end = idx;
+        is_metrics = true;
+    }
+
+    const req_id = sub[0..id_end];
+
+    global_ui_state.lock.lock();
+    var maybe_job: ?BenchmarkJob = null;
+    for (0..global_ui_state.job_count) |i| {
+        if (std.mem.eql(u8, global_ui_state.jobs[i].id(), req_id)) {
+            maybe_job = global_ui_state.jobs[i];
+            break;
+        }
+    }
+    global_ui_state.lock.unlock();
+
+    const job = maybe_job orelse return sendNotFound(fd);
+
+    if (is_md) {
+        var bw = report_mod.BufferWriter{ .allocator = allocator };
+        defer bw.deinit();
+        var agg = job.last_agg orelse metrics_mod.AggregatedMetrics{};
+        const meta = report_mod.ReportMetadata{
+            .title = job.project(),
+            .target_url = job.targetUrl(),
+            .proto = "HTTP/1.1",
+            .concurrency = job.concurrency,
+            .duration_s = job.duration_s,
+            .sla_pass = job.sla_pass,
+        };
+        try report_mod.markdown.writeRunMarkdown(&bw, meta, &agg);
+        var header_buf: [256]u8 = undefined;
+        const header = try std.fmt.bufPrint(&header_buf, "HTTP/1.1 200 OK\r\nContent-Type: text/markdown; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{bw.list.items.len});
+        _ = c.send(fd, header.ptr, header.len, 0);
+        _ = c.send(fd, bw.list.items.ptr, bw.list.items.len, 0);
+        return;
+    } else if (is_html) {
+        var bw = report_mod.BufferWriter{ .allocator = allocator };
+        defer bw.deinit();
+        var agg = job.last_agg orelse metrics_mod.AggregatedMetrics{};
+        const meta = report_mod.ReportMetadata{
+            .title = job.project(),
+            .target_url = job.targetUrl(),
+            .proto = "HTTP/1.1",
+            .concurrency = job.concurrency,
+            .duration_s = job.duration_s,
+            .sla_pass = job.sla_pass,
+        };
+        try report_mod.html.writeRunHtml(&bw, meta, &agg);
+        try sendHtmlResponse(fd, bw.list.items, false);
+        return;
+    } else if (is_metrics) {
+        var bw = report_mod.BufferWriter{ .allocator = allocator };
+        defer bw.deinit();
+        var agg = job.last_agg orelse metrics_mod.AggregatedMetrics{};
+        const meta = report_mod.ReportMetadata{
+            .title = job.project(),
+            .target_url = job.targetUrl(),
+            .proto = "HTTP/1.1",
+            .concurrency = job.concurrency,
+            .duration_s = job.duration_s,
+            .sla_pass = job.sla_pass,
+        };
+        try report_mod.prometheus.writeRunPrometheus(&bw, meta, &agg);
+        var header_buf: [256]u8 = undefined;
+        const header = try std.fmt.bufPrint(&header_buf, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{bw.list.items.len});
+        _ = c.send(fd, header.ptr, header.len, 0);
+        _ = c.send(fd, bw.list.items.ptr, bw.list.items.len, 0);
+        return;
+    }
+
+    var json_buf: [2048]u8 = undefined;
+    const json_str = try std.fmt.bufPrint(&json_buf,
+        \\{{
+        \\  "job_id": "{s}",
+        \\  "project": "{s}",
+        \\  "target_url": "{s}",
+        \\  "scenario": "{s}",
+        \\  "concurrency": {d},
+        \\  "duration_s": {d:.1},
+        \\  "status": "{s}",
+        \\  "sla_pass": {any},
+        \\  "sla_verdict": "{s}",
+        \\  "metrics": {{
+        \\    "qps": {d:.2},
+        \\    "p50_ms": {d:.2},
+        \\    "p90_ms": {d:.2},
+        \\    "p99_ms": {d:.2},
+        \\    "errors": {d},
+        \\    "error_rate_pct": {d:.2},
+        \\    "throughput_mb_s": {d:.2},
+        \\    "total_requests": {d}
+        \\  }},
+        \\  "links": {{
+        \\    "summary_md": "/api/v1/jobs/{s}/summary.md",
+        \\    "report_html": "/api/v1/jobs/{s}/report.html",
+        \\    "metrics": "/api/v1/jobs/{s}/metrics"
+        \\  }}
+        \\}}
+    , .{
+        job.id(),
+        job.project(),
+        job.targetUrl(),
+        job.scenario(),
+        job.concurrency,
+        job.duration_s,
+        job.status.asString(),
+        job.sla_pass,
+        if (job.sla_pass) "PASS" else "FAIL",
+        job.qps,
+        job.p50_ms,
+        job.p90_ms,
+        job.p99_ms,
+        job.errors,
+        job.error_rate_pct,
+        job.mb_s,
+        job.total_requests,
+        job.id(),
+        job.id(),
+        job.id(),
+    });
+
+    try sendJsonResponse(fd, 200, json_str);
+}
+
+/// CI/CD 核心出口：阻塞式同步测试 (SLA PASS -> HTTP 200, SLA FAIL -> HTTP 412)
+fn handleBlockingBenchmarkApi(allocator: std.mem.Allocator, fd: c_int, req: []const u8) !void {
+    const job_spec = parseJobSpecFromHttp(req);
+
+    var raw_cfg = cli.Config{
+        .connections = job_spec.concurrency,
+        .duration_s = job_spec.duration_s,
+    };
+    raw_cfg.url = cli.ParsedUrl.parse(job_spec.target_url) catch {
+        try sendJsonResponse(fd, 400, "{\"status\":\"error\",\"message\":\"Invalid target_url\"}");
+        return;
+    };
+
+    const agg = runner.runEngine(allocator, raw_cfg, true) catch {
+        try sendJsonResponse(fd, 500, "{\"status\":\"error\",\"message\":\"Engine execution failed\"}");
+        return;
+    };
+
+    const p50_ms = if (agg.requests_completed > 0) @as(f64, @floatFromInt(agg.latency.percentile(50.0))) / 1_000_000.0 else 0.0;
+    const p90_ms = if (agg.requests_completed > 0) @as(f64, @floatFromInt(agg.latency.percentile(90.0))) / 1_000_000.0 else 0.0;
+    const p99_ms = if (agg.requests_completed > 0) @as(f64, @floatFromInt(agg.latency.percentile(99.0))) / 1_000_000.0 else 0.0;
+    const err_count = agg.requests_failed + agg.errors_connect + agg.errors_timeout;
+    const total_reqs = agg.requests_completed + err_count;
+    const error_rate_pct = if (total_reqs > 0) (@as(f64, @floatFromInt(err_count)) * 100.0) / @as(f64, @floatFromInt(total_reqs)) else 0.0;
+
+    // SLA 判定
+    const sla_pass = (agg.requests_completed > 0) and
+        (agg.qps >= job_spec.min_qps) and
+        (p99_ms <= job_spec.max_p99_ms) and
+        (error_rate_pct <= job_spec.max_error_rate);
+
+    // 记录到全局历史队列
+    global_ui_state.lock.lock();
+    const job_num = global_ui_state.next_id;
+    global_ui_state.next_id += 1;
+    const slot = global_ui_state.job_count % MAX_JOBS;
+    var j = &global_ui_state.jobs[slot];
+    if (global_ui_state.job_count < MAX_JOBS) global_ui_state.job_count += 1;
+
+    var id_buf: [32]u8 = undefined;
+    const id_str = std.fmt.bufPrint(&id_buf, "job-{d}", .{job_num}) catch "job-0";
+    j.job_id_len = @min(id_str.len, j.job_id_buf.len);
+    @memcpy(j.job_id_buf[0..j.job_id_len], id_str[0..j.job_id_len]);
+
+    j.project_len = @min(job_spec.project.len, j.project_buf.len);
+    @memcpy(j.project_buf[0..j.project_len], job_spec.project[0..j.project_len]);
+
+    j.target_url_len = @min(job_spec.target_url.len, j.target_url_buf.len);
+    @memcpy(j.target_url_buf[0..j.target_url_len], job_spec.target_url[0..j.target_url_len]);
+
+    j.scenario_len = @min(job_spec.scenario.len, j.scenario_buf.len);
+    @memcpy(j.scenario_buf[0..j.scenario_len], job_spec.scenario[0..j.scenario_len]);
+
+    j.concurrency = job_spec.concurrency;
+    j.duration_s = job_spec.duration_s;
+    j.max_p99_ms = job_spec.max_p99_ms;
+    j.min_qps = job_spec.min_qps;
+    j.max_error_rate = job_spec.max_error_rate;
+    j.status = .COMPLETED;
+    j.sla_pass = sla_pass;
+    j.qps = agg.qps;
+    j.mb_s = agg.throughput_mb_s;
+    j.p50_ms = p50_ms;
+    j.p90_ms = p90_ms;
+    j.p99_ms = p99_ms;
+    j.errors = err_count;
+    j.error_rate_pct = error_rate_pct;
+    j.total_requests = total_reqs;
+    j.last_agg = agg;
+    global_ui_state.lock.unlock();
+
+    var json_buf: [2048]u8 = undefined;
+    const json_str = try std.fmt.bufPrint(&json_buf,
+        \\{{
+        \\  "status": "COMPLETED",
+        \\  "job_id": "{s}",
+        \\  "project": "{s}",
+        \\  "target_url": "{s}",
+        \\  "sla_pass": {any},
+        \\  "sla_verdict": "{s}",
+        \\  "exit_code": {d},
+        \\  "metrics": {{
+        \\    "qps": {d:.2},
+        \\    "p50_ms": {d:.2},
+        \\    "p90_ms": {d:.2},
+        \\    "p99_ms": {d:.2},
+        \\    "errors": {d},
+        \\    "error_rate_pct": {d:.2},
+        \\    "throughput_mb_s": {d:.2},
+        \\    "total_requests": {d}
+        \\  }},
+        \\  "links": {{
+        \\    "summary_md": "/api/v1/jobs/{s}/summary.md",
+        \\    "report_html": "/api/v1/jobs/{s}/report.html",
+        \\    "metrics": "/api/v1/jobs/{s}/metrics"
+        \\  }}
+        \\}}
+    , .{
+        id_str,
+        job_spec.project,
+        job_spec.target_url,
+        sla_pass,
+        if (sla_pass) "PASS" else "FAIL",
+        if (sla_pass) @as(i32, 0) else @as(i32, 2),
+        agg.qps,
+        p50_ms,
+        p90_ms,
+        p99_ms,
+        err_count,
+        error_rate_pct,
+        agg.throughput_mb_s,
+        total_reqs,
+        id_str,
+        id_str,
+        id_str,
+    });
+
+    const http_status: u16 = if (sla_pass) 200 else 412;
+    try sendJsonResponse(fd, http_status, json_str);
+}
+
+fn handleAsyncJobSubmit(allocator: std.mem.Allocator, fd: c_int, req: []const u8) !void {
+    const job_spec = parseJobSpecFromHttp(req);
+
+    global_ui_state.lock.lock();
+    if (global_ui_state.running) {
+        global_ui_state.lock.unlock();
+        try sendJsonResponse(fd, 429, "{\"status\":\"error\",\"message\":\"Another benchmark is already running\"}");
+        return;
+    }
+
+    const job_num = global_ui_state.next_id;
+    global_ui_state.next_id += 1;
+    const slot = global_ui_state.job_count % MAX_JOBS;
+    var j = &global_ui_state.jobs[slot];
+    if (global_ui_state.job_count < MAX_JOBS) global_ui_state.job_count += 1;
+
+    var id_buf: [32]u8 = undefined;
+    const id_str = std.fmt.bufPrint(&id_buf, "job-{d}", .{job_num}) catch "job-0";
+    j.job_id_len = @min(id_str.len, j.job_id_buf.len);
+    @memcpy(j.job_id_buf[0..j.job_id_len], id_str[0..j.job_id_len]);
+
+    j.project_len = @min(job_spec.project.len, j.project_buf.len);
+    @memcpy(j.project_buf[0..j.project_len], job_spec.project[0..j.project_len]);
+
+    j.target_url_len = @min(job_spec.target_url.len, j.target_url_buf.len);
+    @memcpy(j.target_url_buf[0..j.target_url_len], job_spec.target_url[0..j.target_url_len]);
+
+    j.scenario_len = @min(job_spec.scenario.len, j.scenario_buf.len);
+    @memcpy(j.scenario_buf[0..j.scenario_len], job_spec.scenario[0..j.scenario_len]);
+
+    j.concurrency = job_spec.concurrency;
+    j.duration_s = job_spec.duration_s;
+    j.max_p99_ms = job_spec.max_p99_ms;
+    j.min_qps = job_spec.min_qps;
+    j.max_error_rate = job_spec.max_error_rate;
+    j.status = .RUNNING;
+    j.sla_pass = false;
+
+    global_ui_state.running = true;
+    global_ui_state.stop_requested = false;
+    global_ui_state.lock.unlock();
+
+    _ = std.Thread.spawn(.{}, runAsyncJobWorker, .{ allocator, slot, job_spec.target_url, job_spec.concurrency, job_spec.duration_s, job_spec.max_p99_ms, job_spec.min_qps, job_spec.max_error_rate }) catch {
+        global_ui_state.lock.lock();
+        global_ui_state.running = false;
+        global_ui_state.jobs[slot].status = .FAILED;
+        global_ui_state.lock.unlock();
+        try sendJsonResponse(fd, 500, "{\"status\":\"error\",\"message\":\"Failed to spawn worker\"}");
+        return;
+    };
+
+    var resp_buf: [512]u8 = undefined;
+    const resp_json = try std.fmt.bufPrint(&resp_buf,
+        \\{{
+        \\  "status": "ok",
+        \\  "job_id": "{s}",
+        \\  "project": "{s}",
+        \\  "state": "RUNNING",
+        \\  "poll_url": "/api/v1/jobs/{s}"
+        \\}}
+    , .{ id_str, job_spec.project, id_str });
+
+    try sendJsonResponse(fd, 201, resp_json);
+}
+
+fn runAsyncJobWorker(allocator: std.mem.Allocator, slot: usize, url: []const u8, conns: usize, dur: f64, max_p99: f64, min_qps: f64, max_err: f64) void {
+    var raw_cfg = cli.Config{
+        .connections = conns,
+        .duration_s = dur,
+    };
+    raw_cfg.url = cli.ParsedUrl.parse(url) catch {
+        global_ui_state.lock.lock();
+        global_ui_state.running = false;
+        global_ui_state.jobs[slot].status = .FAILED;
+        global_ui_state.lock.unlock();
+        return;
+    };
+
+    const agg = runner.runEngine(allocator, raw_cfg, true) catch {
+        global_ui_state.lock.lock();
+        global_ui_state.running = false;
+        global_ui_state.jobs[slot].status = .FAILED;
+        global_ui_state.lock.unlock();
+        return;
+    };
+
+    const p50_ms = if (agg.requests_completed > 0) @as(f64, @floatFromInt(agg.latency.percentile(50.0))) / 1_000_000.0 else 0.0;
+    const p90_ms = if (agg.requests_completed > 0) @as(f64, @floatFromInt(agg.latency.percentile(90.0))) / 1_000_000.0 else 0.0;
+    const p99_ms = if (agg.requests_completed > 0) @as(f64, @floatFromInt(agg.latency.percentile(99.0))) / 1_000_000.0 else 0.0;
+    const err_count = agg.requests_failed + agg.errors_connect + agg.errors_timeout;
+    const total_reqs = agg.requests_completed + err_count;
+    const error_rate_pct = if (total_reqs > 0) (@as(f64, @floatFromInt(err_count)) * 100.0) / @as(f64, @floatFromInt(total_reqs)) else 0.0;
+
+    const sla_pass = (agg.requests_completed > 0) and
+        (agg.qps >= min_qps) and
+        (p99_ms <= max_p99) and
+        (error_rate_pct <= max_err);
+
+    global_ui_state.lock.lock();
+    global_ui_state.running = false;
+    var j = &global_ui_state.jobs[slot];
+    j.status = .COMPLETED;
+    j.sla_pass = sla_pass;
+    j.qps = agg.qps;
+    j.mb_s = agg.throughput_mb_s;
+    j.p50_ms = p50_ms;
+    j.p90_ms = p90_ms;
+    j.p99_ms = p99_ms;
+    j.errors = err_count;
+    j.error_rate_pct = error_rate_pct;
+    j.total_requests = total_reqs;
+    j.elapsed_s = dur;
+    j.last_agg = agg;
+    global_ui_state.lock.unlock();
+}
+
+const ParsedJobSpec = struct {
+    project: []const u8 = "default-service",
+    target_url: []const u8 = "http://192.168.2.148:8080/",
+    scenario: []const u8 = "blast",
+    concurrency: usize = 1000,
+    duration_s: f64 = 10.0,
+    max_p99_ms: f64 = 25.0,
+    min_qps: f64 = 100.0,
+    max_error_rate: f64 = 0.5,
+};
+
+fn parseJobSpecFromHttp(req: []const u8) ParsedJobSpec {
+    var spec = ParsedJobSpec{};
+    const body_idx = std.mem.indexOf(u8, req, "\r\n\r\n") orelse return spec;
+    const body = req[body_idx + 4 ..];
+
+    // 解析 project
+    if (std.mem.indexOf(u8, body, "\"project\"")) |p_idx| {
+        const sub = body[p_idx + 9 ..];
+        if (std.mem.indexOf(u8, sub, "\"")) |q1| {
+            const val_start = q1 + 1;
+            if (std.mem.indexOf(u8, sub[val_start..], "\"")) |q2| {
+                spec.project = sub[val_start .. val_start + q2];
+            }
+        }
+    }
+
+    // 解析 target_url / url
+    if (std.mem.indexOf(u8, body, "http")) |http_idx| {
+        var url_end = http_idx;
+        while (url_end < body.len and body[url_end] != '"') : (url_end += 1) {}
+        spec.target_url = body[http_idx..url_end];
+    }
+
+    // 解析 scenario
+    if (std.mem.indexOf(u8, body, "\"scenario\"")) |s_idx| {
+        const sub = body[s_idx + 10 ..];
+        if (std.mem.indexOf(u8, sub, "\"")) |q1| {
+            const val_start = q1 + 1;
+            if (std.mem.indexOf(u8, sub[val_start..], "\"")) |q2| {
+                spec.scenario = sub[val_start .. val_start + q2];
+            }
+        }
+    }
+
+    // 解析 concurrency
+    if (std.mem.indexOf(u8, body, "\"concurrency\"")) |c_idx| {
+        const sub = body[c_idx + 13 ..];
+        var s: usize = 0;
+        while (s < sub.len and (sub[s] == ':' or sub[s] == ' ')) : (s += 1) {}
+        var e = s;
+        while (e < sub.len and std.ascii.isDigit(sub[e])) : (e += 1) {}
+        if (e > s) spec.concurrency = std.fmt.parseInt(usize, sub[s..e], 10) catch 1000;
+    }
+
+    // 解析 duration_s
+    if (std.mem.indexOf(u8, body, "\"duration_s\"")) |d_idx| {
+        const sub = body[d_idx + 12 ..];
+        var s: usize = 0;
+        while (s < sub.len and (sub[s] == ':' or sub[s] == ' ')) : (s += 1) {}
+        var e = s;
+        while (e < sub.len and (std.ascii.isDigit(sub[e]) or sub[e] == '.')) : (e += 1) {}
+        if (e > s) spec.duration_s = std.fmt.parseFloat(f64, sub[s..e]) catch 10.0;
+    }
+
+    // 解析 max_p99_ms
+    if (std.mem.indexOf(u8, body, "\"max_p99_ms\"")) |m_idx| {
+        const sub = body[m_idx + 12 ..];
+        var s: usize = 0;
+        while (s < sub.len and (sub[s] == ':' or sub[s] == ' ')) : (s += 1) {}
+        var e = s;
+        while (e < sub.len and (std.ascii.isDigit(sub[e]) or sub[e] == '.')) : (e += 1) {}
+        if (e > s) spec.max_p99_ms = std.fmt.parseFloat(f64, sub[s..e]) catch 25.0;
+    }
+
+    return spec;
+}
+
+fn sendExportResponse(allocator: std.mem.Allocator, fd: c_int, path: []const u8) !void {
+    global_ui_state.lock.lock();
+    var maybe_agg: ?metrics_mod.AggregatedMetrics = null;
+    var target_url: []const u8 = "http://192.168.2.148:8080/";
+    var project_name: []const u8 = "ZLBench WebUI Live Report";
+    if (global_ui_state.job_count > 0) {
+        const last = &global_ui_state.jobs[global_ui_state.job_count - 1];
+        maybe_agg = last.last_agg;
+        target_url = last.targetUrl();
+        project_name = last.project();
+    }
+    global_ui_state.lock.unlock();
+
+    var agg = maybe_agg orelse metrics_mod.AggregatedMetrics{};
+    const meta = report_mod.ReportMetadata{
+        .title = project_name,
+        .target_url = target_url,
+        .proto = "HTTP/1.1",
+        .concurrency = agg.concurrency,
+        .duration_s = agg.duration_s,
+        .sla_pass = agg.requests_failed == 0,
+    };
+
+    if (std.mem.indexOf(u8, path, "prom") != null or std.mem.indexOf(u8, path, "metrics") != null) {
+        var bw = report_mod.BufferWriter{ .allocator = allocator };
+        defer bw.deinit();
+        try report_mod.prometheus.writeRunPrometheus(&bw, meta, &agg);
+        var header_buf: [256]u8 = undefined;
+        const header = try std.fmt.bufPrint(&header_buf, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{bw.list.items.len});
+        _ = c.send(fd, header.ptr, header.len, 0);
+        _ = c.send(fd, bw.list.items.ptr, bw.list.items.len, 0);
+    } else {
+        var bw = report_mod.BufferWriter{ .allocator = allocator };
+        defer bw.deinit();
+        try report_mod.html.writeRunHtml(&bw, meta, &agg);
+        try sendHtmlResponse(fd, bw.list.items, false);
+    }
+}
+
+test "SpinLock and WebUI static asset validity" {
+    var lock = SpinLock{};
+    lock.lock();
+    lock.unlock();
+
+    // Verify embedded SPA assets
+    try std.testing.expect(static.INDEX_HTML.len > 1000);
+    try std.testing.expect(std.mem.indexOf(u8, static.INDEX_HTML, "ZLBench Platform") != null);
+    try std.testing.expect(std.mem.indexOf(u8, static.INDEX_HTML, "perfCanvas") != null);
+    try std.testing.expect(std.mem.indexOf(u8, static.INDEX_HTML, "/api/status") != null);
+}

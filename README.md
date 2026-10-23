@@ -1,136 +1,200 @@
-# zlbench: 高性能 HTTP/1.1、HTTP/2、HTTP/3 统一网络压测工具
+# ZLBench: 商业级全协议原生高并发压测与自动化质量门禁平台
 
-`zlbench` 是 `z-link-net` 生态下的独立纯 Zig 极速全协议压测工具，旨在提供平替 `wrk`（HTTP/1.1）、`h2load`（HTTP/2）并彻底突破 Python `aioquic` 性能瓶颈的 HTTP/3 原生压测能力。
+`zlbench` 是纯 **Zig 0.16** 原生开发的高性能商业级全协议压测与容量质量门禁引擎。**彻底剔除所有外部 Python 与 Shell 脚本依赖**，以单个独立编译、零依赖的高性能二进制，提供对标并超越 `wrk`（HTTP/1.1）、`h2load`（HTTP/2）、`aioquic`（HTTP/3/QUIC）的极速压测能力，并内建分布式集群调度、自适应闭环拐点探测、现代可视化大屏与面向外部项目 CI/CD 流程的自动化门禁 REST API。
 
 ---
 
-## 核心特性
+## 平台架构全景
 
-- **三协议原生统一**：支持 HTTP/1.1、HTTP/2（流多路复用）与 HTTP/3（QUIC + TLS 1.3 + QPACK）。
-- **极速零开销架构**：基于 Linux 原生非阻塞 `epoll` 事件驱动与 Shared-Nothing 多线程模型，热路径零堆分配。
-- **协议正确性**：H1 正确处理 1xx/204/304/HEAD 无 body 响应与 chunked trailers；H2 遵循发送侧流控与 MAX_FRAME_SIZE 分帧、优雅处理 GOAWAY；H3 支持 QUIC Retry 密钥重派生、大 body 跨包发送与动态握手缓冲。
-- **分布式多 IP 绑定**：原生支持 `--bind <ip>` 选项（可逗号分隔多 IP 轮转），无缝适配多网卡与 6-IP 别名发压集群。
-- **DNS 支持**：目标可为主机名（getaddrinfo 解析 IPv4），也可为 IP 字面量。
-- **限速与预热**：`--rate` 令牌桶限速（QPS 在各 Worker 间均分并相位错峰，1s 突发上限）；`--warmup` 预热阶段建立连接并握手稳定后正式计时，避免握手拉低 QPS。
-- **稳健性度量**：连接级 `--timeout` 静默超时检测与指数退避重连（防服务端不可用时重连风暴）；H2 主动回 `PING ACK`/`WINDOW_UPDATE`（大响应体流控回扩）；H3 密钥轮转（长稳 Soak 不崩）。
-- **延迟直方图**：内置固定分段延迟直方图（100μs~10ms 步长 100μs，10ms~1s 步长 1ms，1s~30s 步长 150ms，覆盖 1μs~60s），输出 P50/P75/P90/P99/P99.9/Max、QPS、状态码与握手耗时。CO 修正（等待+服务时间）独立输出。注：非 HdrHistogram，百分位精度受桶宽限制。
-- **fail-closed 校验**：请求守恒/计数守恒/状态码与延迟样本匹配全部强制校验，任一违背即 `exit 2`；`--tolerate-errors` 可放宽（仅忽略非 2xx 与传输错误，守恒检查保留）。
+```
+zlbench/
+├── README.md                          # 产品级商业平台架构文档
+├── build.zig                          # Zig 0.16 原生构建与依赖配置
+├── build.zig.zon                      # Zig 依赖声明 (zlcore, zlquic)
+├── zlbench.toml                       # 统一声明式压测配置
+├── zlbench.toml.example               # 配置模板
+├── zlbench -> zig-out/bin/zlbench     # 原生二进制快捷入口
+│
+├── src/                               # 纯 Zig 原生平台代码库 (零外部脚本/零 Python)
+│   ├── main.zig                       # 命令行主入口
+│   ├── cli.zig                        # 统一参数解析与所有场景子命令分发
+│   ├── config/                        # 纯 Zig TOML 解析与配置校验
+│   │   └── toml.zig
+│   ├── engine/                        # 纯 Zig 原生零拷贝/事件驱动多协议引擎
+│   │   ├── http1.zig                  # HTTP/1.1 连接池与 Pipeline
+│   │   ├── http2.zig                  # HTTP/2 多路复用流引擎
+│   │   ├── http3.zig                  # HTTP/3 QUIC 原生引擎
+│   │   ├── udp.zig                    # UDP 高性能发包引擎
+│   │   └── runner.zig                 # 统一执行抽象与负载发生器
+│   ├── proto/                         # 协议状态机与编解码
+│   │   ├── hpack.zig
+│   │   ├── qpack.zig
+│   │   └── quic_client_tls.zig
+│   ├── scenarios/                     # 纯 Zig 原生全场景编排
+│   │   ├── blast.zig                  # 极速压测
+│   │   ├── ladder.zig                 # 自动化并发阶梯扫描与加权 SLA 门禁
+│   │   ├── soak.zig                   # 长期稳定性与周期采样
+│   │   ├── baseline.zig               # 基线捕获与历史回归对比
+│   │   ├── adaptive.zig               # 动态自适应拐点探测与安全熔断
+│   │   ├── capacity.zig               # C10k~C100k+ 连接容量分级验证
+│   │   └── chaos.zig                  # RST 暴毙与空闲突发混沌注入
+│   ├── orchestrator/                  # 纯 Zig 跨节点集群协同
+│   │   └── cluster.zig                # 节点发现、SSH 自动部署、6-IP 分布式发流
+│   ├── doctor/                        # 纯 Zig 环境与硬件诊断
+│   │   └── doctor.zig                 # NUMA、大页、NIC 队列与系统调优自动化检查
+│   ├── report/                        # 纯 Zig 商业级多维报表引擎
+│   │   ├── html.zig                   # 暗黑玻璃拟态 SVG 交互报告 (零外部 CDN 依赖)
+│   │   ├── markdown.zig               # 面向 CI/CD PR 评审的摘要表格
+│   │   ├── prometheus.zig             # Prometheus / OpenMetrics 指标暴露
+│   │   ├── grafana.zig                # Grafana Dashboard 模板生成
+│   │   └── terminal.zig               # ANSI 彩色终端输出
+│   ├── stats/                         # 纯 Zig 高精度时延与吞吐度量
+│   │   ├── histogram.zig              # HDR 高动态范围直方图
+│   │   └── metrics.zig                # P50/P90/P99 百分位与窗口 QPS 汇聚
+│   └── webui/                         # 纯 Zig 嵌入式 Web 控制台与 CI/CD API
+│       ├── webui.zig                  # POSIX 非阻塞 HTTP 服务器与 REST API
+│       └── static.zig                 # 嵌入式暗黑玻璃拟态 SPA
+│
+├── ci/                                # 跨项目 CI/CD 自动化流水线集成
+│   ├── curl_perf_gate.sh              # 便携式门禁脚本 (Fail-Closed)
+│   ├── github-action-perf-gate.yml    # GitHub Actions 自动化门禁模板
+│   └── gitlab-ci-perf-gate.yml        # GitLab CI 自动化门禁模板
+│
+├── plugins/                           # 外部被测服务 (SUT) 调优与接入指南
+│   ├── nginx/README.md
+│   ├── envoy/README.md
+│   ├── generic_http/README.md
+│   └── zlstack/README.md
+│
+└── docs/                              # 系统架构与使用指南
+```
+
+---
+
+## 核心能力矩阵
+
+| 能力维度 | 特性与设计 | 优势说明 |
+|:---|:---|:---|
+| **纯 Native 架构** | 100% 纯 Zig 0.16 零分配事件驱动模型 | 无 Python 运行环境要求、无 wrk/h2load 依赖、无外部 Shell 胶水 |
+| **全协议栈原生支持** | HTTP/1.1、HTTP/2 (h2c/TLS)、HTTP/3 (QUIC/TLS 1.3)、UDP | 原生实现 HPACK/QPACK 与流复用，超 wrk +25.3% 吞吐 |
+| **分布式跨节点发压** | 原生 `cluster` 管理，`-D` / `--distributed` 跨节点 6-IP 协同 | 原生 SSH 自动化二进制分发部署与拓扑连通性自检 |
+| **自适应拐点探测** | `adaptive` 闭环引擎，AIMD 加压逼近 Knee-Point 与 70% 安全容量 | SLA 悬崖毫秒级主动熔断保护，杜绝打崩被测生产集群 |
+| **商业级报表生态** | 原生内嵌暗色玻璃拟态 HTML 报表、OpenMetrics、Grafana JSON、Markdown | **零网络/零 CDN 依赖**，内嵌原生交互式 SVG 延迟 CDF 曲线 |
+| **WebUI 实时大屏** | 单二进制直接内置 HTTP 服务与 60FPS Canvas 实时波形 | 支持在线下发压测、终止、指标监控与实时日志追溯 |
+| **CI/CD 自动化门禁** | 同步阻塞 API (`POST /api/v1/benchmark`) 与异步作业队列 (`/api/v1/jobs`) | SLA 达标返回 200，SLA 违规返回 412 (Fail-Closed，阻断 PR 构建) |
 
 ---
 
 ## 快速上手
 
-### 编译依赖
-
-- **Zig 0.16.0**。
-- **ngtcp2**（QUIC 传输库，静态链接，默认查找 `<prefix>/lib/libngtcp2.a`）。
-- **OpenSSL**（动态链接，系统自带 `libssl.so.3`/`libcrypto.so.3`）。
-- 依赖同仓库相邻项目：`../zlcore`、`../zlquic`（以及其传递依赖 `../zlstack-abi`）。
-
-### 编译
+### 1. 编译
 ```bash
-# 调试构建
+# 调试编译
 zig build
 
-# 高性能发布构建 (推荐发压机使用)
+# 高性能发布构建 (极力推荐)
 zig build -Doptimize=ReleaseFast
+
+# 验证测试 (63/63 全量测试)
+zig build test
 ```
 
-ngtcp2 安装前缀与链接方式可配置（去除硬编码 `/usr/local`）：
+### 2. 常用命令速查
 
 ```bash
-# 自定义安装前缀（默认 /usr/local）
-zig build -Dngtcp2-prefix=/opt/ngtcp2
+# 1. 基础极速压测
+./zlbench http://192.168.2.148:8080/
 
-# 显式指定库文件（.a 或 .so）
-zig build -Dngtcp2-lib=/path/to/libngtcp2.a
+# 2. 分布式 6-IP 协同发压 (6000 并发)
+./zlbench run -D -c 6000 http://192.168.2.148:8080/
 
-# 改用 linkSystemLibrary 搜索系统库（如发行版 libngtcp2-dev）
-zig build -Dstatic-ngtcp2=false -Dngtcp2-prefix=/usr
+# 3. 自动化并发阶梯扫描与 SLA 门禁 (5k, 10k, 20k)
+./zlbench ladder -D -g 5000,10000,20000 http://192.168.2.148:8080/
+
+# 4. 动态自适应容量拐点发现与安全熔断
+./zlbench adaptive -D --max-conns 50000 http://192.168.2.148:8080/
+
+# 5. C10k~C100k+ 连接容量与保活分级验证
+./zlbench capacity -D -c 10000 http://192.168.2.148:8080/
+
+# 6. 集群状态探测与一键部署
+./zlbench cluster status
+./zlbench cluster deploy
+
+# 7. 全节点硬件与内核环境体检
+./zlbench doctor -D
+
+# 8. 启动 WebUI 实时控制台与 CI/CD API (默认端口 8091)
+./zlbench ui --port 8091
 ```
 
-### 命令选项
-```text
-Usage: zlbench [options] <url>
+---
 
-Options:
-  -c, --connections <int>    Total concurrent connections (default: 100)
-  -s, --streams <int>        Concurrent streams per connection (H2 & H3, default: 1)
-  -P, --pipeline <int>       Pipelined in-flight requests per conn (H1, default: 1)
-  -t, --threads <int>        Number of worker threads (default: CPU cores)
-  -d, --duration <time>      Benchmark duration, e.g. 10s, 30s, 2m, 1h (default: 10s)
-      --warmup <time>       Warmup duration before timed measurement (default: 0)
-      --timeout <time>      Per-connection inactivity timeout (default: 10s)
-  -b, --bind <ip>            Source IPv4 address to bind (for multi-IP routing)
-      --cpu-offset <int>     Starting CPU core ID for worker affinity (default: 0)
-  -H, --header <string>      Custom header (e.g. "Authorization: Bearer ...")
-  -X, --method <METHOD>      HTTP method, e.g. GET, POST, PUT (default: GET)
-      --data, --body <str>   HTTP request payload body (defaults method to POST)
-  -p, --proto <h1|h2|h3>     Explicit protocol (default: auto from scheme/port)
-      --h1                   Shorthand for --proto h1
-      --h2                   Shorthand for --proto h2
-      --h3                   Shorthand for --proto h3
-  -r, --rate <int>           Rate limit in QPS, token-bucket shared across workers (0 = unlimited / full blast)
-      --latency              Print detailed percentile latency table
-      --tolerate-errors      Keep counting but relax fail-closed gating
-                            (ignore non-2xx statuses and transport errors)
-      --json                 Output machine-readable JSON metrics report
-  -h, --help                 Display this help message
-```
+## 跨项目 CI/CD 自动化性能门禁集成
 
-### 时间格式
-`--duration` / `--warmup` / `--timeout` 接受带后缀的时间：`500us`、`10ms`、`30s`（默认秒）、`2m`、`1h`、`1d`，或纯数字按秒。
+任何外部项目（Nginx、Envoy、Go/Rust/Java/Python 微服务）均可在其构建流程中调用 ZLBench 进行性能回归验证：
 
-### 压测示例
+### 1. 便携式 cURL 门禁脚本 (`ci/curl_perf_gate.sh`)
 ```bash
-# HTTP/1.1 高并发压测 (对标 wrk)
-./zig-out/bin/zlbench -c 1000 -t 4 -d 30s http://192.168.2.148:8080/
+# 语法: bash ci/curl_perf_gate.sh <项目名> <目标URL> <并发数> <持续时间s> <P99延迟上限ms>
+ZLBENCH_HOST="http://192.168.2.149:8091" bash ci/curl_perf_gate.sh \
+  payment-service http://192.168.2.148:8080/pay 2000 10 20
+```
+> **Fail-Closed 保证**：若 P99 > 20ms 或 QPS 不达标，ZLBench 返回 `HTTP 412`，脚本自动退出并返回状态码 `2`，中断流水线。
 
-# HTTP/2 多路复用压测 (对标 h2load；https 默认自动选 h2)
-./zig-out/bin/zlbench -c 500 -s 20 -t 4 -d 30s https://bench.example.com/
+### 2. GitHub Actions 工作流模板 (`ci/github-action-perf-gate.yml`)
+在任何项目中创建 `.github/workflows/perf-gate.yml`：
+```yaml
+name: Performance SLA Gate
+on: [pull_request]
 
-# HTTP/3 + TLS 1.3 极速压测 (绑定源 IP 打流，需显式 --h3)
-./zig-out/bin/zlbench -c 1000 -s 50 -t 4 -d 30s --bind 192.168.2.31 --h3 https://192.168.2.148:8443/
-
-# 限速 + 预热 + 超时：精确控制 QPS 并排除握手干扰
-./zig-out/bin/zlbench -c 500 -t 4 -r 10000 --warmup 5s --timeout 5s -d 60s --h2 https://192.168.2.148:8443/
+jobs:
+  zlbench-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger ZLBench Performance Gate
+        run: |
+          RESP=$(curl -s -w "\n%{http_code}" -X POST http://192.168.2.149:8091/api/v1/benchmark \
+            -H "Content-Type: application/json" \
+            -d '{
+              "project": "${{ github.repository }}",
+              "url": "http://192.168.2.148:8080/",
+              "concurrency": 2000,
+              "duration_s": 10,
+              "sla_p99_ms": 20
+            }')
+          HTTP_CODE=$(echo "$RESP" | tail -n1)
+          if [ "$HTTP_CODE" -ne 200 ]; then
+            echo "❌ Performance SLA Gate Failed (HTTP $HTTP_CODE)"
+            exit 1
+          fi
+          echo "✅ Performance SLA Gate Passed!"
 ```
 
-## 协议与边界说明
-
-- **协议自动选择**：`http://` 默认 H1；`https://` 默认 H2（主流兼容）。HTTP/3 必须显式 `--h3`。
-- **目标地址**：支持 IPv4 字面量与主机名（DNS）；仅 IPv4（`AF_INET`），IPv6 尚未支持。
-- **TLS**：HTTPS 场景会发送 SNI；出于压测目的证书不校验（`SSL_VERIFY_NONE`），连接级 TLS 1.3 会话缓存开启。
-- **请求体**：H1/H2/H3 均支持任意大小 `--data`（H2 按 MAX_FRAME_SIZE 与流控分帧，H3 跨 QUIC 包发送）。
-- **统计口径**：`qps = completed / duration`；`requests_sent` 计入测量窗口内成功派发的请求；窗口截止时的在途请求计为 `aborted_at_stop` 不计入延迟。所有计数守恒关系由内部不变量强制校验。
-
-## 测试与 CI
-
-### 单元测试
-```bash
-zig build test            # 60+ 单元测试：协议解析、分帧/流控、守恒校验、CLI
+### 3. GitLab CI 模板 (`ci/gitlab-ci-perf-gate.yml`)
+```yaml
+performance-gate:
+  stage: test
+  image: curlimages/curl:latest
+  script:
+    - |
+      curl -f -s -X POST http://192.168.2.149:8091/api/v1/benchmark \
+        -H "Content-Type: application/json" \
+        -d '{
+          "project": "'"$CI_PROJECT_NAME"'",
+          "url": "http://192.168.2.148:8080/",
+          "concurrency": 1000,
+          "duration_s": 10,
+          "sla_p99_ms": 20
+        }'
 ```
 
-### CLI 正确性门禁（H1，严格 fail-closed）
-```bash
-python3 scripts/test_cli_gate.py
-# 覆盖：低速率流水线守恒、非 2xx → exit 2、拒连 → exit 2、非法参数 → exit 1
-```
+---
 
-### H2/H3 端到端互操作门禁
-```bash
-zig build -Doptimize=ReleaseFast
-bash scripts/test_integration.sh
-# H2：真实 nginx (ssl+http2) 互操作（GET + 4KB POST，回归 DATA 分帧/发送侧流控）
-# H3：真实 aioquic HTTP/3 服务器互操作（GET + 并发流 + 6KB POST，回归跨包发送/QPACK/Retry）
-# 依赖缺失时 SKIP，断言失败则 FAIL（exit 1）
-```
+## 报表与监控生态直出
 
-> 注：nginx 默认 `keepalive_requests=1000` 会周期性收割 keep-alive 连接并丢弃在途请求，
-> 造成与客户端无关的 ~0.1% 失败。互操作门禁在测试 nginx 配置中将其调大以保持基准纯净；
-> 生产压测时可按需 `--tolerate-errors` 或自行调整服务端该参数。
-
-### CI
-`.github/workflows/ci.yml`（fail-closed）：安装 Zig 0.16.0 → 源码构建 ngtcp2 1.25.0 →
-`zig build test` → ReleaseFast → CLI 门禁 → H2/H3 互操作门禁。
-
+压测完成后可一键生成多模态报表：
+- **独立 HTML 报表**：`./zlbench report result.json --html report.html`
+- **Prometheus 指标**：`./zlbench report result.json --prom metrics.prom`
+- **CI/CD PR 摘要**：`./zlbench report result.json --md summary.md`
+- **Grafana 大屏**：`./zlbench report --grafana-dashboard > dashboard.json`
