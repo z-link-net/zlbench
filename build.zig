@@ -40,6 +40,11 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const ngtcp2 = ngtcp2Config(b);
 
+    // 版本单一来源：优先 -Dversion，否则默认 0.5.0（与 build.zig.zon 对齐）
+    const version = b.option([]const u8, "version", "zlbench display version (default: 0.5.0)") orelse "0.5.0";
+    const build_opts = b.addOptions();
+    build_opts.addOption([]const u8, "version", version);
+
     // 依赖 zlcore (posix backend, 不需要 AF_XDP/zlstack 驱动，压机标准 Linux 协议栈)
     const Backend = enum { posix, zlstack };
     const zlcore_dep = b.dependency("zlcore", .{
@@ -64,6 +69,7 @@ pub fn build(b: *std.Build) void {
 
     bench_mod.addImport("zlcore", zlcore_dep.module("zlcore"));
     bench_mod.addImport("zlquic", zlquic_dep.module("zlquic"));
+    bench_mod.addImport("build_options", build_opts.createModule());
 
     // 链接 OpenSSL 动态库 (目标机标准自带 libssl.so.3 / libcrypto.so.3)
     bench_mod.linkSystemLibrary("ssl", .{});
@@ -87,6 +93,7 @@ pub fn build(b: *std.Build) void {
     });
     tests_mod.addImport("zlcore", zlcore_dep.module("zlcore"));
     tests_mod.addImport("zlquic", zlquic_dep.module("zlquic"));
+    tests_mod.addImport("build_options", build_opts.createModule());
     tests_mod.linkSystemLibrary("ssl", .{});
     tests_mod.linkSystemLibrary("crypto", .{});
 

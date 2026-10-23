@@ -18,12 +18,32 @@ pub const adaptive = @import("scenarios/adaptive.zig");
 pub const webui = @import("webui/webui.zig");
 pub const agent_mod = @import("agent/agent.zig");
 pub const agent_cluster = @import("orchestrator/agent_cluster.zig");
+const build_options = @import("build_options");
+const ZLBENCH_VERSION = build_options.version;
 pub const template = @import("scenarios/template.zig");
 pub const transaction = @import("scenarios/transaction.zig");
 const posix_c = @cImport({
     @cInclude("fcntl.h");
     @cInclude("unistd.h");
 });
+
+/// 场景入口统一的目标地址双栈解析：
+/// 尊重 --prefer-ipv6，不再强制回落 IPv4；结果写回 config（owned 生命周期由 config.deinit 管理）
+fn resolveTargetDual(allocator: std.mem.Allocator, config: *cli.Config) !void {
+    if (config.url.host.len == 0) return;
+    const res = cli.resolveHostDual(allocator, config.url.host, config.prefer_ipv6) catch |err| {
+        if (err == error.DnsResolutionFailed) {
+            std.debug.print("Error: cannot resolve target host '{s}'\n", .{config.url.host});
+            std.process.exit(1);
+        }
+        return err;
+    };
+    // 释放 parseArgs 阶段可能留下的旧 owned 字符串，避免泄漏
+    if (config.target_ip_owned) |old| allocator.free(old);
+    config.target_ip = res.ip;
+    config.target_ip_owned = res.ip;
+    config.is_ipv6 = res.family == .ipv6;
+}
 
 pub fn main(init: std.process.Init.Minimal) !void {
     const allocator = std.heap.c_allocator;
@@ -42,7 +62,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     switch (config.subcommand) {
         .help => return,
         .version => {
-            std.debug.print("zlbench v0.3.0 (Zig 0.16.0) [IPv6/WS/gRPC/Agent-Ready]\n", .{});
+            std.debug.print("zlbench v{s}\n", .{ZLBENCH_VERSION});
             return;
         },
         .init => {
@@ -189,19 +209,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             return;
         },
         .adaptive => {
-            var target_ip_owned: ?[]u8 = null;
-            defer if (target_ip_owned) |ip| allocator.free(ip);
-            if (config.url.host.len > 0) {
-                const resolved = cli.resolveHostIpv4(allocator, config.url.host) catch |err| {
-                    if (err == error.DnsResolutionFailed) {
-                        std.debug.print("Error: cannot resolve target host '{s}'\n", .{config.url.host});
-                        std.process.exit(1);
-                    }
-                    return err;
-                };
-                config.target_ip = resolved;
-                if (resolved.ptr != config.url.host.ptr) target_ip_owned = @constCast(resolved);
-            }
+            try resolveTargetDual(allocator, &config);
 
             var zl_cfg = try config_mod.ZlbenchConfig.loadDefaultOrFile(allocator, config.config_file);
             defer zl_cfg.deinit();
@@ -221,23 +229,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
         },
         .agent => {
             const port = config.agent_port;
-            try agent_mod.startAgentDaemon(port);
+            try agent_mod.startAgentDaemon(allocator, port);
             return;
         },
         .ladder => {
-            var target_ip_owned: ?[]u8 = null;
-            defer if (target_ip_owned) |ip| allocator.free(ip);
-            if (config.url.host.len > 0) {
-                const resolved = cli.resolveHostIpv4(allocator, config.url.host) catch |err| {
-                    if (err == error.DnsResolutionFailed) {
-                        std.debug.print("Error: cannot resolve target host '{s}'\n", .{config.url.host});
-                        std.process.exit(1);
-                    }
-                    return err;
-                };
-                config.target_ip = resolved;
-                if (resolved.ptr != config.url.host.ptr) target_ip_owned = @constCast(resolved);
-            }
+            try resolveTargetDual(allocator, &config);
 
             var zl_cfg = try config_mod.ZlbenchConfig.loadDefaultOrFile(allocator, config.config_file);
             defer zl_cfg.deinit();
@@ -252,19 +248,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             return;
         },
         .soak => {
-            var target_ip_owned: ?[]u8 = null;
-            defer if (target_ip_owned) |ip| allocator.free(ip);
-            if (config.url.host.len > 0) {
-                const resolved = cli.resolveHostIpv4(allocator, config.url.host) catch |err| {
-                    if (err == error.DnsResolutionFailed) {
-                        std.debug.print("Error: cannot resolve target host '{s}'\n", .{config.url.host});
-                        std.process.exit(1);
-                    }
-                    return err;
-                };
-                config.target_ip = resolved;
-                if (resolved.ptr != config.url.host.ptr) target_ip_owned = @constCast(resolved);
-            }
+            try resolveTargetDual(allocator, &config);
 
             var zl_cfg = try config_mod.ZlbenchConfig.loadDefaultOrFile(allocator, config.config_file);
             defer zl_cfg.deinit();
@@ -279,27 +263,18 @@ pub fn main(init: std.process.Init.Minimal) !void {
             return;
         },
         .run => {
-            var target_ip_owned: ?[]u8 = null;
-            defer if (target_ip_owned) |ip| allocator.free(ip);
-            if (config.url.host.len > 0) {
-                const resolved = cli.resolveHostIpv4(allocator, config.url.host) catch |err| {
-                    if (err == error.DnsResolutionFailed) {
-                        std.debug.print("Error: cannot resolve target host '{s}'\n", .{config.url.host});
-                        std.process.exit(1);
-                    }
-                    return err;
-                };
-                config.target_ip = resolved;
-                if (resolved.ptr != config.url.host.ptr) target_ip_owned = @constCast(resolved);
-            }
+            try resolveTargetDual(allocator, &config);
 
+            if (config.url.is_tls and !config.verify_tls and config.proto != .h3) {
+                std.debug.print("warning: TLS certificate verification is DISABLED (SSL_VERIFY_NONE). " ++ "pass --verify-tls to enforce chain + hostname checks.\n", .{});
+            }
             var effective_config = config;
             effective_config.threads = @min(config.threads, config.connections);
             if (effective_config.threads == 0) effective_config.threads = 1;
 
             if (!config.json_output) {
                 std.debug.print("===================================================================\n", .{});
-                std.debug.print("zlbench v0.3.0 - High-Performance Protocol Benchmark (Zig 0.16.0) {s}\n", .{if (config.distributed) "[Distributed Mode]" else ""});
+                std.debug.print("zlbench v{s} - High-Performance Protocol Benchmark {s}\n", .{ ZLBENCH_VERSION, if (config.distributed) "[Distributed Mode]" else "" });
                 std.debug.print("===================================================================\n", .{});
                 std.debug.print("Target:         {s}://{s}:{d}{s}\n", .{
                     config.url.scheme,
@@ -358,19 +333,23 @@ fn handleJsonReportConversion(allocator: std.mem.Allocator, input_path: []const 
     }
     defer _ = posix_c.close(fd);
 
-    var file_buf: [128 * 1024]u8 = undefined;
-    var total_read: usize = 0;
-    while (total_read < file_buf.len) {
-        const n = posix_c.read(fd, file_buf[total_read..].ptr, file_buf.len - total_read);
+    // 动态读取：不再受 128KB 固定缓冲限制（大 JSON 报告转换不再被截断）
+    var file_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer file_buf.deinit(allocator);
+    const chunk = allocator.alloc(u8, 65536) catch std.process.exit(1);
+    defer allocator.free(chunk);
+    while (true) {
+        const n = posix_c.read(fd, chunk.ptr, chunk.len);
         if (n <= 0) break;
-        total_read += @intCast(n);
+        file_buf.appendSlice(allocator, chunk[0..@intCast(n)]) catch std.process.exit(1);
     }
+    const total_read = file_buf.items.len;
     if (total_read == 0) {
         std.debug.print("Error: input file '{s}' is empty\n", .{input_path});
         std.process.exit(1);
     }
 
-    const json_content = file_buf[0..total_read];
+    const json_content = file_buf.items;
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_content, .{}) catch |err| {
         std.debug.print("Error: invalid JSON in '{s}': {}\n", .{ input_path, err });
         std.process.exit(1);

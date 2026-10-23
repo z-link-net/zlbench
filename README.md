@@ -1,6 +1,8 @@
 # ZLBench: 商业级全协议原生高并发压测与自动化质量门禁平台
 
-`zlbench` 是纯 **Zig 0.16** 原生开发的高性能商业级全协议压测与容量质量门禁引擎。**彻底剔除所有外部 Python 与 Shell 脚本依赖**，以单个独立编译、零依赖的高性能二进制，提供对标并超越 `wrk`（HTTP/1.1）、`h2load`（HTTP/2）、`aioquic`（HTTP/3/QUIC）的极速压测能力，并内建分布式集群调度、自适应闭环拐点探测、现代可视化大屏与面向外部项目 CI/CD 流程的自动化门禁 REST API。
+`zlbench` 是纯 **Zig 0.16** 原生开发的高性能商业级全协议压测与容量质量门禁引擎。**彻底剔除所有外部 Python 与 Shell 脚本依赖**，以单个独立编译、零依赖的高性能二进制，提供对标 `wrk`（HTTP/1.1）与 `h2load`（HTTP/2）的极速压测能力，并内建分布式集群调度、自适应闭环拐点探测、现代可视化大屏与面向外部项目 CI/CD 流程的自动化门禁 REST API。
+
+> **口径说明**：`zlbench` **运行时二进制零外部脚本依赖**；仓库另在 `scripts/` 下提供纯测试用途的 CI 门禁（`test_cli_gate.py`、`test_integration.sh`），以及 `ci/` 下的跨项目流水线集成模板，这些**不参与产品运行时**。
 
 ---
 
@@ -13,7 +15,7 @@ zlbench/
 ├── build.zig.zon                      # Zig 依赖声明 (zlcore, zlquic)
 ├── zlbench.toml                       # 统一声明式压测配置
 ├── zlbench.toml.example               # 配置模板
-├── zlbench -> zig-out/bin/zlbench     # 原生二进制快捷入口 (3.1 MB 极速二进制)
+├── zlbench -> zig-out/bin/zlbench     # 原生二进制快捷入口 (单文件自包含可执行)
 │
 ├── src/                               # 纯 Zig 原生平台代码库 (零外部脚本/零 Python)
 │   ├── main.zig                       # 命令行主入口
@@ -64,6 +66,11 @@ zlbench/
 │       ├── webui.zig                  # POSIX 非阻塞 HTTP 服务器与 REST API
 │       └── static.zig                 # 嵌入式暗黑玻璃拟态 SPA
 │
+├── scripts/                           # 纯测试用途 CI 门禁（不参与产品运行时）
+│   ├── test_cli_gate.py               # CLI/JSON 正确性 fail-closed 门禁（本地回环 fixture）
+│   ├── test_integration.sh            # HTTP/2 端到端硬性门禁 (nginx TLS) + HTTP/3 best-effort 诊断
+│   └── h3_server.py                   # 集成门禁专用的最小 aioquic HTTP/3 origin
+│
 ├── ci/                                # 跨项目 CI/CD 自动化流水线集成
 │   ├── curl_perf_gate.sh              # 便携式门禁脚本 (Fail-Closed)
 │   ├── github-action-perf-gate.yml    # GitHub Actions 自动化门禁模板
@@ -84,15 +91,15 @@ zlbench/
 
 | 能力维度 | 特性与设计 | 优势说明 |
 |:---|:---|:---|
-| **纯 Native 架构** | 100% 纯 Zig 0.16 零分配事件驱动模型 | 单二进制 3.1MB，无 Python 环境要求、无 wrk/h2load 依赖、无外部 Shell 胶水 |
-| **全协议栈原生支持** | HTTP/1.1、HTTP/2、HTTP/3 (QUIC)、**WebSocket (RFC 6455)**、**gRPC / Protobuf** | 原生零拷贝帧编解码与多路复用，超 wrk +25.3% 吞吐 |
+| **纯 Native 架构** | 100% 纯 Zig 0.16 零分配事件驱动模型 | 单文件自包含可执行（静态链接 OpenSSL），运行期无 Python 环境要求、无 wrk/h2load 依赖、无外部 Shell 胶水 |
+| **全协议栈原生支持** | HTTP/1.1、HTTP/2、HTTP/3 (QUIC)、**WebSocket (RFC 6455)**、**gRPC (真实 HTTP/2 帧层 + 5 字节 Envelope + Protobuf)** | 原生零拷贝帧编解码与多路复用；H1/H2 端到端已由 nginx 集成门禁验证。**HTTP/3 采用手写 QPACK（静态表）客户端，端到端能力以单元/帧层测试覆盖为准，与部分严格服务器（如 aioquic）的互通仍在收敛，见「已知限制」** |
 | **IPv4 / IPv6 原生双栈** | `address.zig` 支持 `[::1]` 语法、`AF_INET6` 原生套接字、DNS 双栈解析 | 支持 `-6`/`--ipv6` 或 `-4`/`--ipv4` 强制协议栈偏好 |
 | **有状态会话事务链** | 动态模板引擎（UUID v4、递增计数器、毫秒时间戳）+ 上下文变量提取 | 支持多步事务链（登录 $\to$ 提取 Token $\to$ 加购 $\to$ 结算）高保真业务仿真 |
 | **超大规模 Agent 模式** | `agent.zig` 轻量 Daemon Agent + T0 纳秒发射屏障对齐 | 彻底消除跨网络 SSH 启动抖动，支持 500+ 发压机分布式毫秒级微秒级齐发 |
 | **自适应拐点探测** | `adaptive` 闭环引擎，AIMD 加压逼近 Knee-Point 与 70% 安全容量 | SLA 悬崖毫秒级主动熔断保护，杜绝打崩被测生产集群 |
 | **商业级报表生态** | 原生内嵌暗色玻璃拟态 HTML 报表、OpenMetrics、Grafana JSON、Markdown | **零网络/零 CDN 依赖**，内嵌原生交互式 SVG 延迟 CDF 曲线 |
 | **WebUI 实时大屏** | 单二进制直接内置 HTTP 服务与 60FPS Canvas 实时波形 | 支持在线下发压测、终止、指标监控与实时日志追溯 |
-| **CI/CD 自动化门禁** | 同步阻塞 API (`POST /api/v1/benchmark`) 与异步作业队列 (`/api/v1/jobs`) | SLA 达标返回 200，SLA 违规返回 412 (Fail-Closed，阻断 PR 构建) |
+| **CI/CD 自动化门禁** | 同步阻塞 API (`POST /api/v1/benchmark`) 与异步作业队列 (`/api/v1/jobs`) | SLA 达标返回 200，SLA 违规返回 412 (Fail-Closed，阻断 PR 构建)。设置 `ZLBENCH_API_TOKEN` 后所有 `POST /api/*` 需 `Authorization: Bearer <token>`；未设置则启动显著告警且 API 完全开放（仅限可信内网） |
 
 ---
 
@@ -106,7 +113,7 @@ zig build
 # 高性能发布构建 (极力推荐)
 zig build -Doptimize=ReleaseFast
 
-# 验证测试 (63/63 全量测试)
+# 验证测试 (81/81 全量单元/集成测试)
 zig build test
 ```
 
@@ -199,6 +206,29 @@ performance-gate:
           "sla_p99_ms": 20
         }'
 ```
+
+---
+
+## 安全姿态与已知限制
+
+诚实标注当前实现边界，避免能力被误读：
+
+- **TLS 证书校验（默认关闭，opt-in）**：压测常针对自签名测试端点，默认 `SSL_VERIFY_NONE`。
+  对 `https`/`wss`/`grpcs` 目标传入 `--verify-tls` 即启用**证书链校验 + 系统根证书 + 主机名匹配**；
+  未启用时运行前会打印明确告警。
+- **CI/CD REST API 鉴权**：设置环境变量 `ZLBENCH_API_TOKEN` 后，所有写操作端点要求
+  `Authorization: Bearer <token>`（或 `X-API-Token`）精确匹配；未配置令牌时 API 无鉴权，
+  仅应在可信内网/本地运行（启动横幅会告警）。
+- **分布式编排命令注入防护**：`cluster` _ssh/scp_ 下发前对目标 URL 做白名单校验
+  (`isSafeUrlForShell`)，拒绝含 shell 元字符的输入，fail-closed 阻断注入。
+- **IPv6 双栈**：全引擎（H1/H2/H3/WebSocket/gRPC + capacity/chaos）已统一
+  `sockaddr_storage` + 真实 `socklen_t`，支持 `[::1]` 字面量与 DNS 双栈解析、`-6`/`-4` 偏好。
+- **已知限制（HTTP/3 互通）**：HTTP/3 客户端使用手写 QPACK（仅静态表，无动态表更新）。
+  QUIC + TLS 握手与请求/响应帧路径经端到端联通测试；但与严格遵循 RFC 的第三方 H3 服务器
+  （如 aioquic）在 HEADERS 字段编码上尚未完成全面互通验证，集成门禁中 H3 作为**非阻断诊断**
+  呈现，H3 正确性以单元/帧层测试覆盖为准。
+- **分布式加权聚合口径**：多 Agent 指标聚合为各节点窗口内 QPS/分位数的加权合并，
+  为近似估计（非全局精确重算），已在 `cluster.zig` 源码注释明示。
 
 ---
 

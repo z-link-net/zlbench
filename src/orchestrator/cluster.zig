@@ -30,6 +30,22 @@ pub const NodeResult = struct {
     error_msg: ?[]const u8 = null,
 };
 
+/// URL 字符白名单校验（fail-closed）：只允许 URL 安全字符，杜绝 shell 元字符
+/// （单引号可逃逸 '{s}' 包裹、$ ` ; | & 等）注入远端命令。
+pub fn isSafeUrlForShell(s: []const u8) bool {
+    if (s.len == 0 or s.len > 2048) return false;
+    for (s) |ch| {
+        const ok = (ch >= 'a' and ch <= 'z') or
+            (ch >= 'A' and ch <= 'Z') or
+            (ch >= '0' and ch <= '9') or
+            ch == ':' or ch == '/' or ch == '.' or ch == '-' or ch == '_' or
+            ch == '?' or ch == '#' or ch == '[' or ch == ']' or ch == '@' or
+            ch == '%' or ch == '=' or ch == '&' or ch == '+' or ch == '~' or ch == ',';
+        if (!ok) return false;
+    }
+    return true;
+}
+
 /// 通过 SSH 执行远端命令并收集 stdout/stderr
 pub fn execSsh(
     allocator: std.mem.Allocator,
@@ -248,6 +264,12 @@ const WorkerCtx = struct {
             .success = false,
         };
 
+        // fail-closed：URL 含 shell 元字符时拒绝远程执行，防止命令注入
+        if (!isSafeUrlForShell(self.base_cli_cfg.raw_url)) {
+            self.result.error_msg = "unsafe url rejected (shell metachar)";
+            return;
+        }
+
         var cmd_buf: [1024]u8 = undefined;
         const proto_str = @tagName(self.base_cli_cfg.proto);
         const assigned_threads = @max(1, @min(self.base_cli_cfg.threads, self.assigned_conns));
@@ -449,7 +471,10 @@ pub fn runDistributed(
         }
     }
 
-    // 将加权百分位延迟按统计权重注入 agg.latency 桶，保证 percentile() 与 SLA 门禁计算精准
+    // 注意（诚实标注）：分布式聚合仅有各节点的 p50/p90/p99/max 摘要，无法还原
+    // 完整延迟分布。下面按连接数加权"拼桶"只是近似——加权分位数不等于全局真实分位数
+    // （各节点分布形态/尾部差异大时误差显著）。跨异构节点的全局精确百分位需要
+    // t-digest/DDSketch 类可合并摘要，本实现不做伪精确承诺。
     const p50_ns = @as(u64, @intFromFloat(weighted_p50 * 1_000_000.0));
     const p90_ns = @as(u64, @intFromFloat(weighted_p90 * 1_000_000.0));
     const p99_ns = @as(u64, @intFromFloat(weighted_p99 * 1_000_000.0));

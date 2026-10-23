@@ -3,6 +3,7 @@ const ws_frame = @import("../proto/websocket_frame.zig");
 const metrics_mod = @import("../stats/metrics.zig");
 const time = @import("../stats/time.zig");
 const cli = @import("../cli.zig");
+const address = @import("../proto/address.zig");
 
 pub const c = @cImport({
     @cInclude("sys/socket.h");
@@ -59,6 +60,16 @@ pub fn runWebSocketEngine(
     if (is_tls) {
         ssl_ctx = c.SSL_CTX_new(c.TLS_client_method());
         if (ssl_ctx == null) return error.SslInitFailed;
+        // M1: --verify-tls 时启用证书链 + 主机名校验，默认不校验以保持自签名兼容
+        if (cfg.verify_tls) {
+            _ = c.SSL_CTX_set_verify(ssl_ctx.?, c.SSL_VERIFY_PEER, null);
+            _ = c.SSL_CTX_set_default_verify_paths(ssl_ctx.?);
+            if (c.SSL_CTX_get0_param(ssl_ctx.?)) |param| {
+                _ = c.X509_VERIFY_PARAM_set1_host(param, cfg.url.host.ptr, cfg.url.host.len);
+            }
+        } else {
+            c.SSL_CTX_set_verify(ssl_ctx.?, c.SSL_VERIFY_NONE, null);
+        }
     }
     defer {
         if (ssl_ctx) |ctx| c.SSL_CTX_free(ctx);
@@ -129,7 +140,12 @@ fn startWsConnect(
     epoll_fd: c_int,
     idx: u64,
 ) !void {
-    const sock_fd = c.socket(if (cfg.url.is_ipv6) c.AF_INET6 else c.AF_INET, c.SOCK_STREAM | c.SOCK_NONBLOCK, 0);
+    // 双栈解析目标地址（fail-closed：解析失败即报错，杜绝旧实现 memcpy 越界 panic 与
+    // "AF_INET6 套接字填 sockaddr_in" 的族/结构不一致错误）
+    const tip = if (cfg.target_ip.len > 0) cfg.target_ip else cfg.url.host;
+    const parsed = address.parseIpLiteral(tip, cfg.url.port) orelse return error.InvalidTargetIp;
+
+    const sock_fd = c.socket(parsed.sa.ss_family, c.SOCK_STREAM | c.SOCK_NONBLOCK, 0);
     if (sock_fd < 0) return error.SocketCreationFailed;
     conn.fd = sock_fd;
     conn.state = .CONNECTING;
@@ -138,33 +154,28 @@ fn startWsConnect(
     const one: c_int = 1;
     _ = c.setsockopt(sock_fd, c.IPPROTO_TCP, c.TCP_NODELAY, &one, @sizeOf(c_int));
 
-    // 绑定可选本地源 IP
+    // 绑定可选本地源 IP（地址族必须与目标一致，否则跳过绑定而不是绑错族）
     if (cfg.bind_ip) |bip| {
-        var baddr: c.sockaddr_in = std.mem.zeroes(c.sockaddr_in);
-        baddr.sin_family = c.AF_INET;
-        var bip_buf: [64]u8 = undefined;
-        @memcpy(bip_buf[0..bip.len], bip);
-        bip_buf[bip.len] = 0;
-        _ = c.inet_pton(c.AF_INET, &bip_buf, &baddr.sin_addr);
-        _ = c.bind(sock_fd, @ptrCast(&baddr), @sizeOf(c.sockaddr_in));
+        if (address.parseBindLiteral(bip)) |b| {
+            if (b.sa.ss_family == parsed.sa.ss_family) {
+                _ = c.bind(sock_fd, @ptrCast(&b.sa), b.len);
+            }
+        }
     }
 
-    // 连接服务端地址
-    var target_addr: c.sockaddr_in = std.mem.zeroes(c.sockaddr_in);
-    target_addr.sin_family = c.AF_INET;
-    target_addr.sin_port = std.mem.nativeToBig(u16, cfg.url.port);
-    var ip_buf: [64]u8 = undefined;
-    const tip = if (cfg.target_ip.len > 0) cfg.target_ip else cfg.url.host;
-    @memcpy(ip_buf[0..tip.len], tip);
-    ip_buf[tip.len] = 0;
-    _ = c.inet_pton(c.AF_INET, &ip_buf, &target_addr.sin_addr);
-
-    _ = c.connect(sock_fd, @ptrCast(&target_addr), @sizeOf(c.sockaddr_in));
+    _ = c.connect(sock_fd, @ptrCast(&parsed.sa), parsed.len);
 
     if (is_tls) {
         conn.ssl = c.SSL_new(ssl_ctx.?);
         _ = c.SSL_set_fd(conn.ssl.?, sock_fd);
-        _ = c.SSL_set_tlsext_host_name(conn.ssl.?, &ip_buf);
+        // SNI：带长度守卫拷贝主机名，过长直接省略（旧实现对 64B 栈缓冲无校验 memcpy，可 panic）
+        var sni_buf: [256]u8 = undefined;
+        const sni_host = cfg.url.host;
+        if (sni_host.len > 0 and sni_host.len < sni_buf.len) {
+            @memcpy(sni_buf[0..sni_host.len], sni_host);
+            sni_buf[sni_host.len] = 0;
+            _ = c.SSL_set_tlsext_host_name(conn.ssl.?, &sni_buf);
+        }
     }
 
     var ev = c.epoll_event{

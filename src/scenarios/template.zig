@@ -104,7 +104,13 @@ pub fn interpolateTemplate(ctx: *VariableContext, template: []const u8, out: []u
                         if (out_idx + val.len > out.len) return error.BufferOverflow;
                         @memcpy(out[out_idx .. out_idx + val.len], val);
                         out_idx += val.len;
+                    } else {
+                        // fail-closed：未定义变量不再静默产出空串，显式暴露配置错误
+                        return error.UndefinedTemplateVariable;
                     }
+                } else {
+                    // fail-closed：未知占位符表达式不再被吞掉，显式报错
+                    return error.UnknownTemplateExpression;
                 }
                 i = end_tag;
                 continue;

@@ -2,6 +2,23 @@ const std = @import("std");
 const report_mod = @import("report.zig");
 const metrics_mod = @import("../stats/metrics.zig");
 
+/// HTML 实体转义（防注入/XSS）：title/target_url 等均为用户可控输入
+fn escHtml(a: std.mem.Allocator, src: []const u8) ![]const u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    for (src) |ch| {
+        const rep_: ?[]const u8 = switch (ch) {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
+            '\'' => "&#39;",
+            else => null,
+        };
+        if (rep_) |r| try out.appendSlice(a, r) else try out.append(a, ch);
+    }
+    return out.toOwnedSlice(a);
+}
+
 pub fn writeRunHtml(writer: anytype, meta: report_mod.ReportMetadata, agg: *const metrics_mod.AggregatedMetrics) !void {
     const min_ms = if (agg.requests_completed > 0) @as(f64, @floatFromInt(agg.latency.min_ns)) / 1_000_000.0 else 0.0;
     const p50_ms = if (agg.requests_completed > 0) @as(f64, @floatFromInt(agg.latency.percentile(50.0))) / 1_000_000.0 else 0.0;
@@ -12,6 +29,12 @@ pub fn writeRunHtml(writer: anytype, meta: report_mod.ReportMetadata, agg: *cons
     const p999_ms = if (agg.requests_completed > 0) @as(f64, @floatFromInt(agg.latency.percentile(99.9))) / 1_000_000.0 else 0.0;
     const max_ms = if (agg.requests_completed > 0) @as(f64, @floatFromInt(agg.latency.max_ns)) / 1_000_000.0 else 0.0;
     const mean_ms = if (agg.requests_completed > 0) @as(f64, @floatFromInt(agg.latency.meanNs())) / 1_000_000.0 else 0.0;
+
+    const a = std.heap.c_allocator;
+    const title_h = try escHtml(a, meta.title);
+    defer a.free(title_h);
+    const url_h = try escHtml(a, meta.target_url);
+    defer a.free(url_h);
 
     const total_reqs = agg.requests_completed + agg.requests_failed;
     const success_rate_pct = if (total_reqs > 0)
@@ -208,11 +231,11 @@ pub fn writeRunHtml(writer: anytype, meta: report_mod.ReportMetadata, agg: *cons
         \\  </div>
         \\
     , .{
-        meta.title,
-        meta.target_url,
-        meta.title,
-        meta.target_url,
-        meta.proto,
+        title_h,
+        url_h,
+        title_h,
+        url_h,
+        try escHtml(a, meta.proto),
         agg.concurrency,
         agg.duration_s,
         if (meta.sla_pass) "badge-pass" else "badge-fail",
@@ -375,6 +398,9 @@ pub fn writeRunHtml(writer: anytype, meta: report_mod.ReportMetadata, agg: *cons
 }
 
 pub fn writeLadderHtml(writer: anytype, meta: report_mod.ReportMetadata, steps: []const report_mod.LadderStepData) !void {
+    const la = std.heap.c_allocator;
+    const lurl_h = try escHtml(la, meta.target_url);
+    defer la.free(lurl_h);
     var max_qps: f64 = 1.0;
     var max_p99: f64 = 1.0;
     for (steps) |s| {
@@ -493,7 +519,7 @@ pub fn writeLadderHtml(writer: anytype, meta: report_mod.ReportMetadata, steps: 
         \\      <tbody>
         \\
     , .{
-        meta.target_url,
+        lurl_h,
         if (meta.sla_pass) "badge-pass" else "badge-fail",
         if (meta.sla_pass) "OVERALL PASS" else "OVERALL FAIL",
     });

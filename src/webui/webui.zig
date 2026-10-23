@@ -15,6 +15,7 @@ const c = @cImport({
     @cInclude("arpa/inet.h");
     @cInclude("fcntl.h");
     @cInclude("unistd.h");
+    @cInclude("stdlib.h");
 });
 
 pub const SpinLock = struct {
@@ -107,6 +108,41 @@ pub const WebUiState = struct {
 
 pub var global_ui_state = WebUiState{};
 
+/// CI/CD API 鉴权令牌（来自环境变量 ZLBENCH_API_TOKEN）。
+/// 为空表示未启用鉴权 —— 启动时会显著告警，REST API 完全开放，仅限可信内网/本地开发。
+var g_api_token: []const u8 = "";
+
+fn loadApiToken() []const u8 {
+    // libc getenv：进程环境字符串，生命周期与进程一致，无需复制
+    const raw = c.getenv("ZLBENCH_API_TOKEN") orelse return "";
+    return std.mem.span(raw);
+}
+
+/// 从 HTTP 请求中提取指定头部值（大小写不敏感）
+fn httpHeader(req: []const u8, name: []const u8) ?[]const u8 {
+    const header_end = std.mem.indexOf(u8, req, "\r\n\r\n") orelse req.len;
+    var it = std.mem.splitScalar(u8, req[0..header_end], '\n');
+    _ = it.next(); // 跳过 request line
+    while (it.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, "\r");
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const key = std.mem.trim(u8, line[0..colon], " ");
+        const val = std.mem.trim(u8, line[colon + 1 ..], " ");
+        if (std.ascii.eqlIgnoreCase(key, name)) return val;
+    }
+    return null;
+}
+
+/// 鉴权判定：未配置 token 时放行（启动已告警）；配置后要求
+/// Authorization: Bearer <token> 或 X-API-Token: <token> 精确匹配
+fn authorized(req: []const u8) bool {
+    if (g_api_token.len == 0) return true;
+    const raw = httpHeader(req, "authorization") orelse httpHeader(req, "x-api-token") orelse return false;
+    var tok = raw;
+    if (std.ascii.startsWithIgnoreCase(raw, "Bearer ")) tok = raw[7..];
+    return std.mem.eql(u8, std.mem.trim(u8, tok, " "), g_api_token);
+}
+
 pub fn startServer(allocator: std.mem.Allocator, host: []const u8, port: u16, zl_cfg: config_mod.ZlbenchConfig) !void {
     _ = zl_cfg;
     const sock_fd = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
@@ -142,6 +178,12 @@ pub fn startServer(allocator: std.mem.Allocator, host: []const u8, port: u16, zl
     std.debug.print("CI/CD REST API:     POST http://{s}:{d}/api/v1/benchmark (Blocking CI)\n", .{ if (std.mem.eql(u8, host, "0.0.0.0")) "127.0.0.1" else host, port });
     std.debug.print("Job Queue API:      POST http://{s}:{d}/api/v1/jobs, GET /api/v1/jobs\n", .{ if (std.mem.eql(u8, host, "0.0.0.0")) "127.0.0.1" else host, port });
     std.debug.print("Status:             Online & Listening for CI/CD invocations\n", .{});
+    g_api_token = loadApiToken();
+    if (g_api_token.len == 0) {
+        std.debug.print("Security:           [WARNING] ZLBENCH_API_TOKEN 未设置 —— CI/CD REST API 无鉴权，" ++ "仅可在可信内网运行！\n", .{});
+    } else {
+        std.debug.print("Security:           Bearer token auth ENABLED (POST /api/* requires Authorization header)\n", .{});
+    }
     std.debug.print("===================================================================\n", .{});
 
     var client_addr: c.sockaddr_in = undefined;
@@ -161,7 +203,11 @@ pub fn startServer(allocator: std.mem.Allocator, host: []const u8, port: u16, zl
 }
 
 fn handleClient(allocator: std.mem.Allocator, fd: c_int) !void {
-    defer _ = c.close(fd);
+    // owns_fd：阻塞式 CI API 会把 fd 所有权转移给工作线程，转移后置 false 避免本帧提前关闭
+    var owns_fd = true;
+    defer if (owns_fd) {
+        _ = c.close(fd);
+    };
 
     var req_buf: [8192]u8 = undefined;
     const n = c.recv(fd, &req_buf, req_buf.len - 1, 0);
@@ -197,9 +243,22 @@ fn handleClient(allocator: std.mem.Allocator, fd: c_int) !void {
             return;
         }
     } else if (std.mem.eql(u8, method, "POST")) {
+        // 所有写操作端点统一鉴权
+        if (!authorized(req)) {
+            try sendJsonResponse(fd, 401, "{\"status\":\"error\",\"message\":\"unauthorized\"}");
+            return;
+        }
         if (std.mem.startsWith(u8, raw_path, "/api/v1/benchmark") or std.mem.startsWith(u8, raw_path, "/api/benchmark")) {
             // CI/CD 核心：阻塞式同步测试出口 (SLA PASS=200, FAIL=412)
-            try handleBlockingBenchmarkApi(allocator, fd, req);
+            // 引擎在压测时长内保持运行 —— 必须移出 accept 线程，否则会阻塞所有其它请求。
+            const req_clone = try allocator.dupe(u8, req);
+            errdefer allocator.free(req_clone);
+            _ = std.Thread.spawn(.{}, runBlockingBenchmarkThread, .{ allocator, fd, req_clone }) catch {
+                allocator.free(req_clone);
+                try sendJsonResponse(fd, 500, "{\"status\":\"error\",\"message\":\"failed to spawn worker\"}");
+                return;
+            };
+            owns_fd = false; // fd 所有权移交给工作线程
             return;
         } else if (std.mem.startsWith(u8, raw_path, "/api/v1/jobs") or std.mem.startsWith(u8, raw_path, "/api/jobs")) {
             // CI/CD 核心：异步 Job 提交出口
@@ -507,8 +566,19 @@ fn handleJobDetailRoute(allocator: std.mem.Allocator, fd: c_int, path: []const u
 }
 
 /// CI/CD 核心出口：阻塞式同步测试 (SLA PASS -> HTTP 200, SLA FAIL -> HTTP 412)
-fn handleBlockingBenchmarkApi(allocator: std.mem.Allocator, fd: c_int, req: []const u8) !void {
-    const job_spec = parseJobSpecFromHttp(req);
+/// 线程入口：完整持有 fd，负责执行阻塞式压测、写回响应并关闭连接
+fn runBlockingBenchmarkThread(allocator: std.mem.Allocator, fd: c_int, req: []const u8) void {
+    defer allocator.free(req);
+    defer _ = c.close(fd);
+    serveBlockingBenchmark(allocator, fd, req) catch |err| {
+        std.debug.print("WebUI blocking api error: {any}\n", .{err});
+    };
+}
+
+fn serveBlockingBenchmark(allocator: std.mem.Allocator, fd: c_int, req: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const job_spec = parseJobSpecFromHttp(arena.allocator(), req);
 
     var raw_cfg = cli.Config{
         .connections = job_spec.concurrency,
@@ -628,7 +698,9 @@ fn handleBlockingBenchmarkApi(allocator: std.mem.Allocator, fd: c_int, req: []co
 }
 
 fn handleAsyncJobSubmit(allocator: std.mem.Allocator, fd: c_int, req: []const u8) !void {
-    const job_spec = parseJobSpecFromHttp(req);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const job_spec = parseJobSpecFromHttp(arena.allocator(), req);
 
     global_ui_state.lock.lock();
     if (global_ui_state.running) {
@@ -669,7 +741,18 @@ fn handleAsyncJobSubmit(allocator: std.mem.Allocator, fd: c_int, req: []const u8
     global_ui_state.stop_requested = false;
     global_ui_state.lock.unlock();
 
-    _ = std.Thread.spawn(.{}, runAsyncJobWorker, .{ allocator, slot, job_spec.target_url, job_spec.concurrency, job_spec.duration_s, job_spec.max_p99_ms, job_spec.min_qps, job_spec.max_error_rate }) catch {
+    // 关键修复：job_spec.target_url 指向本帧 arena/req_buf，线程稍后读取即悬垂。
+    // 必须在 spawn 前把 url 复制到长生命周期堆，由工作线程负责释放。
+    const url_owned = allocator.dupe(u8, job_spec.target_url) catch {
+        global_ui_state.lock.lock();
+        global_ui_state.running = false;
+        global_ui_state.jobs[slot].status = .FAILED;
+        global_ui_state.lock.unlock();
+        return error.OutOfMemory;
+    };
+
+    _ = std.Thread.spawn(.{}, runAsyncJobWorker, .{ allocator, slot, url_owned, job_spec.concurrency, job_spec.duration_s, job_spec.max_p99_ms, job_spec.min_qps, job_spec.max_error_rate }) catch {
+        allocator.free(url_owned);
         global_ui_state.lock.lock();
         global_ui_state.running = false;
         global_ui_state.jobs[slot].status = .FAILED;
@@ -693,6 +776,8 @@ fn handleAsyncJobSubmit(allocator: std.mem.Allocator, fd: c_int, req: []const u8
 }
 
 fn runAsyncJobWorker(allocator: std.mem.Allocator, slot: usize, url: []const u8, conns: usize, dur: f64, max_p99: f64, min_qps: f64, max_err: f64) void {
+    // url 是 handleAsyncJobSubmit 为本线程专门 dupe 的堆拷贝，线程负责释放
+    defer allocator.free(url);
     var raw_cfg = cli.Config{
         .connections = conns,
         .duration_s = dur,
@@ -754,70 +839,56 @@ const ParsedJobSpec = struct {
     max_error_rate: f64 = 0.5,
 };
 
-fn parseJobSpecFromHttp(req: []const u8) ParsedJobSpec {
+/// 从 HTTP body 提取 JSON 对象文本（容忍前后 header/换行），用于 std.json 解析
+fn extractJsonObject(body: []const u8) ?[]const u8 {
+    const start = std.mem.indexOfScalar(u8, body, '{') orelse return null;
+    const end = std.mem.lastIndexOfScalar(u8, body, '}') orelse return null;
+    if (end <= start) return null;
+    return body[start .. end + 1];
+}
+
+fn jsonStr(obj: std.json.ObjectMap, a: std.mem.Allocator, keys: []const []const u8, dflt: []const u8) []const u8 {
+    for (keys) |k| {
+        if (obj.get(k)) |v| if (v == .string and v.string.len > 0) {
+            return a.dupe(u8, v.string) catch dflt;
+        };
+    }
+    return dflt;
+}
+
+fn jsonNum(obj: std.json.ObjectMap, key: []const u8, dflt: f64) f64 {
+    const v = obj.get(key) orelse return dflt;
+    return switch (v) {
+        .integer => |n| @floatFromInt(n),
+        .float => |f| f,
+        .number_string => |s| std.fmt.parseFloat(f64, s) catch dflt,
+        else => dflt,
+    };
+}
+
+/// 基于 std.json 的稳健解析（旧实现用 indexOf 手工切分，转义/嵌套/字段顺序稍变即错位）。
+/// 字符串结果复制到 allocator（调用方用 arena 统一管理生命周期），杜绝悬垂与越界。
+fn parseJobSpecFromHttp(allocator: std.mem.Allocator, req: []const u8) ParsedJobSpec {
     var spec = ParsedJobSpec{};
     const body_idx = std.mem.indexOf(u8, req, "\r\n\r\n") orelse return spec;
     const body = req[body_idx + 4 ..];
+    const json_text = extractJsonObject(body) orelse return spec;
 
-    // 解析 project
-    if (std.mem.indexOf(u8, body, "\"project\"")) |p_idx| {
-        const sub = body[p_idx + 9 ..];
-        if (std.mem.indexOf(u8, sub, "\"")) |q1| {
-            const val_start = q1 + 1;
-            if (std.mem.indexOf(u8, sub[val_start..], "\"")) |q2| {
-                spec.project = sub[val_start .. val_start + q2];
-            }
-        }
-    }
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_text, .{}) catch return spec;
+    defer parsed.deinit();
+    if (parsed.value != .object) return spec;
+    const obj = parsed.value.object;
 
-    // 解析 target_url / url
-    if (std.mem.indexOf(u8, body, "http")) |http_idx| {
-        var url_end = http_idx;
-        while (url_end < body.len and body[url_end] != '"') : (url_end += 1) {}
-        spec.target_url = body[http_idx..url_end];
-    }
+    spec.project = jsonStr(obj, allocator, &.{"project"}, spec.project);
+    spec.target_url = jsonStr(obj, allocator, &.{ "target_url", "url" }, spec.target_url);
+    spec.scenario = jsonStr(obj, allocator, &.{"scenario"}, spec.scenario);
 
-    // 解析 scenario
-    if (std.mem.indexOf(u8, body, "\"scenario\"")) |s_idx| {
-        const sub = body[s_idx + 10 ..];
-        if (std.mem.indexOf(u8, sub, "\"")) |q1| {
-            const val_start = q1 + 1;
-            if (std.mem.indexOf(u8, sub[val_start..], "\"")) |q2| {
-                spec.scenario = sub[val_start .. val_start + q2];
-            }
-        }
-    }
-
-    // 解析 concurrency
-    if (std.mem.indexOf(u8, body, "\"concurrency\"")) |c_idx| {
-        const sub = body[c_idx + 13 ..];
-        var s: usize = 0;
-        while (s < sub.len and (sub[s] == ':' or sub[s] == ' ')) : (s += 1) {}
-        var e = s;
-        while (e < sub.len and std.ascii.isDigit(sub[e])) : (e += 1) {}
-        if (e > s) spec.concurrency = std.fmt.parseInt(usize, sub[s..e], 10) catch 1000;
-    }
-
-    // 解析 duration_s
-    if (std.mem.indexOf(u8, body, "\"duration_s\"")) |d_idx| {
-        const sub = body[d_idx + 12 ..];
-        var s: usize = 0;
-        while (s < sub.len and (sub[s] == ':' or sub[s] == ' ')) : (s += 1) {}
-        var e = s;
-        while (e < sub.len and (std.ascii.isDigit(sub[e]) or sub[e] == '.')) : (e += 1) {}
-        if (e > s) spec.duration_s = std.fmt.parseFloat(f64, sub[s..e]) catch 10.0;
-    }
-
-    // 解析 max_p99_ms
-    if (std.mem.indexOf(u8, body, "\"max_p99_ms\"")) |m_idx| {
-        const sub = body[m_idx + 12 ..];
-        var s: usize = 0;
-        while (s < sub.len and (sub[s] == ':' or sub[s] == ' ')) : (s += 1) {}
-        var e = s;
-        while (e < sub.len and (std.ascii.isDigit(sub[e]) or sub[e] == '.')) : (e += 1) {}
-        if (e > s) spec.max_p99_ms = std.fmt.parseFloat(f64, sub[s..e]) catch 25.0;
-    }
-
+    const conc = jsonNum(obj, "concurrency", 0);
+    if (conc > 0) spec.concurrency = @intFromFloat(conc);
+    spec.duration_s = jsonNum(obj, "duration_s", spec.duration_s);
+    spec.max_p99_ms = jsonNum(obj, "max_p99_ms", spec.max_p99_ms);
+    spec.min_qps = jsonNum(obj, "min_qps", spec.min_qps);
+    spec.max_error_rate = jsonNum(obj, "max_error_rate", spec.max_error_rate);
     return spec;
 }
 

@@ -76,7 +76,17 @@ pub const Worker = struct {
             const method = c.TLS_client_method();
             const ctx = c.SSL_CTX_new(method);
             if (ctx == null) return error.SslCtxInitFailed;
-            c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_NONE, null);
+            // M1: 默认不校验证书（压测常针对自签名测试端点）；--verify-tls 时启用
+            // 链校验 + 系统根证书 + 主机名匹配（对由此 ctx 派生的所有连接生效）
+            if (config.verify_tls) {
+                _ = c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_PEER, null);
+                _ = c.SSL_CTX_set_default_verify_paths(ctx);
+                if (c.SSL_CTX_get0_param(ctx)) |param| {
+                    _ = c.X509_VERIFY_PARAM_set1_host(param, config.url.host.ptr, config.url.host.len);
+                }
+            } else {
+                c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_NONE, null);
+            }
             _ = c.SSL_CTX_set_min_proto_version(ctx, c.TLS1_3_VERSION);
             // 启用客户端会话缓存：每个连接独立 SSL*，OpenSSL 内部缓存保持 ticket
             _ = c.SSL_CTX_set_session_cache_mode(ctx, c.SSL_SESS_CACHE_CLIENT);

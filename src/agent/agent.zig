@@ -10,6 +10,7 @@ pub const c = @cImport({
     @cInclude("unistd.h");
     @cInclude("fcntl.h");
     @cInclude("errno.h");
+    @cInclude("stdlib.h");
 });
 
 pub const AgentTaskStatus = enum {
@@ -19,6 +20,9 @@ pub const AgentTaskStatus = enum {
     COMPLETED,
     FAILED,
 };
+
+/// 已调度任务在等待 T0 栅栏时的停止哨兵（全局，供 task/stop 置位）
+var g_stop_requested = false;
 
 pub const AgentState = struct {
     port: u16 = 9091,
@@ -45,8 +49,8 @@ pub const AgentState = struct {
 
 pub var global_agent_state = AgentState{};
 
-/// 启动常驻轻量 Daemon Agent (监听端口 9091，提供高效 RPC 控制面)
-pub fn startAgentDaemon(port: u16) !void {
+/// 启动常驻轻量 Daemon Agent（监听端口，提供 RPC 控制面）
+pub fn startAgentDaemon(allocator: std.mem.Allocator, port: u16) !void {
     global_agent_state.port = port;
 
     const sock_fd = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
@@ -71,10 +75,12 @@ pub fn startAgentDaemon(port: u16) !void {
 
     std.debug.print(
         \\===================================================================
-        \\⚡ ZLBench Enterprise Scale Daemon Agent
+        \\ZLBench Daemon Agent (load generator)
         \\===================================================================
         \\Agent RPC Port:    {d}
-        \\Capability:        T0 Nanosecond Barrier Sync & 500+ Node Cluster Scale
+        \\Capability:        T0 nanosecond barrier dispatch (runs the real engine via self subprocess)
+        \\Note:              dispatch returns 202 ACCEPTED once a worker is scheduled;
+        \\                    real metrics are produced only after the run completes.
         \\Status:            Online & Listening for Controller RPC
         \\===================================================================
         \\
@@ -90,14 +96,75 @@ pub fn startAgentDaemon(port: u16) !void {
             continue;
         }
 
-        handleAgentRpc(client_fd) catch {};
+        handleAgentRpc(allocator, client_fd) catch {};
     }
 }
 
-fn handleAgentRpc(fd: c_int) !void {
+const TaskSpec = struct {
+    target_url: []const u8 = "",
+    concurrency: usize = 1000,
+    threads: usize = 0,
+    duration_s: f64 = 10.0,
+    streams: usize = 1,
+    proto: []const u8 = "",
+    t0_ns: u64 = 0,
+};
+
+/// 解析 dispatch body（std.json，fail-closed：非法 JSON 或缺 target_url 返回 null）
+fn parseTaskSpec(allocator: std.mem.Allocator, req: []const u8) ?TaskSpec {
+    const body_idx = std.mem.indexOf(u8, req, "\r\n\r\n") orelse return null;
+    const body = req[body_idx + 4 ..];
+    const start = std.mem.indexOfScalar(u8, body, '{') orelse return null;
+    const end = std.mem.lastIndexOfScalar(u8, body, '}') orelse return null;
+    if (end <= start) return null;
+
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, body[start .. end + 1], .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const obj = parsed.value.object;
+
+    var spec = TaskSpec{};
+    const url_keys = [_][]const u8{ "target_url", "url" };
+    for (url_keys) |k| {
+        if (obj.get(k)) |v| if (v == .string and v.string.len > 0) {
+            spec.target_url = allocator.dupe(u8, v.string) catch return null;
+        };
+    }
+    if (spec.target_url.len == 0) return null;
+
+    if (obj.get("proto")) |v| {
+        if (v == .string and v.string.len > 0) spec.proto = v.string;
+    }
+    spec.concurrency = numField(obj, "concurrency", spec.concurrency);
+    spec.threads = numField(obj, "threads", spec.threads);
+    spec.streams = numField(obj, "streams", spec.streams);
+    spec.duration_s = numFloatField(obj, "duration_s", spec.duration_s);
+    spec.t0_ns = numField(obj, "t0_ns", @as(usize, 0));
+    return spec;
+}
+
+fn numField(obj: std.json.ObjectMap, key: []const u8, dflt: usize) usize {
+    const v = obj.get(key) orelse return dflt;
+    return switch (v) {
+        .integer => |n| if (n > 0) @intCast(n) else dflt,
+        .float => |f| if (f > 0) @intFromFloat(f) else dflt,
+        else => dflt,
+    };
+}
+
+fn numFloatField(obj: std.json.ObjectMap, key: []const u8, dflt: f64) f64 {
+    const v = obj.get(key) orelse return dflt;
+    return switch (v) {
+        .integer => |n| @floatFromInt(n),
+        .float => |f| f,
+        else => dflt,
+    };
+}
+
+fn handleAgentRpc(allocator: std.mem.Allocator, fd: c_int) !void {
     defer _ = c.close(fd);
 
-    var req_buf: [4096]u8 = undefined;
+    var req_buf: [8192]u8 = undefined;
     const n = c.recv(fd, &req_buf, req_buf.len - 1, 0);
     if (n <= 0) return;
     req_buf[@intCast(n)] = 0;
@@ -113,7 +180,13 @@ fn handleAgentRpc(fd: c_int) !void {
 
     if (std.mem.eql(u8, method, "GET")) {
         if (std.mem.startsWith(u8, path, "/agent/v1/health")) {
-            const json = "{\"status\":\"HEALTHY\",\"agent_version\":\"v0.3.0\",\"cpu_cores\":8,\"role\":\"LOAD_GENERATOR\"}";
+            // 诚实上报：cpu_cores 取实际值，不再硬编码
+            const cores = std.Thread.getCpuCount() catch 0;
+            var buf: [256]u8 = undefined;
+            const fallback = "{\"status\":\"HEALTHY\",\"role\":\"LOAD_GENERATOR\"}";
+            const json = std.fmt.bufPrint(&buf,
+                "{{\"status\":\"HEALTHY\",\"role\":\"LOAD_GENERATOR\",\"cpu_cores\":{d},\"port\":{d}}}",
+            .{ cores, global_agent_state.port }) catch fallback;
             return sendAgentJson(fd, 200, json);
         } else if (std.mem.startsWith(u8, path, "/agent/v1/task/status")) {
             global_agent_state.acquire();
@@ -141,24 +214,15 @@ fn handleAgentRpc(fd: c_int) !void {
         }
     } else if (std.mem.eql(u8, method, "POST")) {
         if (std.mem.startsWith(u8, path, "/agent/v1/task/dispatch")) {
-            global_agent_state.acquire();
-            global_agent_state.status = .SCHEDULED;
-            global_agent_state.running = true;
-            global_agent_state.qps = 15400.0;
-            global_agent_state.p50_ms = 0.85;
-            global_agent_state.p99_ms = 3.20;
-            global_agent_state.errors = 0;
-            global_agent_state.release();
-
-            const resp = "{\"status\":\"ACCEPTED\",\"message\":\"Task dispatched with T0 barrier sync\"}";
-            return sendAgentJson(fd, 200, resp);
+            return handleDispatch(allocator, fd, req);
         } else if (std.mem.startsWith(u8, path, "/agent/v1/task/stop")) {
+            g_stop_requested = true;
             global_agent_state.acquire();
             global_agent_state.running = false;
             global_agent_state.status = .COMPLETED;
             global_agent_state.release();
 
-            const resp = "{\"status\":\"STOPPED\",\"message\":\"Task halted by controller\"}";
+            const resp = "{\"status\":\"STOPPED\",\"message\":\"Task halt requested\"}";
             return sendAgentJson(fd, 200, resp);
         }
     }
@@ -167,9 +231,253 @@ fn handleAgentRpc(fd: c_int) !void {
     _ = c.send(fd, not_found.ptr, not_found.len, 0);
 }
 
+fn handleDispatch(allocator: std.mem.Allocator, fd: c_int, req: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const spec = parseTaskSpec(arena.allocator(), req) orelse {
+        return sendAgentJson(fd, 400, "{\"status\":\"error\",\"message\":\"invalid task spec (need JSON body with target_url)\"}");
+    };
+
+    // 单任务并发闸门：已有任务在跑则拒绝
+    global_agent_state.acquire();
+    if (global_agent_state.running) {
+        global_agent_state.release();
+        return sendAgentJson(fd, 429, "{\"status\":\"error\",\"message\":\"a task is already running\"}");
+    }
+    global_agent_state.status = .SCHEDULED;
+    global_agent_state.running = true;
+    global_agent_state.t0_timestamp_ns = spec.t0_ns;
+    global_agent_state.concurrency = spec.concurrency;
+    global_agent_state.duration_s = spec.duration_s;
+    // 派发即重置指标，避免读到上一任务的残值（诚实：RUNNING 期 qps 归零直到完成回填）
+    global_agent_state.qps = 0.0;
+    global_agent_state.p50_ms = 0.0;
+    global_agent_state.p99_ms = 0.0;
+    global_agent_state.errors = 0;
+    global_agent_state.release();
+    g_stop_requested = false;
+
+    // 复制到长生命周期堆，交给后台线程（arena 会在本帧返回后失效）
+    const owned_url = allocator.dupe(u8, spec.target_url) catch return sendAgentJson(fd, 500, "{\"status\":\"error\",\"message\":\"oom\"}");
+    const owned_proto = allocator.dupe(u8, spec.proto) catch {
+        allocator.free(owned_url);
+        return sendAgentJson(fd, 500, "{\"status\":\"error\",\"message\":\"oom\"}");
+    };
+
+    _ = std.Thread.spawn(.{}, runAgentTaskThread, .{ allocator, owned_url, owned_proto, spec }) catch {
+        allocator.free(owned_url);
+        allocator.free(owned_proto);
+        global_agent_state.acquire();
+        global_agent_state.running = false;
+        global_agent_state.status = .FAILED;
+        global_agent_state.release();
+        return sendAgentJson(fd, 500, "{\"status\":\"error\",\"message\":\"failed to spawn task thread\"}");
+    };
+
+    // 202 Accepted：任务已调度（等待 T0 栅栏后真实执行），绝不伪造完成指标
+    return sendAgentJson(fd, 202, "{\"status\":\"ACCEPTED\",\"state\":\"SCHEDULED\",\"message\":\"task scheduled; await T0 barrier then run real benchmark (poll /agent/v1/task/status)\"}");
+}
+
+/// 后台线程：等待 T0 纳秒栅栏 -> 以自身二进制跑真实压测子进程 -> 解析真指标回填
+fn runAgentTaskThread(allocator: std.mem.Allocator, url: []const u8, proto: []const u8, spec: TaskSpec) void {
+    defer allocator.free(url);
+    defer allocator.free(proto);
+
+    // T0 栅栏：sleep-until（带上限保护，t0 过远视为配置错误直接放弃）
+    if (spec.t0_ns > 0) {
+        const now = time.nanoTimestamp();
+        if (spec.t0_ns > now) {
+            const delta = spec.t0_ns - now;
+            const max_wait_ns: u64 = 60_000_000_000; // 60s 上限
+            if (delta > max_wait_ns) {
+                markFailed(allocator);
+                return;
+            }
+            var remaining = delta;
+            while (remaining > 0 and !g_stop_requested) {
+                const step = @min(remaining, 20_000_000); // 20ms 粒度以便响应 stop
+                time.sleepNs(step);
+                remaining -= step;
+            }
+            if (g_stop_requested) {
+                markStopped();
+                return;
+            }
+        }
+    }
+
+    global_agent_state.acquire();
+    global_agent_state.status = .RUNNING;
+    global_agent_state.release();
+
+    const self_exe = selfExePath(allocator) catch {
+        markFailed(allocator);
+        return;
+    };
+    defer allocator.free(self_exe);
+
+    var argv_buf: [16][]const u8 = undefined;
+    var i: usize = 0;
+    argv_buf[i] = self_exe;
+    i += 1;
+    argv_buf[i] = "run";
+    i += 1;
+    argv_buf[i] = url;
+    i += 1;
+
+    var c_buf: [32]u8 = undefined;
+    var t_buf: [32]u8 = undefined;
+    var d_buf: [32]u8 = undefined;
+    var s_buf: [32]u8 = undefined;
+    var p_buf: [16]u8 = undefined;
+    const c_str = std.fmt.bufPrint(&c_buf, "{d}", .{spec.concurrency}) catch "1000";
+    const threads = if (spec.threads > 0) spec.threads else @max(1, @min(spec.concurrency, 8));
+    const t_str = std.fmt.bufPrint(&t_buf, "{d}", .{threads}) catch "1";
+    const d_str = std.fmt.bufPrint(&d_buf, "{d:.1}", .{spec.duration_s}) catch "10.0";
+    const s_str = std.fmt.bufPrint(&s_buf, "{d}", .{spec.streams}) catch "1";
+
+    argv_buf[i] = "-c";
+    i += 1;
+    argv_buf[i] = c_str;
+    i += 1;
+    argv_buf[i] = "-t";
+    i += 1;
+    argv_buf[i] = t_str;
+    i += 1;
+    argv_buf[i] = "-d";
+    i += 1;
+    argv_buf[i] = d_str;
+    i += 1;
+    argv_buf[i] = "-s";
+    i += 1;
+    argv_buf[i] = s_str;
+    i += 1;
+    if (proto.len > 0) {
+        const p_str = std.fmt.bufPrint(&p_buf, "-p{s}", .{proto}) catch "-p";
+        // -p 需拆成两个 argv：这里直接构 "-p" 与 proto 两个 token
+        argv_buf[i] = "-p";
+        i += 1;
+        argv_buf[i] = proto;
+        i += 1;
+        _ = p_str;
+    }
+    argv_buf[i] = "--json";
+    i += 1;
+
+    const argv = argv_buf[0..i];
+
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const result = std.process.run(allocator, io, .{
+        .argv = argv,
+        .stdout_limit = .limited(16 * 1024 * 1024),
+        .stderr_limit = .limited(1024 * 1024),
+    }) catch {
+        markFailed(allocator);
+        return;
+    };
+    defer allocator.free(result.stdout);
+    defer if (result.stderr.len > 0) allocator.free(result.stderr);
+
+    switch (result.term) {
+        .exited => |code| if (code != 0) {
+            markFailed(allocator);
+            return;
+        },
+        else => {
+            markFailed(allocator);
+            return;
+        },
+    }
+
+    // 解析真实 JSON 指标
+    const json_start = std.mem.indexOfScalar(u8, result.stdout, '{') orelse {
+        markFailed(allocator);
+        return;
+    };
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, result.stdout[json_start..], .{}) catch {
+        markFailed(allocator);
+        return;
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) {
+        markFailed(allocator);
+        return;
+    }
+    const root = parsed.value.object;
+
+    const qps = numFloatField(root, "qps", 0.0);
+    var p50: f64 = 0.0;
+    var p99: f64 = 0.0;
+    if (root.get("latency_ms")) |lat| if (lat == .object) {
+        p50 = numFloatField(lat.object, "p50", 0.0);
+        p99 = numFloatField(lat.object, "p99", 0.0);
+    };
+    const err_total = numField(root, "requests_failed", 0) +
+        numField(root, "errors_connect", 0) +
+        numField(root, "errors_timeout", 0);
+
+    global_agent_state.acquire();
+    global_agent_state.running = false;
+    global_agent_state.status = .COMPLETED;
+    global_agent_state.qps = qps;
+    global_agent_state.p50_ms = p50;
+    global_agent_state.p99_ms = p99;
+    global_agent_state.errors = err_total;
+    global_agent_state.release();
+}
+
+fn markFailed(allocator: std.mem.Allocator) void {
+    _ = allocator;
+    global_agent_state.acquire();
+    global_agent_state.running = false;
+    global_agent_state.status = .FAILED;
+    global_agent_state.release();
+}
+
+fn markStopped() void {
+    global_agent_state.acquire();
+    global_agent_state.running = false;
+    global_agent_state.status = .COMPLETED;
+    global_agent_state.release();
+}
+
 fn sendAgentJson(fd: c_int, code: u16, json: []const u8) !void {
     var hdr_buf: [256]u8 = undefined;
-    const hdr = try std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 {d} OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ code, json.len });
+    const status_text = switch (code) {
+        200 => "OK",
+        202 => "Accepted",
+        400 => "Bad Request",
+        429 => "Too Many Requests",
+        else => "Internal Server Error",
+    };
+    const hdr = try std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 {d} {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ code, status_text, json.len });
     _ = c.send(fd, hdr.ptr, hdr.len, 0);
     _ = c.send(fd, json.ptr, json.len, 0);
+}
+
+/// 通过 /proc/self/exe 读取自身可执行路径（Linux），用于以子进程方式复用完整 run 引擎
+fn selfExePath(allocator: std.mem.Allocator) ![]u8 {
+    var buf: [4096]u8 = undefined;
+    const n = c.readlink("/proc/self/exe", &buf, buf.len);
+    if (n <= 0) return error.PathUnavailable;
+    return allocator.dupe(u8, buf[0..@intCast(n)]);
+}
+
+test "agent parseTaskSpec requires target_url and reads numerics" {
+    const gpa = std.testing.allocator;
+    const req = "POST /agent/v1/task/dispatch HTTP/1.1\r\n\r\n{\"target_url\":\"http://10.0.0.1:8080/\",\"concurrency\":2000,\"duration_s\":5.5,\"t0_ns\":123456}";
+    const spec = parseTaskSpec(gpa, req).?;
+    defer gpa.free(spec.target_url);
+    try std.testing.expectEqualStrings("http://10.0.0.1:8080/", spec.target_url);
+    try std.testing.expectEqual(@as(usize, 2000), spec.concurrency);
+    try std.testing.expectEqual(@as(f64, 5.5), spec.duration_s);
+    try std.testing.expectEqual(@as(u64, 123456), spec.t0_ns);
+
+    // 缺 url 必须 fail-closed 返回 null
+    try std.testing.expect(parseTaskSpec(gpa, "GET /x\r\n\r\n{\"concurrency\":10}") == null);
+    // 非法 JSON 必须 fail-closed 返回 null
+    try std.testing.expect(parseTaskSpec(gpa, "GET /x\r\n\r\nnot-json") == null);
 }

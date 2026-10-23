@@ -4,6 +4,7 @@ pub const config_mod = @import("../config/config.zig");
 pub const ZlbenchConfig = config_mod.ZlbenchConfig;
 pub const time = @import("../stats/time.zig");
 pub const metrics = @import("../stats/metrics.zig");
+const address = @import("../proto/address.zig");
 
 const c = @cImport({
     @cInclude("sys/types.h");
@@ -39,14 +40,11 @@ pub const ChaosResult = struct {
 };
 
 fn probeHttp(allocator: std.mem.Allocator, target_url: cli.ParsedUrl, bind_ip_opt: ?[]const u8) bool {
-    var sa: c.sockaddr_in = std.mem.zeroes(c.sockaddr_in);
-    sa.sin_family = c.AF_INET;
-    sa.sin_port = std.mem.nativeToBig(u16, target_url.port);
-    const ip_z = std.fmt.allocPrintSentinel(allocator, "{s}", .{target_url.host}, 0) catch return false;
-    defer allocator.free(ip_z);
-    if (c.inet_pton(c.AF_INET, ip_z.ptr, &sa.sin_addr) <= 0) return false;
+    _ = allocator;
+    // 双栈解析目标（fail-closed：非 IP 字面量即视为探测失败）
+    const sa = address.parseIpLiteral(target_url.host, target_url.port) orelse return false;
 
-    const sock = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
+    const sock = c.socket(sa.sa.ss_family, c.SOCK_STREAM, 0);
     if (sock < 0) return false;
     defer _ = c.close(sock);
 
@@ -57,17 +55,15 @@ fn probeHttp(allocator: std.mem.Allocator, target_url: cli.ParsedUrl, bind_ip_op
 
     if (bind_ip_opt) |bip| {
         if (bip.len > 0) {
-            var bsa: c.sockaddr_in = std.mem.zeroes(c.sockaddr_in);
-            bsa.sin_family = c.AF_INET;
-            const bip_z = std.fmt.allocPrintSentinel(allocator, "{s}", .{bip}, 0) catch return false;
-            defer allocator.free(bip_z);
-            if (c.inet_pton(c.AF_INET, bip_z.ptr, &bsa.sin_addr) > 0) {
-                _ = c.bind(sock, @ptrCast(&bsa), @sizeOf(c.sockaddr_in));
+            if (address.parseBindLiteral(bip)) |bsa| {
+                if (bsa.sa.ss_family == sa.sa.ss_family) {
+                    _ = c.bind(sock, @ptrCast(&bsa.sa), bsa.len);
+                }
             }
         }
     }
 
-    if (c.connect(sock, @ptrCast(&sa), @sizeOf(c.sockaddr_in)) != 0) return false;
+    if (c.connect(sock, @ptrCast(&sa.sa), sa.len) != 0) return false;
 
     const req = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
     _ = c.send(sock, req.ptr, req.len, 0);
@@ -109,21 +105,15 @@ pub fn runChaos(
     var socks = try allocator.alloc(c_int, concurrency);
     defer allocator.free(socks);
 
-    var target_sa: c.sockaddr_in = std.mem.zeroes(c.sockaddr_in);
-    target_sa.sin_family = c.AF_INET;
-    target_sa.sin_port = std.mem.nativeToBig(u16, target_url.port);
-    const ip_z = try std.fmt.allocPrintSentinel(allocator, "{s}", .{target_url.host}, 0);
-    defer allocator.free(ip_z);
-    if (c.inet_pton(c.AF_INET, ip_z.ptr, &target_sa.sin_addr) <= 0) return error.InvalidAddress;
+    // 双栈解析目标与源绑定（fail-closed）
+    const target_sa = address.parseIpLiteral(target_url.host, target_url.port) orelse return error.InvalidAddress;
 
-    var bind_sa: ?c.sockaddr_in = null;
+    var bind_sa: ?address.SockAddr = null;
     if (bind_ip_opt) |bip| {
         if (bip.len > 0) {
-            var b: c.sockaddr_in = std.mem.zeroes(c.sockaddr_in);
-            b.sin_family = c.AF_INET;
-            const bip_z = try std.fmt.allocPrintSentinel(allocator, "{s}", .{bip}, 0);
-            defer allocator.free(bip_z);
-            if (c.inet_pton(c.AF_INET, bip_z.ptr, &b.sin_addr) > 0) bind_sa = b;
+            if (address.parseBindLiteral(bip)) |b| {
+                if (b.sa.ss_family == target_sa.sa.ss_family) bind_sa = b;
+            }
         }
     }
 
@@ -133,7 +123,7 @@ pub fn runChaos(
     const one: c_int = 1;
 
     for (0..concurrency) |i| {
-        const s = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
+        const s = c.socket(target_sa.sa.ss_family, c.SOCK_STREAM, 0);
         if (s < 0) {
             socks[i] = -1;
             continue;
@@ -143,9 +133,9 @@ pub fn runChaos(
         _ = c.setsockopt(s, c.IPPROTO_TCP, c.TCP_NODELAY, &one, @sizeOf(c_int));
 
         if (bind_sa) |*bsa| {
-            _ = c.bind(s, @ptrCast(bsa), @sizeOf(c.sockaddr_in));
+            _ = c.bind(s, @ptrCast(&bsa.sa), bsa.len);
         }
-        if (c.connect(s, @ptrCast(&target_sa), @sizeOf(c.sockaddr_in)) == 0) {
+        if (c.connect(s, @ptrCast(&target_sa.sa), target_sa.len) == 0) {
             socks[i] = s;
             established += 1;
         } else {

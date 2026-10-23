@@ -40,6 +40,51 @@ pub const ResolvedAddress = struct {
     }
 };
 
+/// 双栈套接字地址 + 长度（引擎层统一使用，避免 sockaddr_in 与 AF_INET6 套接字混用）
+pub const SockAddr = struct {
+    sa: c.sockaddr_storage,
+    len: c.socklen_t,
+
+    pub fn family(self: *const SockAddr) c_int {
+        return self.sa.ss_family;
+    }
+};
+
+/// 将 IPv4/IPv6 字面量解析为套接字地址（零分配，带长度守卫，fail-closed）
+/// 解析失败（非字面量/超长/非法字符）返回 null，调用方必须显式报错，不得静默降级
+pub fn parseIpLiteral(ip_str: []const u8, port: u16) ?SockAddr {
+    var zbuf: [64]u8 = undefined;
+    if (ip_str.len == 0 or ip_str.len >= zbuf.len) return null;
+    @memcpy(zbuf[0..ip_str.len], ip_str);
+    zbuf[ip_str.len] = 0;
+
+    var out: SockAddr = undefined;
+    @memset(std.mem.asBytes(&out.sa), 0);
+
+    var sa4: *c.sockaddr_in = @ptrCast(&out.sa);
+    sa4.sin_family = c.AF_INET;
+    sa4.sin_port = std.mem.nativeToBig(u16, port);
+    if (c.inet_pton(c.AF_INET, &zbuf, &sa4.sin_addr) == 1) {
+        out.len = @sizeOf(c.sockaddr_in);
+        return out;
+    }
+
+    @memset(std.mem.asBytes(&out.sa), 0);
+    var sa6: *c.sockaddr_in6 = @ptrCast(&out.sa);
+    sa6.sin6_family = c.AF_INET6;
+    sa6.sin6_port = std.mem.nativeToBig(u16, port);
+    if (c.inet_pton(c.AF_INET6, &zbuf, &sa6.sin6_addr) == 1) {
+        out.len = @sizeOf(c.sockaddr_in6);
+        return out;
+    }
+    return null;
+}
+
+/// 解析本地绑定地址（端口置 0），同样支持双栈
+pub fn parseBindLiteral(ip_str: []const u8) ?SockAddr {
+    return parseIpLiteral(ip_str, 0);
+}
+
 pub const ResolvedHost = struct {
     ip: []const u8,
     family: IpFamily,
@@ -111,6 +156,23 @@ pub fn resolveHostDualStack(allocator: std.mem.Allocator, raw_host: []const u8, 
         const s = std.mem.span(@as([*c]const u8, @ptrCast(p)));
         return .{ .ip = try allocator.dupe(u8, s), .family = .ipv4 };
     }
+}
+
+test "parseIpLiteral dual stack and guards" {
+    const v4 = parseIpLiteral("127.0.0.1", 8080).?;
+    try std.testing.expectEqual(c.AF_INET, v4.family());
+    try std.testing.expectEqual(@as(c.socklen_t, @sizeOf(c.sockaddr_in)), v4.len);
+
+    const v6 = parseIpLiteral("::1", 8080).?;
+    try std.testing.expectEqual(c.AF_INET6, v6.family());
+    try std.testing.expectEqual(@as(c.socklen_t, @sizeOf(c.sockaddr_in6)), v6.len);
+
+    // 空串/主机名/超长输入必须 fail-closed 返回 null
+    try std.testing.expect(parseIpLiteral("", 80) == null);
+    try std.testing.expect(parseIpLiteral("not-an-ip", 80) == null);
+    var big: [80]u8 = undefined;
+    @memset(&big, 'a');
+    try std.testing.expect(parseIpLiteral(&big, 80) == null);
 }
 
 test "IPv4 and IPv6 literal resolution" {

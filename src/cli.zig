@@ -186,6 +186,7 @@ pub const Config = struct {
     data: ?[]const u8 = null,
     // 放宽校验门禁：保留守恒/窗口检查，但忽略非 2xx 与传输错误导致的 fail-closed
     tolerate_errors: bool = false,
+    verify_tls: bool = false,
 
     // 场景参数扩展
     gradients: ?[]const usize = null,
@@ -436,6 +437,8 @@ pub const Config = struct {
                 config.show_latency = true;
             } else if (std.mem.eql(u8, arg, "--tolerate-errors")) {
                 config.tolerate_errors = true;
+            } else if (std.mem.eql(u8, arg, "--verify-tls")) {
+                config.verify_tls = true;
             } else if (std.mem.eql(u8, arg, "--json")) {
                 config.json_output = true;
             } else if (std.mem.eql(u8, arg, "--h1")) {

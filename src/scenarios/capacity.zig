@@ -5,6 +5,7 @@ pub const ZlbenchConfig = config_mod.ZlbenchConfig;
 pub const time = @import("../stats/time.zig");
 pub const metrics = @import("../stats/metrics.zig");
 pub const cluster = @import("../orchestrator/cluster.zig");
+const address = @import("../proto/address.zig");
 
 const c = @cImport({
     @cInclude("sys/types.h");
@@ -82,24 +83,16 @@ pub fn runLocalCapacity(
     var conns = try allocator.alloc(ConnState, concurrency);
     defer allocator.free(conns);
 
-    // 解析目标地址
-    var target_sa: c.sockaddr_in = std.mem.zeroes(c.sockaddr_in);
-    target_sa.sin_family = c.AF_INET;
-    target_sa.sin_port = std.mem.nativeToBig(u16, target_url.port);
-    const ip_z = try std.fmt.allocPrintSentinel(allocator, "{s}", .{target_url.host}, 0);
-    defer allocator.free(ip_z);
-    if (c.inet_pton(c.AF_INET, ip_z.ptr, &target_sa.sin_addr) <= 0) return error.InvalidAddress;
+    // 解析目标地址（双栈字面量解析，fail-closed：非 IP 字面量/非法地址显式报错）
+    const target_sa = address.parseIpLiteral(target_url.host, target_url.port) orelse return error.InvalidAddress;
 
     // 解析源绑定地址
-    var bind_sa: ?c.sockaddr_in = null;
+    // 源绑定地址：地址族必须与目标一致，否则跳过（不绑错族）
+    var bind_sa: ?address.SockAddr = null;
     if (bind_ip_opt) |bip| {
         if (bip.len > 0) {
-            var b: c.sockaddr_in = std.mem.zeroes(c.sockaddr_in);
-            b.sin_family = c.AF_INET;
-            const bip_z = try std.fmt.allocPrintSentinel(allocator, "{s}", .{bip}, 0);
-            defer allocator.free(bip_z);
-            if (c.inet_pton(c.AF_INET, bip_z.ptr, &b.sin_addr) > 0) {
-                bind_sa = b;
+            if (address.parseBindLiteral(bip)) |b| {
+                if (b.sa.ss_family == target_sa.sa.ss_family) bind_sa = b;
             }
         }
     }
@@ -109,7 +102,7 @@ pub fn runLocalCapacity(
 
     // 批量非阻塞发起连接
     for (0..concurrency) |i| {
-        const sock = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
+        const sock = c.socket(target_sa.sa.ss_family, c.SOCK_STREAM, 0);
         if (sock < 0) {
             conns[i] = .{ .fd = -1 };
             continue;
@@ -121,7 +114,7 @@ pub fn runLocalCapacity(
 
         // 显式绑定源 IP
         if (bind_sa) |*bsa| {
-            _ = c.bind(sock, @ptrCast(bsa), @sizeOf(c.sockaddr_in));
+            _ = c.bind(sock, @ptrCast(&bsa.sa), bsa.len);
         }
 
         setNonBlocking(sock) catch {
@@ -136,7 +129,7 @@ pub fn runLocalCapacity(
         };
         _ = c.epoll_ctl(epfd, c.EPOLL_CTL_ADD, sock, &ev);
 
-        const ret = c.connect(sock, @ptrCast(&target_sa), @sizeOf(c.sockaddr_in));
+        const ret = c.connect(sock, @ptrCast(&target_sa.sa), target_sa.len);
         if (ret == 0) {
             conns[i] = .{ .fd = sock, .connected = true };
             established += 1;

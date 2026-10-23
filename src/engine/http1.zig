@@ -2,6 +2,7 @@ const std = @import("std");
 pub const metrics = @import("../stats/metrics.zig");
 pub const cli = @import("../cli.zig");
 pub const time = @import("../stats/time.zig");
+pub const address = @import("../proto/address.zig");
 
 pub const c = @cImport({
     @cInclude("sys/epoll.h");
@@ -51,7 +52,8 @@ pub const Http1Conn = struct {
     is_tls: bool = false,
     state: Http1State = .idle,
 
-    target_addr: c.sockaddr_in,
+    target_addr: c.sockaddr_storage,
+    target_addr_len: c.socklen_t,
     bind_ip: ?[]const u8 = null,
     host: []const u8 = "",
     method_is_head: bool = false,
@@ -106,14 +108,8 @@ pub const Http1Conn = struct {
         headers: []const []const u8,
         data: ?[]const u8,
     ) !Http1Conn {
-        var addr: c.sockaddr_in = std.mem.zeroes(c.sockaddr_in);
-        addr.sin_family = c.AF_INET;
-        addr.sin_port = std.mem.nativeToBig(u16, port);
-        const ip_c = try std.fmt.allocPrintSentinel(std.heap.c_allocator, "{s}", .{target_ip}, 0);
-        defer std.heap.c_allocator.free(ip_c);
-        if (c.inet_pton(c.AF_INET, ip_c.ptr, &addr.sin_addr) <= 0) {
-            return error.InvalidTargetIp;
-        }
+        // 双栈解析：IPv4/IPv6 字面量统一转 sockaddr_storage（fail-closed：解析失败即报错）
+        const parsed = address.parseIpLiteral(target_ip, port) orelse return error.InvalidTargetIp;
 
         const pipeline_capacity = @max(1, pipeline);
         const samples = try allocator.alloc(RequestSample, pipeline_capacity);
@@ -121,7 +117,14 @@ pub const Http1Conn = struct {
         var conn = Http1Conn{
             .allocator = allocator,
             .id = id,
-            .target_addr = addr,
+            // address.zig 与本模块分属不同 @cImport 块，C struct 类型不互通：按真实长度做字节级拷贝
+            .target_addr = blk: {
+                var storage: c.sockaddr_storage = std.mem.zeroes(c.sockaddr_storage);
+                const nbytes: usize = @intCast(parsed.len);
+                @memcpy(std.mem.asBytes(&storage)[0..nbytes], std.mem.asBytes(&parsed.sa)[0..nbytes]);
+                break :blk storage;
+            },
+            .target_addr_len = parsed.len,
             .bind_ip = bind_ip,
             .host = host_header,
             .method_is_head = std.ascii.eqlIgnoreCase(method, "HEAD"),
@@ -205,7 +208,7 @@ pub const Http1Conn = struct {
         }
         self.cleanup(epoll_fd);
 
-        const sock = c.socket(c.AF_INET, c.SOCK_STREAM | c.SOCK_NONBLOCK, 0);
+        const sock = c.socket(self.target_addr.ss_family, c.SOCK_STREAM | c.SOCK_NONBLOCK, 0);
         if (sock < 0) {
             m.recordConnectErrorAt(time.nanoTimestamp());
             self.scheduleReconnect(epoll_fd);
@@ -221,23 +224,23 @@ pub const Http1Conn = struct {
         _ = c.setsockopt(self.fd, c.SOL_SOCKET, c.SO_SNDBUF, &buf_size, @sizeOf(c_int));
 
         if (self.bind_ip) |bip| {
-            // IP_BIND_ADDRESS_NO_PORT (Linux 4.2+): 延迟本地短暂端口分配至 connect()，防止单 IP 高并发端口耗尽
-            _ = c.setsockopt(self.fd, c.IPPROTO_IP, 24, &one, @sizeOf(c_int));
-
-            var baddr: c.sockaddr_in = std.mem.zeroes(c.sockaddr_in);
-            baddr.sin_family = c.AF_INET;
-            baddr.sin_port = 0;
-            const bip_c = try std.fmt.allocPrintSentinel(std.heap.c_allocator, "{s}", .{bip}, 0);
-            defer std.heap.c_allocator.free(bip_c);
-            _ = c.inet_pton(c.AF_INET, bip_c.ptr, &baddr.sin_addr);
-            _ = c.bind(self.fd, @ptrCast(&baddr), @sizeOf(c.sockaddr_in));
+            // IP_BIND_ADDRESS_NO_PORT (Linux 4.2+): 延迟本地短暂端口分配至 connect()，防止单 IP 高并发端口耗尽（仅 IPv4 语义）
+            if (self.target_addr.ss_family == c.AF_INET) {
+                _ = c.setsockopt(self.fd, c.IPPROTO_IP, 24, &one, @sizeOf(c_int));
+            }
+            // 绑定地址族必须与目标一致，不一致时静默跳过绑定而不是绑错地址
+            if (address.parseBindLiteral(bip)) |b| {
+                if (b.sa.ss_family == self.target_addr.ss_family) {
+                    _ = c.bind(self.fd, @ptrCast(&b.sa), b.len);
+                }
+            }
         }
 
         self.hs_start_ns = time.nanoTimestamp();
         self.hs_done = false;
         self.last_activity_ns = self.hs_start_ns;
 
-        const res = c.connect(self.fd, @ptrCast(&self.target_addr), @sizeOf(c.sockaddr_in));
+        const res = c.connect(self.fd, @ptrCast(&self.target_addr), self.target_addr_len);
         if (res == 0) {
             try self.onTcpConnected(epoll_fd, m);
         } else {

@@ -4,28 +4,13 @@ pub const cli = @import("../cli.zig");
 pub const time = @import("../stats/time.zig");
 pub const qpack = @import("../proto/qpack.zig");
 pub const quic_tls = @import("../proto/quic_client_tls.zig");
+pub const address = @import("../proto/address.zig");
 pub const zlquic = @import("zlquic");
 pub const cp = zlquic.crypto_provider;
 pub const ngtcp2_crypto = zlquic.engine.crypto;
 
 pub const c = zlquic.engine.crypto.c;
 const linux = std.os.linux;
-
-/// Parse dotted-decimal IPv4 string into in_addr.s_addr (network byte order).
-fn parseIpv4Addr(ip: []const u8) !u32 {
-    var parts: [4]u32 = .{ 0, 0, 0, 0 };
-    var idx: usize = 0;
-    var it = std.mem.splitScalar(u8, ip, '.');
-    while (it.next()) |seg| {
-        if (idx >= 4) return error.InvalidIp;
-        parts[idx] = std.fmt.parseInt(u32, seg, 10) catch return error.InvalidIp;
-        if (parts[idx] > 255) return error.InvalidIp;
-        idx += 1;
-    }
-    if (idx != 4) return error.InvalidIp;
-    // sin_addr.s_addr expects network bytes in memory order: [parts0, parts1, parts2, parts3]
-    return parts[0] | (parts[1] << 8) | (parts[2] << 16) | (parts[3] << 24);
-}
 
 pub const Http3State = enum {
     idle,
@@ -234,9 +219,11 @@ pub const Http3Conn = struct {
     fd: c_int = -1,
     state: Http3State = .idle,
 
-    target_addr: c.sockaddr_in,
-    local_sa: c.sockaddr_in = undefined,
-    remote_sa: c.sockaddr_in = undefined,
+    target_addr: c.sockaddr_storage,
+    target_addr_len: c.socklen_t,
+    local_sa: c.sockaddr_storage = undefined,
+    local_sa_len: c.socklen_t = @sizeOf(c.sockaddr_in),
+    remote_sa: c.sockaddr_storage = undefined,
     bind_ip: ?[]const u8 = null,
     host: []const u8,
     path: []const u8,
@@ -309,17 +296,22 @@ pub const Http3Conn = struct {
         headers: []const []const u8,
         data: ?[]const u8,
     ) !Http3Conn {
-        var addr: c.sockaddr_in = std.mem.zeroes(c.sockaddr_in);
-        addr.sin_family = c.AF_INET;
-        addr.sin_port = std.mem.nativeToBig(u16, port);
-        addr.sin_addr.s_addr = parseIpv4Addr(target_ip) catch return error.InvalidTargetIp;
+        // 双栈解析：IPv4/IPv6 字面量统一转 sockaddr_storage（fail-closed）
+        const parsed = address.parseIpLiteral(target_ip, port) orelse return error.InvalidTargetIp;
 
         const prov = try cp.DefaultCryptoProvider.create(allocator);
         ngtcp2_crypto.setCryptoProvider(prov.provider());
 
         var conn = Http3Conn{
             .id = id,
-            .target_addr = addr,
+            // address.zig 与 http3 分属不同 @cImport 块，C struct 类型不互通：按真实长度做字节级拷贝
+            .target_addr = blk: {
+                var storage: c.sockaddr_storage = std.mem.zeroes(c.sockaddr_storage);
+                const nbytes: usize = @intCast(parsed.len);
+                @memcpy(std.mem.asBytes(&storage)[0..nbytes], std.mem.asBytes(&parsed.sa)[0..nbytes]);
+                break :blk storage;
+            },
+            .target_addr_len = parsed.len,
             .bind_ip = bind_ip,
             .host = host,
             .path = path,
@@ -433,7 +425,7 @@ pub const Http3Conn = struct {
         }
         self.cleanup(epoll_fd);
 
-        const sock = c.socket(c.AF_INET, c.SOCK_DGRAM | c.SOCK_NONBLOCK, 0);
+        const sock = c.socket(self.target_addr.ss_family, c.SOCK_DGRAM | c.SOCK_NONBLOCK, 0);
         if (sock < 0) {
             m.recordConnectErrorAt(time.nanoTimestamp());
             self.scheduleReconnect(epoll_fd);
@@ -448,26 +440,28 @@ pub const Http3Conn = struct {
         _ = c.setsockopt(self.fd, c.SOL_SOCKET, c.SO_SNDBUF, &buf_size, @sizeOf(c_int));
 
         if (self.bind_ip) |bip| {
-            // IP_BIND_ADDRESS_NO_PORT (Linux 4.2+): 延迟本地短暂端口分配至 connect()，防止单 IP 高并发端口耗尽
-            _ = c.setsockopt(self.fd, c.IPPROTO_IP, 24, &one, @sizeOf(c_int));
-
-            var baddr: c.sockaddr_in = std.mem.zeroes(c.sockaddr_in);
-            baddr.sin_family = c.AF_INET;
-            baddr.sin_port = 0;
-            baddr.sin_addr.s_addr = parseIpv4Addr(bip) catch return error.InvalidBindIp;
-            _ = c.bind(self.fd, @ptrCast(&baddr), @sizeOf(c.sockaddr_in));
+            // 绑定地址族必须与目标一致，不一致视为配置错误 fail-closed
+            const b = address.parseBindLiteral(bip) orelse return error.InvalidBindIp;
+            if (b.sa.ss_family != self.target_addr.ss_family) return error.InvalidBindIp;
+            if (self.target_addr.ss_family == c.AF_INET) {
+                // IP_BIND_ADDRESS_NO_PORT (Linux 4.2+): 延迟本地端口分配（仅 IPv4 语义）
+                _ = c.setsockopt(self.fd, c.IPPROTO_IP, 24, &one, @sizeOf(c_int));
+            }
+            _ = c.bind(self.fd, @ptrCast(&b.sa), b.len);
         }
 
         // UDP connect 绑定对端，提升收发包内核性能并统一通过 write/read 或 send/recv
-        if (c.connect(self.fd, @ptrCast(&self.target_addr), @sizeOf(c.sockaddr_in)) < 0) {
+        if (c.connect(self.fd, @ptrCast(&self.target_addr), self.target_addr_len) < 0) {
             m.recordConnectErrorAt(time.nanoTimestamp());
             self.scheduleReconnect(epoll_fd);
             return;
         }
 
-        // 获取内核分配的本地地址（UDP connect 后可用）
-        var local_len: c.socklen_t = @sizeOf(c.sockaddr_in);
-        _ = c.getsockname(self.fd, @ptrCast(&self.local_sa), &local_len);
+        // 获取内核分配的本地地址（UDP connect 后可用），长度随实际地址族
+        var local_len: c.socklen_t = @sizeOf(c.sockaddr_storage);
+        if (c.getsockname(self.fd, @ptrCast(&self.local_sa), &local_len) == 0) {
+            self.local_sa_len = local_len;
+        }
 
         // 注册到 epoll (Edge-Triggered)
         var ev = c.epoll_event{
@@ -501,18 +495,17 @@ pub const Http3Conn = struct {
         quic_tls.fillRandom(self.scid.data[0..8]);
 
         // 2. 初始化网络路径（local_sa 已由 startConnect 中 getsockname 填充，不再清零）
-        self.local_sa.sin_family = c.AF_INET;
         @memset(std.mem.asBytes(&self.remote_sa), 0);
         self.remote_sa = self.target_addr;
 
         self.path_info = .{
             .local = .{
                 .addr = @ptrCast(&self.local_sa),
-                .addrlen = @sizeOf(c.sockaddr_in),
+                .addrlen = self.local_sa_len,
             },
             .remote = .{
                 .addr = @ptrCast(&self.remote_sa),
-                .addrlen = @sizeOf(c.sockaddr_in),
+                .addrlen = self.target_addr_len,
             },
             .user_data = null,
         };

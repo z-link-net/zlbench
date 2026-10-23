@@ -4,6 +4,7 @@ pub const cli = @import("../cli.zig");
 pub const time = @import("../stats/time.zig");
 pub const hpack = @import("../proto/hpack.zig");
 pub const http1 = @import("http1.zig");
+pub const address = @import("../proto/address.zig");
 
 pub const c = http1.c;
 
@@ -39,6 +40,25 @@ fn prepareRequestSlotAt(slot: *StreamSlot, stream_id: u32, dispatch_ns: u64, sch
     return true;
 }
 
+/// fillStreams 开新流前的纯决策守卫（无副作用，便于单测覆盖边界）。
+/// 任一条件成立即返回 false（fail-closed，禁止再开新流）：
+///   1. 客户端流 ID 逼近 RFC 7540 §5.1.1 上限（2^31-1，留出一帧余量）；
+///   2. 活动流数已达 max_streams；
+///   3. 待写入的 HEADERS 帧（9 字节帧头 + HPACK 负载）超出发送缓冲容量。
+pub fn canOpenStream(
+    next_stream_id: u32,
+    active_stream_count: usize,
+    max_streams: usize,
+    send_len: usize,
+    hpack_req_len: usize,
+    send_buf_cap: usize,
+) bool {
+    if (next_stream_id >= 0x7F_FF_FF_00) return false;
+    if (active_stream_count >= max_streams) return false;
+    if (send_len + 9 + hpack_req_len > send_buf_cap) return false;
+    return true;
+}
+
 pub const Http2Conn = struct {
     id: usize,
     fd: c_int = -1,
@@ -46,7 +66,8 @@ pub const Http2Conn = struct {
     ssl_ctx: ?*c.SSL_CTX = null,
     state: Http2State = .idle,
 
-    target_addr: c.sockaddr_in,
+    target_addr: c.sockaddr_storage,
+    target_addr_len: c.socklen_t,
     bind_ip: ?[]const u8 = null,
     host: []const u8,
     path: []const u8,
@@ -108,18 +129,19 @@ pub const Http2Conn = struct {
         headers: []const []const u8,
         data: ?[]const u8,
     ) !Http2Conn {
-        var addr: c.sockaddr_in = std.mem.zeroes(c.sockaddr_in);
-        addr.sin_family = c.AF_INET;
-        addr.sin_port = std.mem.nativeToBig(u16, port);
-        const ip_c = try std.fmt.allocPrintSentinel(allocator, "{s}", .{target_ip}, 0);
-        defer allocator.free(ip_c);
-        if (c.inet_pton(c.AF_INET, ip_c.ptr, &addr.sin_addr) <= 0) {
-            return error.InvalidTargetIp;
-        }
+        // 双栈解析：IPv4/IPv6 字面量统一转 sockaddr_storage（fail-closed）
+        const parsed = address.parseIpLiteral(target_ip, port) orelse return error.InvalidTargetIp;
 
         var conn = Http2Conn{
             .id = id,
-            .target_addr = addr,
+            // address.zig 与本模块分属不同 @cImport 块，C struct 类型不互通：按真实长度做字节级拷贝
+            .target_addr = blk: {
+                var storage: c.sockaddr_storage = std.mem.zeroes(c.sockaddr_storage);
+                const nbytes: usize = @intCast(parsed.len);
+                @memcpy(std.mem.asBytes(&storage)[0..nbytes], std.mem.asBytes(&parsed.sa)[0..nbytes]);
+                break :blk storage;
+            },
+            .target_addr_len = parsed.len,
             .bind_ip = bind_ip,
             .ssl_ctx = ssl_ctx,
             .host = host,
@@ -186,7 +208,7 @@ pub const Http2Conn = struct {
         }
         self.cleanup(epoll_fd);
 
-        const sock = c.socket(c.AF_INET, c.SOCK_STREAM | c.SOCK_NONBLOCK, 0);
+        const sock = c.socket(self.target_addr.ss_family, c.SOCK_STREAM | c.SOCK_NONBLOCK, 0);
         if (sock < 0) {
             m.recordConnectErrorAt(time.nanoTimestamp());
             self.scheduleReconnect(epoll_fd);
@@ -202,23 +224,22 @@ pub const Http2Conn = struct {
         _ = c.setsockopt(self.fd, c.SOL_SOCKET, c.SO_SNDBUF, &buf_size, @sizeOf(c_int));
 
         if (self.bind_ip) |bip| {
-            // IP_BIND_ADDRESS_NO_PORT (Linux 4.2+): 延迟本地短暂端口分配至 connect()，防止单 IP 高并发端口耗尽
-            _ = c.setsockopt(self.fd, c.IPPROTO_IP, 24, &one, @sizeOf(c_int));
-
-            var baddr: c.sockaddr_in = std.mem.zeroes(c.sockaddr_in);
-            baddr.sin_family = c.AF_INET;
-            baddr.sin_port = 0;
-            const bip_c = try std.fmt.allocPrintSentinel(self.allocator, "{s}", .{bip}, 0);
-            defer self.allocator.free(bip_c);
-            _ = c.inet_pton(c.AF_INET, bip_c.ptr, &baddr.sin_addr);
-            _ = c.bind(self.fd, @ptrCast(&baddr), @sizeOf(c.sockaddr_in));
+            // IP_BIND_ADDRESS_NO_PORT (Linux 4.2+): 延迟本地短暂端口分配至 connect()，防止单 IP 高并发端口耗尽（仅 IPv4 语义）
+            if (self.target_addr.ss_family == c.AF_INET) {
+                _ = c.setsockopt(self.fd, c.IPPROTO_IP, 24, &one, @sizeOf(c_int));
+            }
+            if (address.parseBindLiteral(bip)) |b| {
+                if (b.sa.ss_family == self.target_addr.ss_family) {
+                    _ = c.bind(self.fd, @ptrCast(&b.sa), b.len);
+                }
+            }
         }
 
         self.hs_start_ns = time.nanoTimestamp();
         self.hs_done = false;
         self.last_activity_ns = self.hs_start_ns;
 
-        const res = c.connect(self.fd, @ptrCast(&self.target_addr), @sizeOf(c.sockaddr_in));
+        const res = c.connect(self.fd, @ptrCast(&self.target_addr), self.target_addr_len);
         if (res == 0) {
             try self.onTcpConnected(epoll_fd, m);
         } else {
@@ -375,10 +396,14 @@ pub const Http2Conn = struct {
             if (slot.active and !has_pending_data) continue;
             if (!slot.active) {
                 // Stream ID limit (RFC 7540 §5.1.1): client stream IDs cannot exceed 2^31 - 1
-                if (self.next_stream_id >= 0x7FFF_FF00) break;
-                if (self.active_stream_count >= self.max_streams) break;
-                // 先校验 HEADERS 帧可入队，再消耗请求令牌
-                if (self.send_len + 9 + self.hpack_req_len > self.send_buf.len) break;
+                if (!canOpenStream(
+                    self.next_stream_id,
+                    self.active_stream_count,
+                    self.max_streams,
+                    self.send_len,
+                    self.hpack_req_len,
+                    self.send_buf.len,
+                )) break;
                 if (!m.tryAcquireRequest()) {
                     if (!self.awaiting_rate) {
                         self.awaiting_rate = true;
@@ -1134,4 +1159,21 @@ test "H2 WINDOW_UPDATE unlocks blocked DATA resume" {
     try std.testing.expectEqual(@as(usize, 7), slot.data_sent);
     try std.testing.expectEqual(@as(u8, 0x01), conn.send_buf[4]); // END_STREAM
     try std.testing.expectEqual(@as(u64, 100 - 7), conn.srv_conn_window);
+}
+
+test "canOpenStream gate" {
+    // 默认放行：远未到流 ID / 并发 / 缓冲上限
+    try std.testing.expect(canOpenStream(1, 0, 100, 0, 64, 32768));
+
+    // 流 ID 触及上限（>= 0x7FFF_FF00）→ 拒绝
+    try std.testing.expect(!canOpenStream(0x7F_FF_FF_00, 0, 100, 0, 64, 32768));
+    try std.testing.expect(canOpenStream(0x7F_FF_FE_FF, 0, 100, 0, 64, 32768));
+
+    // 活动流数达到 max_streams → 拒绝；仍有一个空位 → 放行
+    try std.testing.expect(!canOpenStream(1, 100, 100, 0, 64, 32768));
+    try std.testing.expect(canOpenStream(1, 99, 100, 0, 64, 32768));
+
+    // HEADERS 帧（9 + hpack）恰好越界 1 字节 → 拒绝；恰好填满 → 放行
+    try std.testing.expect(!canOpenStream(1, 0, 100, 32768 - 9 - 64 + 1, 64, 32768));
+    try std.testing.expect(canOpenStream(1, 0, 100, 32768 - 9 - 64, 64, 32768));
 }
