@@ -77,3 +77,8 @@ jobs:
       - name: H2 integration gate (nginx TLS + ALPN h2)
         working-directory: zlbench
         run: bash scripts/test_integration.sh
+
+      # 服务端收链回归：用 nginx keepalive_requests 拉高收链频率，验证 H1 闭环识别 Connection: close
+      - name: H1 keep-alive close gate (nginx keepalive_requests)
+        working-directory: zlbench
+        run: bash scripts/test_h1_keepalive_close.sh
