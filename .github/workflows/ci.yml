@@ -46,6 +46,13 @@ jobs:
           sudo ln -sf "/opt/zig-linux-x86_64-${ZIG_VERSION}/zig" /usr/local/bin/zig
           zig version
 
+      - name: zig fmt check (project sources)
+        working-directory: zlbench
+        run: |
+          files=$(git ls-files '*.zig' | grep -v -E '^(zig-pkg|vendor)/')
+          echo "zig fmt --check on $(echo "$files" | wc -l) project source files"
+          zig fmt --check $files
+
       - name: Build ngtcp2 ${{ env.NGTCP2_VERSION }} from source
         run: |
           git clone --depth 1 --branch "v${NGTCP2_VERSION}" https://github.com/ngtcp2/ngtcp2.git /tmp/ngtcp2
