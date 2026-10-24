@@ -2,12 +2,13 @@
 # zlbench integration gate (fail-closed for HTTP/2 over TLS).
 #
 #   Hard gate : HTTP/2 via nginx (TLS + ALPN h2) -- must pass, else exit 1.
-#   HTTP/3    : NOT gated. The zlbench H3 client uses a hand-written QPACK
-#               (static-table only) encoder that is NOT interoperable with
-#               strict third-party H3 decoders (e.g. aioquic). H3 is therefore
-#               an EXPERIMENTAL capability covered by unit/frame-level tests
-#               only. No end-to-end metric is fabricated and no Python H3
-#               server is used.
+#   HTTP/3    : NOT gated here. The hand-written QPACK (static-table only)
+#               encoder IS decodable by a strict third-party implementation
+#               (aioquic / pylsqpack) -- proven by scripts/h3_interop_smoke.sh.
+#               That smoke run is single-shot, fixed-response and loopback-only,
+#               so it cannot act as a regression gate. H3 stays EXPERIMENTAL:
+#               dynamic table, trailers, push and DATAGRAM are unimplemented
+#               and unverified. Do NOT read the H2 gate as covering H3.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -116,7 +117,9 @@ fi
 echo "HTTP/2 gate: PASS"
 
 echo ""
-echo "NOTE: HTTP/3 is EXPERIMENTAL and intentionally NOT gated (hand-written QPACK"
-echo "      static-table client; no end-to-end interop claim; no Python H3 server)."
+echo "NOTE: HTTP/3 is EXPERIMENTAL and intentionally NOT gated here. Interop with a"
+echo "      strict third-party decoder (aioquic/pylsqpack) is proven only within the"
+echo "      narrow single-shot scope of scripts/h3_interop_smoke.sh; broader H3"
+echo "      capability conformance (dynamic table, trailers, push, DATAGRAM) is NOT claimed."
 echo ""
 echo "INTEGRATION_GATE_RESULT=PASS (H2 hard gate green; H3 experimental, ungated)"

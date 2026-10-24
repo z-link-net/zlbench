@@ -2,7 +2,7 @@
 
 `zlbench` 是纯 **Zig 0.16** 原生开发的高性能商业级全协议压测与容量质量门禁引擎。**彻底剔除所有外部 Python 与 Shell 脚本依赖**，以单个独立编译、零依赖的高性能二进制，提供对标 `wrk`（HTTP/1.1）与 `h2load`（HTTP/2）的极速压测能力，并内建分布式集群调度、自适应闭环拐点探测、现代可视化大屏与面向外部项目 CI/CD 流程的自动化门禁 REST API。
 
-> **口径说明**：`zlbench` **运行时二进制零外部脚本依赖**；仓库另在 `scripts/` 下提供纯测试用途的 CI 门禁（`test_cli_gate.py`、`test_integration.sh`），以及 `ci/` 下的跨项目流水线集成模板，这些**不参与产品运行时**。
+> **口径说明**：`zlbench` **运行时二进制零外部脚本依赖**；仓库另在 `scripts/` 下提供纯测试用途的 CI 门禁（`test_cli_gate.py`、`test_integration.sh`）与一个 HTTP/3 第三方互操作冒烟（`h3_interop_smoke.sh` + `h3_aioquic_server.py`，需 Python 依赖、不入门禁），以及 `ci/` 下的跨项目流水线集成模板，这些**不参与产品运行时**。
 
 ---
 
@@ -68,7 +68,9 @@ zlbench/
 │
 ├── scripts/                           # 纯测试用途 CI 门禁（不参与产品运行时）
 │   ├── test_cli_gate.py               # CLI/JSON 正确性 fail-closed 门禁（本地回环 fixture）
-│   └── test_integration.sh            # HTTP/2 端到端硬性门禁 (nginx TLS)；HTTP/3 实验性、不纳入门禁
+│   ├── test_integration.sh            # HTTP/2 端到端硬性门禁 (nginx TLS)；HTTP/3 实验性、不纳入门禁
+│   ├── h3_interop_smoke.sh            # H3 跟第三方服务端（aioquic）的互操作冒烟（非门禁）
+│   └── h3_aioquic_server.py           # 上述冒烟用的 aioquic HTTP/3 服务端（逐条打印解出的请求头）
 │
 ├── ci/                                # 跨项目 CI/CD 自动化流水线集成
 │   ├── curl_perf_gate.sh              # 便携式门禁脚本 (Fail-Closed)
@@ -91,7 +93,7 @@ zlbench/
 | 能力维度 | 特性与设计 | 优势说明 |
 |:---|:---|:---|
 | **纯 Native 架构** | 100% 纯 Zig 0.16 零分配事件驱动模型 | 单文件自包含可执行（静态链接 OpenSSL），运行期无 Python 环境要求、无 wrk/h2load 依赖、无外部 Shell 胶水 |
-| **全协议栈原生支持** | HTTP/1.1、HTTP/2、**HTTP/3 (QUIC) [实验性]**、**WebSocket (RFC 6455)**、**gRPC (真实 HTTP/2 帧层 + 5 字节 Envelope + Protobuf)** | 原生零拷贝帧编解码与多路复用；H1/H2 端到端已由 nginx 集成门禁验证。**HTTP/3 为实验性能力**：手写 QPACK（静态表）客户端与严格第三方 H3 服务器未完成互通验证，**不纳入集成门禁**，正确性仅以单元/帧层测试覆盖为准，见「已知限制」 |
+| **全协议栈原生支持** | HTTP/1.1、HTTP/2、**HTTP/3 (QUIC) [实验性]**、**WebSocket (RFC 6455)**、**gRPC (真实 HTTP/2 帧层 + 5 字节 Envelope + Protobuf)** | 原生零拷贝帧编解码与多路复用；H1/H2 端到端已由 nginx 集成门禁验证。**HTTP/3 为实验性能力**：手写 QPACK（静态表）客户端已在受限范围内与第三方实现（aioquic/pylsqpack）完成互操作冒烟（`scripts/h3_interop_smoke.sh`，不纳入硬门禁），能力面主张仅限该脚本范围，见「已知限制」 |
 | **IPv4 / IPv6 原生双栈** | `address.zig` 支持 `[::1]` 语法、`AF_INET6` 原生套接字、DNS 双栈解析 | 支持 `-6`/`--ipv6` 或 `-4`/`--ipv4` 强制协议栈偏好 |
 | **有状态会话事务链** | 动态模板引擎（UUID v4、递增计数器、毫秒时间戳）+ 上下文变量提取 | 支持多步事务链（登录 $\to$ 提取 Token $\to$ 加购 $\to$ 结算）高保真业务仿真 |
 | **超大规模 Agent 模式** | `agent.zig` 轻量 Daemon Agent + T0 纳秒发射屏障对齐 | 彻底消除跨网络 SSH 启动抖动，支持 500+ 发压机分布式毫秒级微秒级齐发 |
@@ -217,7 +219,8 @@ performance-gate:
 
 - **TLS 证书校验（默认关闭，opt-in）**：压测常针对自签名测试端点，默认 `SSL_VERIFY_NONE`。
   对 `https`/`wss`/`grpcs` 目标传入 `--verify-tls` 即启用**证书链校验 + 系统根证书 + 主机名匹配**；
-  未启用时运行前会打印明确告警。
+  未启用时运行前会打印明确告警。**HTTP/3 例外**：H3 走手写 TLS（仅密钥派生 + Finished 校验），
+  不具备任何证书校验能力，因此 `--h3 --verify-tls` 被 fail-closed 拒绝，而不是被静默忽略。
 - **CI/CD REST API 鉴权**：设置环境变量 `ZLBENCH_API_TOKEN` 后，所有写操作端点要求
   `Authorization: Bearer <token>`（或 `X-API-Token`）精确匹配；未配置令牌时 API 无鉴权，
   仅应在可信内网/本地运行（启动横幅会告警）。
@@ -228,10 +231,12 @@ performance-gate:
   (`isSafeUrlForShell`)，拒绝含 shell 元字符的输入，fail-closed 阻断注入。
 - **IPv6 双栈**：全引擎（H1/H2/H3/WebSocket/gRPC + capacity/chaos）已统一
   `sockaddr_storage` + 真实 `socklen_t`，支持 `[::1]` 字面量与 DNS 双栈解析、`-6`/`-4` 偏好。
-- **HTTP/3 = 实验性（不纳入门禁）**：HTTP/3 客户端使用手写 QPACK（仅静态表，无动态表更新），
-  与严格遵循 RFC 的第三方 H3 服务器（如 aioquic）在 HEADERS 字段编码上未完成互通验证。因此
-  H3 明确定位为**实验性能力**：集成门禁不覆盖 H3、不宣称端到端互通、不使用任何 Python H3 服务端，
-  其正确性仅由单元/帧层测试保证。生产关键路径请选用 H1/H2。
+- **HTTP/3 = 实验性（不纳入硬门禁）**：HTTP/3 客户端使用手写 QPACK（仅静态表，无动态表更新）。
+  已用 `scripts/h3_interop_smoke.sh` + aioquic（内部为 pylsqpack 严格解码器）做互操作冒烟：
+  静态表编码的请求 HEADERS 可被对端完整解出（4 个伪头逐字正确），双向零失败、零超时。
+  但这只证明**本冒烟覆盖的方向**（单响应形态、本机回环、不校验证书），不证明 H3 协议栈的
+  整体 RFC 符合度：动态表、trailers、push、DATAGRAM、连接迁移等能力面未实现也未验证，
+  因此 H3 仍不纳入硬门禁（单次冒烟不足以拦住稳定回归）。生产关键路径请选用 H1/H2。
 - **分布式加权聚合口径**：多 Agent 指标聚合为各节点窗口内 QPS/分位数的加权合并，
   为近似估计（非全局精确重算），已在 `cluster.zig` 源码注释明示。
 
