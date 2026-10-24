@@ -200,7 +200,8 @@ fn handleWsWritable(
         ws_frame.computeSecWebSocketAccept(&conn.sec_key, &conn.expected_accept);
 
         var req_buf: [1024]u8 = undefined;
-        const req_str = std.fmt.bufPrint(&req_buf,
+        const req_str = std.fmt.bufPrint(
+            &req_buf,
             "GET {s} HTTP/1.1\r\n" ++
                 "Host: {s}:{d}\r\n" ++
                 "Upgrade: websocket\r\n" ++

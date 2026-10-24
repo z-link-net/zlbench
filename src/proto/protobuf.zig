@@ -5,7 +5,7 @@ pub const WireType = enum(u3) {
     fixed64 = 1,
     length_delimited = 2,
     start_group = 3, // 已废弃
-    end_group = 4,   // 已废弃
+    end_group = 4, // 已废弃
     fixed32 = 5,
 };
 

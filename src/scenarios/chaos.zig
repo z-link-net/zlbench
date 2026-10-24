@@ -259,18 +259,18 @@ pub fn runChaos(
             }
 
             res.injected_events = established;
-                res.sut_survived = (burst_success > 0);
-                if (lat.count > 0) {
-                    res.burst_p99_ms = @as(f64, @floatFromInt(lat.percentile(99.0))) / 1_000_000.0;
-                }
-                res.success = (burst_success >= (established * 95) / 100);
-                res.verdict = if (res.success) "PASS" else "FAIL";
+            res.sut_survived = (burst_success > 0);
+            if (lat.count > 0) {
+                res.burst_p99_ms = @as(f64, @floatFromInt(lat.percentile(99.0))) / 1_000_000.0;
+            }
+            res.success = (burst_success >= (established * 95) / 100);
+            res.verdict = if (res.success) "PASS" else "FAIL";
 
-                std.debug.print("    Send Summary:     {d} ok, {d} failed\n", .{ sends_ok, sends_err });
-                std.debug.print("    Recv Breakdown:   {d} ok, {d} eof/closed, {d} err, {d} timeout/unnotified\n", .{ burst_success, recv_eof, recv_err, unnotified });
-                std.debug.print("    Burst Completed:  {d}/{d} responses received\n", .{ burst_success, established });
-                std.debug.print("    Burst P99:        {d:.2} ms\n", .{res.burst_p99_ms});
-                std.debug.print("    Stall Verdict:    {s}\n\n", .{res.verdict});
+            std.debug.print("    Send Summary:     {d} ok, {d} failed\n", .{ sends_ok, sends_err });
+            std.debug.print("    Recv Breakdown:   {d} ok, {d} eof/closed, {d} err, {d} timeout/unnotified\n", .{ burst_success, recv_eof, recv_err, unnotified });
+            std.debug.print("    Burst Completed:  {d}/{d} responses received\n", .{ burst_success, established });
+            std.debug.print("    Burst P99:        {d:.2} ms\n", .{res.burst_p99_ms});
+            std.debug.print("    Stall Verdict:    {s}\n\n", .{res.verdict});
         },
     }
 

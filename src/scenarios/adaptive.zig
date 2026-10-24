@@ -319,4 +319,3 @@ test "AdaptiveResult safe concurrency and knee-point logic" {
     try std.testing.expectEqual(@as(f64, 60000.0), res.knee_point_qps);
     try std.testing.expect(!res.circuit_broken);
 }
-

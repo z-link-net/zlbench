@@ -326,4 +326,3 @@ test "report formatting generators" {
         try std.testing.expect(std.mem.indexOf(u8, bw_prom.list.items, "zlbench_ladder_step_qps") != null);
     }
 }
-

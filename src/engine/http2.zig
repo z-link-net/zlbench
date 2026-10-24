@@ -369,10 +369,10 @@ pub const Http2Conn = struct {
         // Length=6 (0x00, 0x00, 0x06), Type=4 (SETTINGS), Flags=0, StreamID=0
         const settings_frame = [_]u8{
             0x00, 0x00, 0x06, // Length: 6
-            0x04,             // Type: SETTINGS
-            0x00,             // Flags: 0
+            0x04, // Type: SETTINGS
+            0x00, // Flags: 0
             0x00, 0x00, 0x00, 0x00, // Stream: 0
-            0x00, 0x02,       // SETTINGS_ENABLE_PUSH
+            0x00, 0x02, // SETTINGS_ENABLE_PUSH
             0x00, 0x00, 0x00, 0x00, // Value: 0
         };
         @memcpy(self.send_buf[offset .. offset + settings_frame.len], &settings_frame);
@@ -942,7 +942,6 @@ pub const Http2Conn = struct {
             .idle, .backoff, .closed => {},
         }
     }
-
 
     /// 是否存在测量窗口内的在途流（用于区分"空闲连接被服务端回收"与"在途请求失败"）
     fn hasMeasuredInflight(self: *const Http2Conn) bool {

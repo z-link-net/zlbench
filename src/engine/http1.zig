@@ -354,7 +354,6 @@ pub const Http1Conn = struct {
         }
     }
 
-
     /// 是否存在测量窗口内的在途请求（用于区分"空闲连接被服务端回收"与"在途请求失败"）
     fn hasMeasuredInflight(self: *const Http1Conn) bool {
         var i: usize = 0;
@@ -512,7 +511,7 @@ pub const Http1Conn = struct {
                         _ = c.epoll_ctl(epoll_fd, c.EPOLL_CTL_MOD, self.fd, &ev);
                         return false;
                     }
-                    if (self.hasMeasuredInflight())                     if (self.hasMeasuredInflight()) m.recordReadWriteErrorAt(time.nanoTimestamp());
+                    if (self.hasMeasuredInflight()) if (self.hasMeasuredInflight()) m.recordReadWriteErrorAt(time.nanoTimestamp());
                     self.cleanup(epoll_fd);
                     try self.startConnect(epoll_fd, m);
                     return false;

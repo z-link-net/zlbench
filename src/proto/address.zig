@@ -145,13 +145,13 @@ pub fn resolveHostDualStack(allocator: std.mem.Allocator, raw_host: []const u8, 
 
     if (ai.ai_family == c.AF_INET6) {
         const sa6: *const c.sockaddr_in6 = @ptrCast(@alignCast(ai.ai_addr));
-        const p = c.inet_ntop(c.AF_INET6, @constCast(@ptrCast(&sa6.sin6_addr)), &out, out.len);
+        const p = c.inet_ntop(c.AF_INET6, @ptrCast(@constCast(&sa6.sin6_addr)), &out, out.len);
         if (p == null) return error.DnsResolutionFailed;
         const s = std.mem.span(@as([*c]const u8, @ptrCast(p)));
         return .{ .ip = try allocator.dupe(u8, s), .family = .ipv6 };
     } else {
         const sa4: *const c.sockaddr_in = @ptrCast(@alignCast(ai.ai_addr));
-        const p = c.inet_ntop(c.AF_INET, @constCast(@ptrCast(&sa4.sin_addr)), &out, out.len);
+        const p = c.inet_ntop(c.AF_INET, @ptrCast(@constCast(&sa4.sin_addr)), &out, out.len);
         if (p == null) return error.DnsResolutionFailed;
         const s = std.mem.span(@as([*c]const u8, @ptrCast(p)));
         return .{ .ip = try allocator.dupe(u8, s), .family = .ipv4 };
