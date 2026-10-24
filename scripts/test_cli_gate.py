@@ -153,6 +153,9 @@ def main():
             (["-s", "0", f"{base}/ok"], "zero streams"),
             (["--totally-bogus-flag", f"{base}/ok"], "unknown flag"),
             (["-p", "bogus", f"{base}/ok"], "invalid protocol"),
+            # H3 的手写 TLS 没有证书校验能力，--verify-tls 对它是空转，必须拒绝而非默不作声
+            (["--h3", "--verify-tls", "-d", "1s", f"{base}/ok"],
+             "--verify-tls combined with --h3"),
         ]
         for argv, label in arg_cases:
             r = run(argv, timeout=20)

@@ -600,6 +600,14 @@ pub const Config = struct {
             return error.InvalidArgument;
         }
 
+        // HTTP/3 走手写 TLS（proto/quic_client_tls.zig）：只做密钥派生与 Finished 校验，
+        // 没有任何证书链 / 域名校验能力。若允许 `--verify-tls --h3` 共存，用户会以为开了校验
+        // 而实际被静忽略，所以 fail-closed 直接拒绝这个组合。
+        if (config.verify_tls and config.proto == .h3) {
+            std.debug.print("Error: --verify-tls is not supported for HTTP/3 (the QUIC TLS stack performs no certificate validation)\n", .{});
+            return error.InvalidArgument;
+        }
+
         return config;
     }
 
@@ -1047,6 +1055,24 @@ test "parseDuration supports h/d/us and bare seconds" {
 test "Config rejects zero connections" {
     const args = [_][]const u8{ "zlbench", "-c", "0", "http://127.0.0.1/" };
     try std.testing.expectError(error.InvalidArgument, Config.parseArgs(std.testing.allocator, &args));
+}
+
+// H3 不具备证书校验能力，--verify-tls 对它是空转，必须拒绝而不是默不作声。
+test "Config rejects --verify-tls with h3" {
+    const args = [_][]const u8{ "zlbench", "--h3", "--verify-tls", "-d", "1s", "https://127.0.0.1/" };
+    try std.testing.expectError(error.InvalidArgument, Config.parseArgs(std.testing.allocator, &args));
+}
+
+test "Config accepts --verify-tls for h2 and plain h3" {
+    const with_h2 = [_][]const u8{ "zlbench", "--h2", "--verify-tls", "-d", "1s", "https://127.0.0.1/" };
+    var cfg = try Config.parseArgs(std.testing.allocator, &with_h2);
+    defer cfg.deinit(std.testing.allocator);
+    try std.testing.expect(cfg.verify_tls);
+
+    const plain_h3 = [_][]const u8{ "zlbench", "--h3", "-d", "1s", "https://127.0.0.1/" };
+    var cfg3 = try Config.parseArgs(std.testing.allocator, &plain_h3);
+    defer cfg3.deinit(std.testing.allocator);
+    try std.testing.expect(!cfg3.verify_tls);
 }
 
 test "Config accepts --warmup" {
