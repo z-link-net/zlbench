@@ -353,7 +353,7 @@ pub const Http1Conn = struct {
                         _ = c.epoll_ctl(epoll_fd, c.EPOLL_CTL_MOD, self.fd, &ev);
                         return false;
                     }
-                    if (session.hasMeasuredInflight(self)) if (session.hasMeasuredInflight(self)) m.recordReadWriteErrorAt(time.nanoTimestamp());
+                    if (session.hasMeasuredInflight(self)) m.recordReadWriteErrorAt(time.nanoTimestamp());
                     self.cleanup(epoll_fd);
                     try self.startConnect(epoll_fd, m);
                     return false;
