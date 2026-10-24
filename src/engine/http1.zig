@@ -59,6 +59,10 @@ pub const Http1Conn = struct {
     interim_1xx: bool = false,
     // 204/304/HEAD：无 body，头块解析完成即完成响应
     no_body: bool = false,
+    /// 服务端以 `Connection: close` 宣告本次响应后收链（keepalive 窗口到期或请求数超限）。
+    /// 闭环压测若忽略它，下一个请求会被写进「必关」的连接里，100% 拿不到响应并被记成
+    /// requests_failed（读侧 EOF 分支不记 errors_read_write，所以看起来像无来由的尾数失败）。
+    server_requested_close: bool = false,
 
     start_time_ns: u64 = 0,
     hs_start_ns: u64 = 0,
@@ -317,6 +321,14 @@ pub const Http1Conn = struct {
                     self.chunk_remaining = 0;
                     self.chunk_state = .size;
 
+                    // 服务端已宣告收链且无在飞请求：先干净重连，别把下一个请求写进必关的连接。
+                    // 判据用 in_flight == 0，保证 Pipelining 下等所有在飞响应都完结后才关。
+                    if (self.server_requested_close and self.in_flight == 0) {
+                        self.cleanup(epoll_fd);
+                        try self.startConnect(epoll_fd, m);
+                        return;
+                    }
+
                     if (self.in_flight < self.pipeline) {
                         self.state = .sending_request;
                         self.request_sent = 0;
@@ -497,6 +509,7 @@ pub const Http1Conn = struct {
         }
         self.state = .closed;
         self.in_flight = 0;
+        self.server_requested_close = false;
         self.sample_head = 0;
         self.sample_count = 0;
         self.pending_request = false;

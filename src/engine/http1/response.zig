@@ -97,6 +97,14 @@ pub fn parseStatusAndHeaders(self: *Http1Conn, headers: []const u8) void {
         self.body_mode = .headers;
         return;
     }
+    // Connection 头决定本条最终响应后服务端是否收链。必须放在各 early-return 之前，
+    // 否则 chunked / Content-Length / 204 等常见分支会提前返回，永远读不到这个判定。
+    // 缺失即 keep-alive（HTTP/1.1 默认），所以显式复位，不让上一条的宣告残留到本条。
+    self.server_requested_close = if (findHeaderValue(headers, "connection")) |conn|
+        containsIgnoreCase(conn, "close")
+    else
+        false;
+
     // 204/304/HEAD：响应无 body，头块结束即完成（204 禁止带 Content-Length）
     if (self.last_status == 204 or self.last_status == 304 or self.method_is_head) {
         self.no_body = true;
@@ -362,6 +370,49 @@ test "H1 chunked body completes when final CRLF arrives in a later read" {
     conn.recv_len = 2;
     try std.testing.expect(try checkResponseComplete(&conn, &m));
     try std.testing.expectEqual(@as(usize, 0), conn.recv_len);
+}
+
+// 服务端收链宣告必须被识别：否则闭环会把下一个请求写进必关的连接，该请求 100% 变成
+// requests_failed（而读侧 EOF 分支不记 errors_read_write，现象上就是无来由的尾数失败）。
+test "H1 Connection close arms server_requested_close" {
+    var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
+    defer conn.deinit();
+    var m: metrics.WorkerMetrics = .{};
+    const resp = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
+    @memcpy(conn.recv_buf[0..resp.len], resp);
+    conn.recv_len = resp.len;
+    try std.testing.expect(try checkResponseComplete(&conn, &m));
+    try std.testing.expect(conn.server_requested_close);
+}
+
+test "H1 keep-alive response clears stale server_requested_close" {
+    var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
+    defer conn.deinit();
+    var m: metrics.WorkerMetrics = .{};
+    const closing = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx";
+    @memcpy(conn.recv_buf[0..closing.len], closing);
+    conn.recv_len = closing.len;
+    try std.testing.expect(try checkResponseComplete(&conn, &m));
+    try std.testing.expect(conn.server_requested_close);
+
+    // 重连后的下一条响应不带 Connection 头：显式复位，不能把上一条的宣告当成本轮结论
+    const alive = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx";
+    @memcpy(conn.recv_buf[0..alive.len], alive);
+    conn.recv_len = alive.len;
+    try std.testing.expect(try checkResponseComplete(&conn, &m));
+    try std.testing.expect(!conn.server_requested_close);
+}
+
+test "H1 204 with Connection close still arms server_requested_close" {
+    var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
+    defer conn.deinit();
+    var m: metrics.WorkerMetrics = .{};
+    const resp = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+    @memcpy(conn.recv_buf[0..resp.len], resp);
+    conn.recv_len = resp.len;
+    try std.testing.expect(try checkResponseComplete(&conn, &m));
+    try std.testing.expectEqual(@as(u16, 204), conn.last_status);
+    try std.testing.expect(conn.server_requested_close);
 }
 
 test "H1 chunked trailers are skipped and do not corrupt next response" {
