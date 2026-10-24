@@ -5,6 +5,7 @@ pub const time = @import("../stats/time.zig");
 pub const qpack = @import("../proto/qpack.zig");
 pub const quic_tls = @import("../proto/quic_client_tls.zig");
 pub const address = @import("../proto/address.zig");
+const conn_fsm = @import("conn_fsm.zig");
 pub const zlquic = @import("zlquic");
 pub const cp = zlquic.crypto_provider;
 pub const ngtcp2_crypto = zlquic.engine.crypto;
@@ -240,16 +241,7 @@ pub const Http3Conn = struct {
     pub fn startConnect(self: *Http3Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) anyerror!void {
         self.metrics = m;
         // 重连退避门
-        if (self.state == .closed) {
-            self.reconnect_attempts += 1;
-            const now = time.nanoTimestamp();
-            const shift: u6 = @intCast(@min(self.reconnect_attempts, @as(u32, 6)));
-            self.next_retry_ns = now + @min(@as(u64, 100_000_000) << shift, 5_000_000_000);
-            if (now < self.next_retry_ns) {
-                self.state = .backoff;
-                return;
-            }
-        }
+        if (conn_fsm.gateReconnect(self, time.nanoTimestamp())) return;
         if (self.awaiting_rate) {
             self.awaiting_rate = false;
             m.awaiting_rate_count -= 1;
@@ -769,14 +761,8 @@ pub const Http3Conn = struct {
         // 如果握手完成，将状态提升为 .active
         if (self.state == .handshaking and c.ngtcp2_conn_get_handshake_completed(self.conn.?) != 0) {
             self.state = .active;
-            if (!self.hs_done) {
-                self.hs_done = true;
-                self.reconnect_attempts = 0; // 握手成功，清零退避计数
-                if (self.metrics) |m_val| {
-                    const now_hs = time.nanoTimestamp();
-                    m_val.recordHandshakeAt(now_hs - self.hs_start_ns, now_hs);
-                }
-            }
+            // 握手完成记账与退避清零收敛到 conn_fsm（metrics 可能尚未挂上，故传可空指针）
+            conn_fsm.noteHandshakeDone(self, self.metrics, time.nanoTimestamp());
         }
 
         // 尝试发送握手响应或数据包
@@ -799,24 +785,20 @@ pub const Http3Conn = struct {
 
     fn scheduleReconnect(self: *Http3Conn, epoll_fd: c_int) void {
         self.cleanup(epoll_fd);
-        self.reconnect_attempts += 1;
-        const now = time.nanoTimestamp();
-        const shift: u6 = @intCast(@min(self.reconnect_attempts, @as(u32, 6)));
-        self.next_retry_ns = now + @min(@as(u64, 100_000_000) << shift, 5_000_000_000);
-        self.state = .backoff;
+        conn_fsm.armBackoff(self, time.nanoTimestamp());
     }
 
     pub fn maintain(self: *Http3Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics, now: u64, timeout_ns: u64) void {
         switch (self.state) {
             .backoff => {
-                if (now >= self.next_retry_ns) {
+                if (conn_fsm.backoffExpired(self, now)) {
                     self.startConnect(epoll_fd, m) catch {};
                 }
             },
             .handshaking, .active => {
                 const expecting = self.state == .handshaking or
                     (self.state == .active and self.active_stream_count > 0);
-                if (expecting and self.last_activity_ns != 0 and now - self.last_activity_ns > timeout_ns) {
+                if (expecting and conn_fsm.isIdleTimeout(self, now, timeout_ns)) {
                     m.recordTimeoutErrorAt(time.nanoTimestamp());
                     self.scheduleReconnect(epoll_fd);
                 }

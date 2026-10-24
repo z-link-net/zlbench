@@ -3,6 +3,7 @@ pub const metrics = @import("../stats/metrics.zig");
 pub const cli = @import("../cli.zig");
 pub const time = @import("../stats/time.zig");
 pub const address = @import("../proto/address.zig");
+const conn_fsm = @import("conn_fsm.zig");
 // 拆分后的子模块（engine/http1/）：本文件保留连接生命周期与事件泵。
 pub const response = @import("http1/response.zig");
 pub const session = @import("http1/session.zig");
@@ -10,18 +11,8 @@ pub const session = @import("http1/session.zig");
 pub const BodyMode = response.BodyMode;
 pub const ChunkState = response.ChunkState;
 
-pub const c = @cImport({
-    @cInclude("sys/epoll.h");
-    @cInclude("sys/socket.h");
-    @cInclude("netinet/in.h");
-    @cInclude("netinet/tcp.h");
-    @cInclude("arpa/inet.h");
-    @cInclude("fcntl.h");
-    @cInclude("unistd.h");
-    @cInclude("errno.h");
-    @cInclude("openssl/ssl.h");
-    @cInclude("openssl/err.h");
-});
+// C 绑定统一收口在 engine/csys.zig：跨模块传递的 opaque 类型必须来自同一个 @cImport 块。
+pub const c = @import("csys.zig").c;
 
 pub const Http1State = enum {
     idle,
@@ -188,23 +179,15 @@ pub const Http1Conn = struct {
     pub fn startConnect(self: *Http1Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) anyerror!void {
         self.metrics_ptr = m;
         // 重连退避门：错误路径先 cleanup 置 .closed 再调本函数，借此识别"重连"并指数退避，防风暴
-        if (self.state == .closed) {
-            self.reconnect_attempts += 1;
-            const now = time.nanoTimestamp();
-            const shift: u6 = @intCast(@min(self.reconnect_attempts, @as(u32, 6)));
-            self.next_retry_ns = now + @min(@as(u64, 100_000_000) << shift, 5_000_000_000);
-            if (now < self.next_retry_ns) {
-                self.state = .backoff;
-                return;
-            }
-        }
+        if (conn_fsm.gateReconnect(self, time.nanoTimestamp())) return;
         if (self.awaiting_rate) {
             self.awaiting_rate = false;
             m.awaiting_rate_count -= 1;
         }
         self.cleanup(epoll_fd);
 
-        const sock = c.socket(self.target_addr.ss_family, c.SOCK_STREAM | c.SOCK_NONBLOCK, 0);
+        // 建链原语见 engine/conn_fsm.zig：非阻塞 socket + 通用选项 + 源地址绑定
+        const sock = conn_fsm.openStreamSocket(self, 1024 * 1024);
         if (sock < 0) {
             m.recordConnectErrorAt(time.nanoTimestamp());
             self.scheduleReconnect(epoll_fd);
@@ -212,61 +195,25 @@ pub const Http1Conn = struct {
         }
         self.fd = sock;
 
-        const one: c_int = 1;
-        _ = c.setsockopt(self.fd, c.IPPROTO_TCP, c.TCP_NODELAY, &one, @sizeOf(c_int));
-        _ = c.setsockopt(self.fd, c.SOL_SOCKET, c.SO_REUSEADDR, &one, @sizeOf(c_int));
-        const buf_size: c_int = 1024 * 1024;
-        _ = c.setsockopt(self.fd, c.SOL_SOCKET, c.SO_RCVBUF, &buf_size, @sizeOf(c_int));
-        _ = c.setsockopt(self.fd, c.SOL_SOCKET, c.SO_SNDBUF, &buf_size, @sizeOf(c_int));
-
-        if (self.bind_ip) |bip| {
-            // IP_BIND_ADDRESS_NO_PORT (Linux 4.2+): 延迟本地短暂端口分配至 connect()，防止单 IP 高并发端口耗尽（仅 IPv4 语义）
-            if (self.target_addr.ss_family == c.AF_INET) {
-                _ = c.setsockopt(self.fd, c.IPPROTO_IP, 24, &one, @sizeOf(c_int));
-            }
-            // 绑定地址族必须与目标一致，不一致时静默跳过绑定而不是绑错地址
-            if (address.parseBindLiteral(bip)) |b| {
-                if (b.sa.ss_family == self.target_addr.ss_family) {
-                    _ = c.bind(self.fd, @ptrCast(&b.sa), b.len);
-                }
-            }
-        }
-
         self.hs_start_ns = time.nanoTimestamp();
         self.hs_done = false;
         self.last_activity_ns = self.hs_start_ns;
 
-        const res = c.connect(self.fd, @ptrCast(&self.target_addr), self.target_addr_len);
-        if (res == 0) {
-            try self.onTcpConnected(epoll_fd, m);
-        } else {
-            const err = std.c._errno().*;
-            if (err == c.EINPROGRESS) {
-                self.state = .connecting_tcp;
-                var ev = c.epoll_event{
-                    .events = c.EPOLLOUT | c.EPOLLERR | c.EPOLLHUP | c.EPOLLET,
-                    .data = .{ .u64 = @as(u64, @intCast(self.id)) },
-                };
-                if (c.epoll_ctl(epoll_fd, c.EPOLL_CTL_ADD, self.fd, &ev) < 0) {
-                    m.recordConnectErrorAt(time.nanoTimestamp());
-                    self.scheduleReconnect(epoll_fd);
-                    return;
-                }
-            } else {
+        switch (conn_fsm.startTcpConnect(self, epoll_fd)) {
+            .immediate => try self.onTcpConnected(epoll_fd, m),
+            // 异步 connect：EPOLLOUT 兴趣已挂好，等事件回来再走 onTcpConnected
+            .in_progress => {},
+            .failed => {
                 m.recordConnectErrorAt(time.nanoTimestamp());
                 self.scheduleReconnect(epoll_fd);
-            }
+            },
         }
     }
 
     /// 内部失败时安排指数退避重连（cleanup + 退避态）
     fn scheduleReconnect(self: *Http1Conn, epoll_fd: c_int) void {
         self.cleanup(epoll_fd);
-        self.reconnect_attempts += 1;
-        const now = time.nanoTimestamp();
-        const shift: u6 = @intCast(@min(self.reconnect_attempts, @as(u32, 6)));
-        self.next_retry_ns = now + @min(@as(u64, 100_000_000) << shift, 5_000_000_000);
-        self.state = .backoff;
+        conn_fsm.armBackoff(self, time.nanoTimestamp());
     }
 
     /// 由 Worker 周期调用：超时检测 + 退避到期重试
@@ -274,14 +221,14 @@ pub const Http1Conn = struct {
         self.metrics_ptr = m;
         switch (self.state) {
             .backoff => {
-                if (now >= self.next_retry_ns) {
+                if (conn_fsm.backoffExpired(self, now)) {
                     self.startConnect(epoll_fd, m) catch {};
                 }
             },
             .connecting_tcp, .tls_handshaking, .reading_response => {
                 const expecting = (self.state == .reading_response and self.in_flight > 0) or
                     self.state == .connecting_tcp or self.state == .tls_handshaking;
-                if (expecting and self.last_activity_ns != 0 and now - self.last_activity_ns > timeout_ns) {
+                if (expecting and conn_fsm.isIdleTimeout(self, now, timeout_ns)) {
                     m.recordTimeoutErrorAt(time.nanoTimestamp());
                     self.scheduleReconnect(epoll_fd);
                 }
@@ -293,60 +240,35 @@ pub const Http1Conn = struct {
     pub fn onTcpConnected(self: *Http1Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) anyerror!void {
         if (self.is_tls) {
             if (self.ssl == null and self.ssl_ctx != null) {
-                self.ssl = c.SSL_new(self.ssl_ctx);
-                _ = c.SSL_set_fd(self.ssl, self.fd);
-                _ = c.SSL_set_connect_state(self.ssl);
-                // SNI（虚拟主机/CDN 必需；IP 时服务端忽略）
-                if (self.host.len > 0) {
-                    const host_c = std.fmt.allocPrintSentinel(std.heap.c_allocator, "{s}", .{self.host}, 0) catch null;
-                    if (host_c) |h| {
-                        _ = c.SSL_set_tlsext_host_name(self.ssl, h.ptr);
-                        std.heap.c_allocator.free(h);
-                    }
-                }
+                conn_fsm.setupClientSsl(self, self.ssl_ctx, null);
             }
             self.state = .tls_handshaking;
             _ = try self.driveTlsHandshake(epoll_fd, m);
         } else {
-            if (!self.hs_done) {
-                self.hs_done = true;
-                self.reconnect_attempts = 0; // 握手成功，清零退避计数
-                const now = time.nanoTimestamp();
-                m.recordHandshakeAt(now - self.hs_start_ns, now);
-            }
+            conn_fsm.noteHandshakeDone(self, m, time.nanoTimestamp());
             session.resetForNewRequest(self, epoll_fd, m);
             try self.driveLoop(epoll_fd, m);
         }
     }
 
     fn driveTlsHandshake(self: *Http1Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) anyerror!bool {
-        const ret = c.SSL_do_handshake(self.ssl);
-        if (ret == 1) {
-            if (!self.hs_done) {
-                self.hs_done = true;
-                self.reconnect_attempts = 0; // 握手成功，清零退避计数
-                const now = time.nanoTimestamp();
-                m.recordHandshakeAt(now - self.hs_start_ns, now);
-            }
-            session.resetForNewRequest(self, epoll_fd, m);
-            try self.driveLoop(epoll_fd, m);
-            return true;
-        }
-
-        const err = c.SSL_get_error(self.ssl, ret);
-        if (err == c.SSL_ERROR_WANT_READ or err == c.SSL_ERROR_WANT_WRITE) {
-            const ev_mask: u32 = if (err == c.SSL_ERROR_WANT_READ) (c.EPOLLIN | c.EPOLLET) else (c.EPOLLOUT | c.EPOLLET);
-            var ev = c.epoll_event{
-                .events = ev_mask | c.EPOLLERR | c.EPOLLHUP,
-                .data = .{ .u64 = @as(u64, @intCast(self.id)) },
-            };
-            _ = c.epoll_ctl(epoll_fd, c.EPOLL_CTL_MOD, self.fd, &ev);
-            return false;
-        } else {
-            m.recordConnectErrorAt(time.nanoTimestamp());
-            self.cleanup(epoll_fd);
-            try self.startConnect(epoll_fd, m);
-            return false;
+        switch (conn_fsm.stepTlsHandshake(self)) {
+            .done => {
+                conn_fsm.noteHandshakeDone(self, m, time.nanoTimestamp());
+                session.resetForNewRequest(self, epoll_fd, m);
+                try self.driveLoop(epoll_fd, m);
+                return true;
+            },
+            .want_read, .want_write => |want| {
+                conn_fsm.armTlsInterest(self, epoll_fd, want);
+                return false;
+            },
+            .fatal => {
+                m.recordConnectErrorAt(time.nanoTimestamp());
+                self.cleanup(epoll_fd);
+                try self.startConnect(epoll_fd, m);
+                return false;
+            },
         }
     }
 
