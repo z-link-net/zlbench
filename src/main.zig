@@ -45,7 +45,25 @@ fn resolveTargetDual(allocator: std.mem.Allocator, config: *cli.Config) !void {
     config.is_ipv6 = res.family == .ipv6;
 }
 
+/// 忽略 SIGPIPE，让「对端已消失后继续写」回到可处理的错误路径。
+///
+/// 压测器必须在服务端 RST/EOF 后继续跑完剩余连接：默认 SIGPIPE 处置会直接打死
+/// 整个进程，本轮所有采样与错误计数一并丢失（`--h1 https` 打真实服务端可复现）。
+/// 忽略后 write()/SSL_write() 返回 -1/EPIPE，engine 既有的 `w <= 0` 分支会记
+/// recordReadWriteErrorAt 并退避重连，语义与其它连接错误完全一致。
+fn ignoreSigPipe() void {
+    var sa = std.c.Sigaction{
+        // SIG_IGN 在 ABI 上就是整数值 1 的"假"函数指针
+        .handler = .{ .handler = @ptrFromInt(1) },
+        .mask = std.mem.zeroes(std.c.sigset_t),
+        .flags = 0,
+    };
+    _ = std.c.sigaction(std.c.SIG.PIPE, &sa, null);
+}
+
 pub fn main(init: std.process.Init.Minimal) !void {
+    // 必须在任何套接字写之前生效，故置于入口第一行
+    ignoreSigPipe();
     const allocator = std.heap.c_allocator;
 
     const args = try init.args.toSlice(allocator);
@@ -505,6 +523,22 @@ fn handleJsonReportConversion(allocator: std.mem.Allocator, input_path: []const 
         .sla_verdict = if (agg.valid) "PASS" else "FAIL",
     };
     try report.exportRunReports(allocator, config.html_output, config.prom_output, config.markdown_output, meta, &agg);
+}
+
+test "ignoreSigPipe 让写已关闭管道返回 EPIPE 而不是打死进程" {
+    ignoreSigPipe();
+    var old = std.mem.zeroes(std.c.Sigaction);
+    _ = std.c.sigaction(std.c.SIG.PIPE, null, &old);
+    try std.testing.expectEqual(@as(usize, 1), @intFromPtr(old.handler.handler));
+
+    var pfd: [2]std.c.fd_t = undefined;
+    _ = std.c.pipe(&pfd);
+    _ = std.c.close(pfd[0]); // 读端关闭 → 写会触发 SIGPIPE
+    const n = std.c.write(pfd[1], "x", 1);
+    try std.testing.expect(n < 0);
+    const err: u16 = @intCast(std.c._errno().*); // @intCast 需要具名目标类型
+    try std.testing.expectEqual(@as(u16, 32), err); // EPIPE
+    _ = std.c.close(pfd[1]);
 }
 
 test {
