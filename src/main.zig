@@ -147,6 +147,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             return;
         },
         .capacity => {
+            try resolveTargetDual(allocator, &config);
             var zl_cfg = try config_mod.ZlbenchConfig.loadDefaultOrFile(allocator, config.config_file);
             defer zl_cfg.deinit();
 
@@ -178,6 +179,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     const r = try capacity.runLocalCapacity(
                         allocator,
                         config.url,
+                        config.target_ip,
                         config.connections,
                         config.duration_s,
                         config.interval_s orelse 5.0,
@@ -200,11 +202,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
             return;
         },
         .chaos => {
+            try resolveTargetDual(allocator, &config);
             const ct = chaos.ChaosType.parse(config.chaos_type_str) orelse {
                 std.debug.print("Error: unknown chaos type '{s}'. Expected 'kill' or 'stall'.\n", .{config.chaos_type_str});
                 std.process.exit(1);
             };
-            const r = try chaos.runChaos(allocator, config.url, ct, config.connections, config.bind_ip);
+            const r = try chaos.runChaos(allocator, config.url, config.target_ip, ct, config.connections, config.bind_ip);
             if (config.json_output) {
                 try chaos.printChaosJson(r);
             }

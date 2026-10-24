@@ -39,10 +39,11 @@ pub const ChaosResult = struct {
     verdict: []const u8,
 };
 
-fn probeHttp(allocator: std.mem.Allocator, target_url: cli.ParsedUrl, bind_ip_opt: ?[]const u8) bool {
+fn probeHttp(allocator: std.mem.Allocator, target_url: cli.ParsedUrl, target_ip: []const u8, bind_ip_opt: ?[]const u8) bool {
     _ = allocator;
     // 双栈解析目标（fail-closed：非 IP 字面量即视为探测失败）
-    const sa = address.parseIpLiteral(target_url.host, target_url.port) orelse return false;
+    const tip = if (target_ip.len > 0) target_ip else target_url.host;
+    const sa = address.parseIpLiteral(tip, target_url.port) orelse return false;
 
     const sock = c.socket(sa.sa.ss_family, c.SOCK_STREAM, 0);
     if (sock < 0) return false;
@@ -80,6 +81,7 @@ fn probeHttp(allocator: std.mem.Allocator, target_url: cli.ParsedUrl, bind_ip_op
 pub fn runChaos(
     allocator: std.mem.Allocator,
     target_url: cli.ParsedUrl,
+    target_ip: []const u8,
     chaos_type: ChaosType,
     concurrency: usize,
     bind_ip_opt: ?[]const u8,
@@ -106,7 +108,8 @@ pub fn runChaos(
     defer allocator.free(socks);
 
     // 双栈解析目标与源绑定（fail-closed）
-    const target_sa = address.parseIpLiteral(target_url.host, target_url.port) orelse return error.InvalidAddress;
+    const tip = if (target_ip.len > 0) target_ip else target_url.host;
+    const target_sa = address.parseIpLiteral(tip, target_url.port) orelse return error.InvalidAddress;
 
     var bind_sa: ?address.SockAddr = null;
     if (bind_ip_opt) |bip| {
@@ -163,7 +166,7 @@ pub fn runChaos(
             const probe_start_ns = time.nanoTimestamp();
             var recovered = false;
             for (0..5) |_| {
-                if (probeHttp(allocator, target_url, bind_ip_opt)) {
+                if (probeHttp(allocator, target_url, target_ip, bind_ip_opt)) {
                     recovered = true;
                     break;
                 }

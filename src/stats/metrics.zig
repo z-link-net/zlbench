@@ -197,7 +197,7 @@ pub const WorkerMetrics = struct {
         self.requests_completed += 1;
         self.latency.record(latency_ns);
 
-        if (status >= 200 and status < 300) {
+        if ((status >= 200 and status < 300) or status == 101) {
             self.status_2xx += 1;
         } else if (status >= 300 and status < 400) {
             self.status_3xx += 1;
@@ -745,4 +745,11 @@ test "coordinated omission records wait plus service latency when rate limited" 
     const agg = AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, 1, 1, 1, false);
     try std.testing.expectEqual(@as(u64, 1), agg.latency_co.count);
     try std.testing.expectEqual(@as(u64, 25_000_000), agg.latency_co.min_ns);
+}
+
+test "status 101 switching protocols is counted as status_2xx" {
+    var worker = WorkerMetrics{};
+    worker.recordCompletion(101, 1000);
+    try std.testing.expectEqual(@as(u64, 1), worker.status_2xx);
+    try std.testing.expectEqual(@as(u64, 0), worker.status_other);
 }

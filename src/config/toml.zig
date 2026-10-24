@@ -266,6 +266,49 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8) !Document {
     return doc;
 }
 
+pub const ArrayItemIterator = struct {
+    bytes: []const u8,
+    index: usize = 0,
+
+    pub fn next(self: *ArrayItemIterator) ?[]const u8 {
+        while (self.index < self.bytes.len and (self.bytes[self.index] == ' ' or self.bytes[self.index] == '\t' or self.bytes[self.index] == '\r' or self.bytes[self.index] == '\n' or self.bytes[self.index] == ',')) {
+            self.index += 1;
+        }
+        if (self.index >= self.bytes.len) return null;
+
+        const start = self.index;
+        var in_quote: ?u8 = null;
+        var escaped = false;
+
+        while (self.index < self.bytes.len) : (self.index += 1) {
+            const ch = self.bytes[self.index];
+            if (escaped) {
+                escaped = false;
+                continue;
+            }
+            if (ch == '\\' and in_quote != null) {
+                escaped = true;
+                continue;
+            }
+            if (in_quote) |q| {
+                if (ch == q) {
+                    in_quote = null;
+                }
+            } else {
+                if (ch == '"' or ch == '\'') {
+                    in_quote = ch;
+                } else if (ch == ',') {
+                    const item = std.mem.trim(u8, self.bytes[start..self.index], " \t\r\n");
+                    self.index += 1;
+                    return item;
+                }
+            }
+        }
+        const item = std.mem.trim(u8, self.bytes[start..self.index], " \t\r\n");
+        return if (item.len > 0) item else null;
+    }
+};
+
 fn parseValue(allocator: std.mem.Allocator, val_str: []const u8) !TomlValue {
     if (val_str.len == 0) return TomlValue{ .string = try allocator.dupe(u8, "") };
 
@@ -287,14 +330,12 @@ fn parseValue(allocator: std.mem.Allocator, val_str: []const u8) !TomlValue {
             return TomlValue{ .array_int = try allocator.alloc(i64, 0) };
         }
 
-        // 探测数组元素类型（第一个非空非逗号字符）
+        // 探测数组元素类型（第一个非空字符）
         var is_str_arr = false;
-        var it = std.mem.splitScalar(u8, inner, ',');
-        while (it.next()) |item| {
-            const tr = std.mem.trim(u8, item, " \t\r\n");
-            if (tr.len > 0) {
-                if (tr[0] == '"' or tr[0] == '\'') is_str_arr = true;
-                break;
+        var probe_it = ArrayItemIterator{ .bytes = inner };
+        if (probe_it.next()) |first_item| {
+            if (first_item.len > 0 and (first_item[0] == '"' or first_item[0] == '\'')) {
+                is_str_arr = true;
             }
         }
 
@@ -304,7 +345,7 @@ fn parseValue(allocator: std.mem.Allocator, val_str: []const u8) !TomlValue {
                 for (list.items) |s| allocator.free(s);
                 list.deinit(allocator);
             }
-            var s_it = std.mem.splitScalar(u8, inner, ',');
+            var s_it = ArrayItemIterator{ .bytes = inner };
             while (s_it.next()) |item| {
                 const tr = std.mem.trim(u8, item, " \t\r\n");
                 if (tr.len >= 2 and ((tr[0] == '"' and tr[tr.len - 1] == '"') or
@@ -318,7 +359,7 @@ fn parseValue(allocator: std.mem.Allocator, val_str: []const u8) !TomlValue {
         } else {
             var list: std.ArrayListUnmanaged(i64) = .empty;
             errdefer list.deinit(allocator);
-            var i_it = std.mem.splitScalar(u8, inner, ',');
+            var i_it = ArrayItemIterator{ .bytes = inner };
             while (i_it.next()) |item| {
                 const tr = std.mem.trim(u8, item, " \t\r\n");
                 if (tr.len > 0) {
@@ -406,4 +447,20 @@ test "parse table arrays" {
     const vips1 = gen1.getStringArray("vips").?;
     try std.testing.expectEqual(@as(usize, 2), vips1.len);
     try std.testing.expectEqualStrings("192.168.2.36", vips1[0]);
+}
+
+test "toml string array with commas inside quotes" {
+    const allocator = std.testing.allocator;
+    const text =
+        \\[network]
+        \\targets = ["192.168.1.1,192.168.1.2", "192.168.1.3", 'hello, world']
+    ;
+    var doc = try parse(allocator, text);
+    defer doc.deinit();
+
+    const arr = doc.getStringArray("network", "targets").?;
+    try std.testing.expectEqual(@as(usize, 3), arr.len);
+    try std.testing.expectEqualStrings("192.168.1.1,192.168.1.2", arr[0]);
+    try std.testing.expectEqualStrings("192.168.1.3", arr[1]);
+    try std.testing.expectEqualStrings("hello, world", arr[2]);
 }

@@ -55,6 +55,7 @@ fn setNonBlocking(fd: c_int) !void {
 pub fn runLocalCapacity(
     allocator: std.mem.Allocator,
     target_url: cli.ParsedUrl,
+    target_ip: []const u8,
     concurrency: usize,
     duration_s: f64,
     keepalive_interval_s: f64,
@@ -84,7 +85,8 @@ pub fn runLocalCapacity(
     defer allocator.free(conns);
 
     // 解析目标地址（双栈字面量解析，fail-closed：非 IP 字面量/非法地址显式报错）
-    const target_sa = address.parseIpLiteral(target_url.host, target_url.port) orelse return error.InvalidAddress;
+    const tip = if (target_ip.len > 0) target_ip else target_url.host;
+    const target_sa = address.parseIpLiteral(tip, target_url.port) orelse return error.InvalidAddress;
 
     // 解析源绑定地址
     // 源绑定地址：地址族必须与目标一致，否则跳过（不绑错族）

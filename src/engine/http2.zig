@@ -59,7 +59,7 @@ pub const Http2Conn = struct {
     send_len: usize = 0,
     send_pos: usize = 0,
 
-    recv_buf: [32768]u8 = undefined,
+    recv_buf: [65536]u8 = undefined,
     recv_len: usize = 0,
 
     // HEADERS/CONTINUATION 跨帧拼接缓冲（RFC 7540 §6.10：同一连接同一时刻至多一个未完成头块）

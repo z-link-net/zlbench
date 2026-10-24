@@ -38,7 +38,7 @@ zlbench/
 │   │   └── quic_client_tls.zig        # QUIC 客户端 TLS 1.3 握手
 │   ├── scenarios/                     # 纯 Zig 原生全场景编排
 │   │   ├── template.zig               # 动态模板变量生成 (UUID v4, 时间戳, 计数器)
-│   │   ├── transaction.zig            # 多步上下文会话事务链 (登录 -> 加购 -> 结算)
+│   │   ├── transaction.zig            # 会话级多步上下文事务解析器与串联模拟 (Roadmap 原型)
 │   │   ├── blast.zig                  # 极速压测
 │   │   ├── ladder.zig                 # 自动化并发阶梯扫描与加权 SLA 门禁
 │   │   ├── soak.zig                   # 长期稳定性与周期采样

@@ -48,7 +48,7 @@ pub const Http1Conn = struct {
     request_len: usize = 0,
     request_sent: usize = 0,
 
-    recv_buf: [16384]u8 = undefined,
+    recv_buf: [65536]u8 = undefined,
     recv_len: usize = 0,
     // 响应 body 流式分帧状态（支持 Content-Length / chunked / 任意大响应）
     body_mode: BodyMode = .headers,

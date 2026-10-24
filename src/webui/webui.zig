@@ -644,6 +644,39 @@ fn jobSpecTooLong(spec: ParsedJobSpec) ?[]const u8 {
     return null;
 }
 
+fn prepareConfigForUrl(allocator: std.mem.Allocator, url: []const u8, concurrency: usize, duration_s: f64) !cli.Config {
+    var cfg = cli.Config{
+        .connections = concurrency,
+        .duration_s = duration_s,
+        .threads = @max(1, @min(concurrency, std.Thread.getCpuCount() catch 4)),
+    };
+    errdefer cfg.deinit(allocator);
+
+    cfg.url = try cli.ParsedUrl.parse(url);
+    cfg.target_ip = cfg.url.host;
+    cfg.is_ipv6 = cfg.url.is_ipv6;
+
+    if (cli.resolveHostDual(allocator, cfg.url.host, false)) |res| {
+        cfg.target_ip = res.ip;
+        cfg.target_ip_owned = res.ip;
+        if (res.family == .ipv6) cfg.is_ipv6 = true;
+    } else |_| {}
+
+    if (cfg.proto == .auto) {
+        if (std.mem.eql(u8, cfg.url.scheme, "ws") or std.mem.eql(u8, cfg.url.scheme, "wss")) {
+            cfg.proto = .ws;
+        } else if (std.mem.eql(u8, cfg.url.scheme, "grpc") or std.mem.eql(u8, cfg.url.scheme, "grpcs")) {
+            cfg.proto = .grpc;
+        } else if (cfg.url.is_tls) {
+            cfg.proto = .h2;
+        } else {
+            cfg.proto = .h1;
+        }
+    }
+
+    return cfg;
+}
+
 fn serveBlockingBenchmark(allocator: std.mem.Allocator, fd: c_int, req: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -656,14 +689,11 @@ fn serveBlockingBenchmark(allocator: std.mem.Allocator, fd: c_int, req: []const 
         return;
     }
 
-    var raw_cfg = cli.Config{
-        .connections = job_spec.concurrency,
-        .duration_s = job_spec.duration_s,
-    };
-    raw_cfg.url = cli.ParsedUrl.parse(job_spec.target_url) catch {
+    var raw_cfg = prepareConfigForUrl(allocator, job_spec.target_url, job_spec.concurrency, job_spec.duration_s) catch {
         try sendJsonResponse(fd, 400, "{\"status\":\"error\",\"message\":\"Invalid target_url\"}");
         return;
     };
+    defer raw_cfg.deinit(allocator);
 
     const agg = runner.runEngine(allocator, raw_cfg, true) catch {
         try sendJsonResponse(fd, 500, "{\"status\":\"error\",\"message\":\"Engine execution failed\"}");
@@ -861,17 +891,14 @@ fn handleAsyncJobSubmit(allocator: std.mem.Allocator, fd: c_int, req: []const u8
 fn runAsyncJobWorker(allocator: std.mem.Allocator, slot: usize, url: []const u8, conns: usize, dur: f64, max_p99: f64, min_qps: f64, max_err: f64) void {
     // url 是 handleAsyncJobSubmit 为本线程专门 dupe 的堆拷贝，线程负责释放
     defer allocator.free(url);
-    var raw_cfg = cli.Config{
-        .connections = conns,
-        .duration_s = dur,
-    };
-    raw_cfg.url = cli.ParsedUrl.parse(url) catch {
+    var raw_cfg = prepareConfigForUrl(allocator, url, conns, dur) catch {
         global_ui_state.lock.lock();
         global_ui_state.running = false;
         global_ui_state.jobs[slot].status = .FAILED;
         global_ui_state.lock.unlock();
         return;
     };
+    defer raw_cfg.deinit(allocator);
 
     const agg = runner.runEngine(allocator, raw_cfg, true) catch {
         global_ui_state.lock.lock();
