@@ -951,11 +951,16 @@ test "ParsedUrl with port and path" {
 test "Config argument parsing default run" {
     const args = [_][]const u8{
         "zlbench",
-        "-c", "500",
-        "-s", "20",
-        "-t", "2",
-        "-d", "15s",
-        "-b", "192.168.2.31",
+        "-c",
+        "500",
+        "-s",
+        "20",
+        "-t",
+        "2",
+        "-d",
+        "15s",
+        "-b",
+        "192.168.2.31",
         "--h3",
         "https://192.168.2.148:8443/",
     };
@@ -976,9 +981,12 @@ test "Config subcommand ladder parsing" {
     const args = [_][]const u8{
         "zlbench",
         "ladder",
-        "-g", "1000,5000,10000",
-        "--cooldown", "3s",
-        "-d", "5s",
+        "-g",
+        "1000,5000,10000",
+        "--cooldown",
+        "3s",
+        "-d",
+        "5s",
         "http://127.0.0.1:8080/",
     };
     var cfg = try Config.parseArgs(std.testing.allocator, &args);
@@ -998,9 +1006,12 @@ test "Config subcommand soak parsing" {
     const args = [_][]const u8{
         "zlbench",
         "soak",
-        "-c", "5000",
-        "-d", "30m",
-        "--interval", "10s",
+        "-c",
+        "5000",
+        "-d",
+        "30m",
+        "--interval",
+        "10s",
         "http://127.0.0.1:8080/",
     };
     var cfg = try Config.parseArgs(std.testing.allocator, &args);
@@ -1055,11 +1066,16 @@ test "Config accepts --cpu-offset" {
 test "Config accepts -H, -X, and --data" {
     const args = [_][]const u8{
         "zlbench",
-        "-X", "POST",
-        "-H", "Authorization: Bearer test-token",
-        "-H", "Content-Type: application/json",
-        "--data", "{\"msg\":\"hello\"}",
-        "-d", "5s",
+        "-X",
+        "POST",
+        "-H",
+        "Authorization: Bearer test-token",
+        "-H",
+        "Content-Type: application/json",
+        "--data",
+        "{\"msg\":\"hello\"}",
+        "-d",
+        "5s",
         "http://127.0.0.1:8080/api",
     };
     var cfg = try Config.parseArgs(std.testing.allocator, &args);

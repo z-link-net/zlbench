@@ -11,7 +11,7 @@ pub const c = @cImport({
     @cInclude("fcntl.h");
     @cInclude("errno.h");
     @cInclude("stdlib.h");
-@cInclude("sys/time.h");
+    @cInclude("sys/time.h");
 });
 
 pub const AgentTaskStatus = enum {
@@ -227,9 +227,7 @@ fn handleAgentRpc(allocator: std.mem.Allocator, fd: c_int) !void {
             const cores = std.Thread.getCpuCount() catch 0;
             var buf: [256]u8 = undefined;
             const fallback = "{\"status\":\"HEALTHY\",\"role\":\"LOAD_GENERATOR\"}";
-            const json = std.fmt.bufPrint(&buf,
-                "{{\"status\":\"HEALTHY\",\"role\":\"LOAD_GENERATOR\",\"cpu_cores\":{d},\"port\":{d}}}",
-            .{ cores, global_agent_state.port }) catch fallback;
+            const json = std.fmt.bufPrint(&buf, "{{\"status\":\"HEALTHY\",\"role\":\"LOAD_GENERATOR\",\"cpu_cores\":{d},\"port\":{d}}}", .{ cores, global_agent_state.port }) catch fallback;
             return sendAgentJson(fd, 200, json);
         } else if (std.mem.startsWith(u8, path, "/agent/v1/task/status")) {
             global_agent_state.acquire();

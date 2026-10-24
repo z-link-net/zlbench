@@ -519,8 +519,7 @@ pub const AggregatedMetrics = struct {
         const co_mean_ms = if (self.latency_co.count > 0) @as(f64, @floatFromInt(self.latency_co.meanNs())) / 1_000_000.0 else 0.0;
 
         var json_buf: [8192]u8 = undefined;
-        const part1 = std.fmt.bufPrint(
-            &json_buf,
+        const part1 = std.fmt.bufPrint(&json_buf,
             \\{{
             \\  "threads": {d},
             \\  "connections": {d},
@@ -595,8 +594,7 @@ pub const AggregatedMetrics = struct {
             return;
         };
 
-        const part2 = std.fmt.bufPrint(
-            json_buf[part1.len..],
+        const part2 = std.fmt.bufPrint(json_buf[part1.len..],
             \\  "latency_co_ms": {{
             \\    "min": {d:.3},
             \\    "mean": {d:.3},
