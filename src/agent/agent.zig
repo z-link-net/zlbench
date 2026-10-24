@@ -11,6 +11,7 @@ pub const c = @cImport({
     @cInclude("fcntl.h");
     @cInclude("errno.h");
     @cInclude("stdlib.h");
+@cInclude("sys/time.h");
 });
 
 pub const AgentTaskStatus = enum {
@@ -22,7 +23,7 @@ pub const AgentTaskStatus = enum {
 };
 
 /// 已调度任务在等待 T0 栅栏时的停止哨兵（全局，供 task/stop 置位）
-var g_stop_requested = false;
+var g_stop_requested = std.atomic.Value(bool).init(false);
 
 pub const AgentState = struct {
     port: u16 = 9091,
@@ -50,22 +51,46 @@ pub const AgentState = struct {
 pub var global_agent_state = AgentState{};
 
 /// 启动常驻轻量 Daemon Agent（监听端口，提供 RPC 控制面）
-pub fn startAgentDaemon(allocator: std.mem.Allocator, port: u16) !void {
+pub fn startAgentDaemon(allocator: std.mem.Allocator, bind_ip: []const u8, port: u16) !void {
     global_agent_state.port = port;
+    // --host 同时作用于 ui/agent：agent_bind_ip 此前是死配置（永远绑 ::），此处补齐口径。
+    const bind_all = std.mem.eql(u8, bind_ip, "0.0.0.0") or std.mem.eql(u8, bind_ip, "::") or bind_ip.len == 0;
 
-    const sock_fd = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
+    const sock_fd = c.socket(c.AF_INET6, c.SOCK_STREAM, 0);
     if (sock_fd < 0) return error.SocketCreationFailed;
     defer _ = c.close(sock_fd);
 
     const reuse: c_int = 1;
     _ = c.setsockopt(sock_fd, c.SOL_SOCKET, c.SO_REUSEADDR, &reuse, @sizeOf(c_int));
+    // 双栈监听：IPv4 客户端经 ::ffff:x.x.x.x 也可连入。
+    // 失败即意味着 IPv4 静默不可达，必须显式告警而不是忽略返回值。
+    var v6only: c_int = 0;
+    if (c.setsockopt(sock_fd, c.IPPROTO_IPV6, c.IPV6_V6ONLY, &v6only, @sizeOf(c_int)) != 0) {
+        std.debug.print("WARN: Agent 关闭 IPV6_V6ONLY 失败，IPv4 控制器可能不可达（检查 net.ipv6.bindv6only）\n", .{});
+    }
 
-    var server_addr: c.sockaddr_in = std.mem.zeroes(c.sockaddr_in);
-    server_addr.sin_family = c.AF_INET;
-    server_addr.sin_port = std.mem.nativeToBig(u16, port);
-    server_addr.sin_addr.s_addr = c.INADDR_ANY;
+    var server_addr: c.sockaddr_in6 = std.mem.zeroes(c.sockaddr_in6);
+    server_addr.sin6_family = c.AF_INET6;
+    server_addr.sin6_port = std.mem.nativeToBig(u16, port);
+    server_addr.sin6_addr = std.mem.zeroes(c.in6_addr); // 默认 :: 同时收 IPv4/IPv6
+    if (!bind_all) {
+        var v4: c.in_addr = undefined;
+        var host_buf: [64]u8 = undefined;
+        const host_z = std.fmt.bufPrintZ(&host_buf, "{s}", .{bind_ip}) catch return error.BindAddressTooLong;
+        if (c.inet_pton(c.AF_INET6, host_z.ptr, &server_addr.sin6_addr) != 1) {
+            if (c.inet_pton(c.AF_INET, host_z.ptr, &v4) == 1 and v4.s_addr != 0) {
+                // IPv4 绑定经 ::ffff:a.b.c.d 映射进双栈套接字
+                server_addr.sin6_addr = std.mem.zeroes(c.in6_addr);
+                var mapped_buf: [80]u8 = undefined;
+                const mapped_z = std.fmt.bufPrintZ(&mapped_buf, "::ffff:{s}", .{bind_ip}) catch return error.BindAddressTooLong;
+                _ = c.inet_pton(c.AF_INET6, mapped_z.ptr, &server_addr.sin6_addr);
+            } else {
+                return error.InvalidBindAddress;
+            }
+        }
+    }
 
-    if (c.bind(sock_fd, @ptrCast(&server_addr), @sizeOf(c.sockaddr_in)) < 0) {
+    if (c.bind(sock_fd, @ptrCast(&server_addr), @sizeOf(c.sockaddr_in6)) < 0) {
         return error.BindFailed;
     }
 
@@ -73,21 +98,33 @@ pub fn startAgentDaemon(allocator: std.mem.Allocator, port: u16) !void {
         return error.ListenFailed;
     }
 
+    var bind_buf: [80]u8 = undefined;
+    const bind_desc = blk: {
+        if (bind_all) break :blk "[::]";
+        if (std.mem.indexOfScalar(u8, bind_ip, ':') != null) {
+            break :blk std.fmt.bufPrint(&bind_buf, "[{s}]", .{bind_ip}) catch bind_ip;
+        }
+        break :blk bind_ip;
+    };
     std.debug.print(
         \\===================================================================
         \\ZLBench Daemon Agent (load generator)
         \\===================================================================
-        \\Agent RPC Port:    {d}
+        \\Agent RPC Bind:    {s}:{d}
         \\Capability:        T0 nanosecond barrier dispatch (runs the real engine via self subprocess)
         \\Note:              dispatch returns 202 ACCEPTED once a worker is scheduled;
         \\                    real metrics are produced only after the run completes.
         \\Status:            Online & Listening for Controller RPC
         \\===================================================================
         \\
-    , .{port});
+    , .{ bind_desc, port });
+    if (bind_all) {
+        std.debug.print("Security:           [WARNING] Agent RPC 监听全部接口 (::/0.0.0.0)，网络内可达；" ++
+            "受控网络外请加 --host <内网IP> 并用防火墙限制端口\n", .{});
+    }
 
-    var client_addr: c.sockaddr_in = undefined;
-    var client_len: c.socklen_t = @sizeOf(c.sockaddr_in);
+    var client_addr: c.sockaddr_storage = std.mem.zeroes(c.sockaddr_storage);
+    var client_len: c.socklen_t = @sizeOf(c.sockaddr_storage);
 
     while (true) {
         const client_fd = c.accept(sock_fd, @ptrCast(&client_addr), &client_len);
@@ -95,6 +132,12 @@ pub fn startAgentDaemon(allocator: std.mem.Allocator, port: u16) !void {
             time.sleepNs(10_000_000);
             continue;
         }
+        // 读/写超时保护：防止 hung/静默控制器 RPC 客户端阻塞单线程 accept 循环。
+        const rcv_tv = c.timeval{ .tv_sec = 10, .tv_usec = 0 };
+        _ = c.setsockopt(client_fd, c.SOL_SOCKET, c.SO_RCVTIMEO, &rcv_tv, @sizeOf(c.timeval));
+        // 发送超时：对端不读时 send 最多阻塞 10s，避免单线程 accept 循环被拖死。
+        const snd_tv = c.timeval{ .tv_sec = 10, .tv_usec = 0 };
+        _ = c.setsockopt(client_fd, c.SOL_SOCKET, c.SO_SNDTIMEO, &snd_tv, @sizeOf(c.timeval));
 
         handleAgentRpc(allocator, client_fd) catch {};
     }
@@ -216,7 +259,7 @@ fn handleAgentRpc(allocator: std.mem.Allocator, fd: c_int) !void {
         if (std.mem.startsWith(u8, path, "/agent/v1/task/dispatch")) {
             return handleDispatch(allocator, fd, req);
         } else if (std.mem.startsWith(u8, path, "/agent/v1/task/stop")) {
-            g_stop_requested = true;
+            g_stop_requested.store(true, .release);
             global_agent_state.acquire();
             global_agent_state.running = false;
             global_agent_state.status = .COMPLETED;
@@ -255,7 +298,7 @@ fn handleDispatch(allocator: std.mem.Allocator, fd: c_int, req: []const u8) !voi
     global_agent_state.p99_ms = 0.0;
     global_agent_state.errors = 0;
     global_agent_state.release();
-    g_stop_requested = false;
+    g_stop_requested.store(false, .release);
 
     // 复制到长生命周期堆，交给后台线程（arena 会在本帧返回后失效）
     const owned_url = allocator.dupe(u8, spec.target_url) catch return sendAgentJson(fd, 500, "{\"status\":\"error\",\"message\":\"oom\"}");
@@ -294,12 +337,12 @@ fn runAgentTaskThread(allocator: std.mem.Allocator, url: []const u8, proto: []co
                 return;
             }
             var remaining = delta;
-            while (remaining > 0 and !g_stop_requested) {
+            while (remaining > 0 and !g_stop_requested.load(.acquire)) {
                 const step = @min(remaining, 20_000_000); // 20ms 粒度以便响应 stop
                 time.sleepNs(step);
                 remaining -= step;
             }
-            if (g_stop_requested) {
+            if (g_stop_requested.load(.acquire)) {
                 markStopped();
                 return;
             }

@@ -68,8 +68,7 @@ zlbench/
 │
 ├── scripts/                           # 纯测试用途 CI 门禁（不参与产品运行时）
 │   ├── test_cli_gate.py               # CLI/JSON 正确性 fail-closed 门禁（本地回环 fixture）
-│   ├── test_integration.sh            # HTTP/2 端到端硬性门禁 (nginx TLS) + HTTP/3 best-effort 诊断
-│   └── h3_server.py                   # 集成门禁专用的最小 aioquic HTTP/3 origin
+│   └── test_integration.sh            # HTTP/2 端到端硬性门禁 (nginx TLS)；HTTP/3 实验性、不纳入门禁
 │
 ├── ci/                                # 跨项目 CI/CD 自动化流水线集成
 │   ├── curl_perf_gate.sh              # 便携式门禁脚本 (Fail-Closed)
@@ -92,7 +91,7 @@ zlbench/
 | 能力维度 | 特性与设计 | 优势说明 |
 |:---|:---|:---|
 | **纯 Native 架构** | 100% 纯 Zig 0.16 零分配事件驱动模型 | 单文件自包含可执行（静态链接 OpenSSL），运行期无 Python 环境要求、无 wrk/h2load 依赖、无外部 Shell 胶水 |
-| **全协议栈原生支持** | HTTP/1.1、HTTP/2、HTTP/3 (QUIC)、**WebSocket (RFC 6455)**、**gRPC (真实 HTTP/2 帧层 + 5 字节 Envelope + Protobuf)** | 原生零拷贝帧编解码与多路复用；H1/H2 端到端已由 nginx 集成门禁验证。**HTTP/3 采用手写 QPACK（静态表）客户端，端到端能力以单元/帧层测试覆盖为准，与部分严格服务器（如 aioquic）的互通仍在收敛，见「已知限制」** |
+| **全协议栈原生支持** | HTTP/1.1、HTTP/2、**HTTP/3 (QUIC) [实验性]**、**WebSocket (RFC 6455)**、**gRPC (真实 HTTP/2 帧层 + 5 字节 Envelope + Protobuf)** | 原生零拷贝帧编解码与多路复用；H1/H2 端到端已由 nginx 集成门禁验证。**HTTP/3 为实验性能力**：手写 QPACK（静态表）客户端与严格第三方 H3 服务器未完成互通验证，**不纳入集成门禁**，正确性仅以单元/帧层测试覆盖为准，见「已知限制」 |
 | **IPv4 / IPv6 原生双栈** | `address.zig` 支持 `[::1]` 语法、`AF_INET6` 原生套接字、DNS 双栈解析 | 支持 `-6`/`--ipv6` 或 `-4`/`--ipv4` 强制协议栈偏好 |
 | **有状态会话事务链** | 动态模板引擎（UUID v4、递增计数器、毫秒时间戳）+ 上下文变量提取 | 支持多步事务链（登录 $\to$ 提取 Token $\to$ 加购 $\to$ 结算）高保真业务仿真 |
 | **超大规模 Agent 模式** | `agent.zig` 轻量 Daemon Agent + T0 纳秒发射屏障对齐 | 彻底消除跨网络 SSH 启动抖动，支持 500+ 发压机分布式毫秒级微秒级齐发 |
@@ -143,7 +142,10 @@ zig build test
 ./zlbench doctor -D
 
 # 8. 启动 WebUI 实时控制台与 CI/CD API (默认端口 8091)
+#    默认监听全部接口 (0.0.0.0/:: 双栈)，启动横幅会打印真实绑定地址并告警；
+#    仅本机使用请加 --host 127.0.0.1，跨机/CI 访问务必设置 ZLBENCH_API_TOKEN 并配置防火墙。
 ./zlbench ui --port 8091
+#    仅本机：./zlbench ui --port 8091 --host 127.0.0.1
 ```
 
 ---
@@ -219,14 +221,17 @@ performance-gate:
 - **CI/CD REST API 鉴权**：设置环境变量 `ZLBENCH_API_TOKEN` 后，所有写操作端点要求
   `Authorization: Bearer <token>`（或 `X-API-Token`）精确匹配；未配置令牌时 API 无鉴权，
   仅应在可信内网/本地运行（启动横幅会告警）。
+- **控制面绑定口径**：`zlbench ui` 与 `zlbench agent` 默认监听全部接口（`0.0.0.0`/`::` 双栈），
+  启动横幅打印**真实绑定地址**，绑全接口时输出显式安全告警（不再把 `0.0.0.0` 显示成本机回环）。
+  `--host <ip>` 同时作用于 ui 与 agent（此前 agent 忽略该参数）；仅本机使用请绑定 `127.0.0.1`。
 - **分布式编排命令注入防护**：`cluster` _ssh/scp_ 下发前对目标 URL 做白名单校验
   (`isSafeUrlForShell`)，拒绝含 shell 元字符的输入，fail-closed 阻断注入。
 - **IPv6 双栈**：全引擎（H1/H2/H3/WebSocket/gRPC + capacity/chaos）已统一
   `sockaddr_storage` + 真实 `socklen_t`，支持 `[::1]` 字面量与 DNS 双栈解析、`-6`/`-4` 偏好。
-- **已知限制（HTTP/3 互通）**：HTTP/3 客户端使用手写 QPACK（仅静态表，无动态表更新）。
-  QUIC + TLS 握手与请求/响应帧路径经端到端联通测试；但与严格遵循 RFC 的第三方 H3 服务器
-  （如 aioquic）在 HEADERS 字段编码上尚未完成全面互通验证，集成门禁中 H3 作为**非阻断诊断**
-  呈现，H3 正确性以单元/帧层测试覆盖为准。
+- **HTTP/3 = 实验性（不纳入门禁）**：HTTP/3 客户端使用手写 QPACK（仅静态表，无动态表更新），
+  与严格遵循 RFC 的第三方 H3 服务器（如 aioquic）在 HEADERS 字段编码上未完成互通验证。因此
+  H3 明确定位为**实验性能力**：集成门禁不覆盖 H3、不宣称端到端互通、不使用任何 Python H3 服务端，
+  其正确性仅由单元/帧层测试保证。生产关键路径请选用 H1/H2。
 - **分布式加权聚合口径**：多 Agent 指标聚合为各节点窗口内 QPS/分位数的加权合并，
   为近似估计（非全局精确重算），已在 `cluster.zig` 源码注释明示。
 

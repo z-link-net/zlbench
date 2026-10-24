@@ -2,12 +2,12 @@
 # zlbench integration gate (fail-closed for HTTP/2 over TLS).
 #
 #   Hard gate : HTTP/2 via nginx (TLS + ALPN h2) -- must pass, else exit 1.
-#   Soft check: HTTP/3 via aioquic -- best-effort diagnostic. zlbench's
-#               hand-written QPACK client does not yet interoperate with the
-#               strict aioquic H3 decoder, so H3 failures are REPORTED but do
-#               NOT fail CI (documented known limitation, see
-#               .planning/zlbench-correctness/findings.md: H3 evidence is
-#               unit-level only). No metric is fabricated.
+#   HTTP/3    : NOT gated. The zlbench H3 client uses a hand-written QPACK
+#               (static-table only) encoder that is NOT interoperable with
+#               strict third-party H3 decoders (e.g. aioquic). H3 is therefore
+#               an EXPERIMENTAL capability covered by unit/frame-level tests
+#               only. No end-to-end metric is fabricated and no Python H3
+#               server is used.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -16,11 +16,9 @@ BIN="${ZLBENCH_BIN:-$REPO/zig-out/bin/zlbench}"
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/zlbench_intg.XXXXXX")"
 NGINX_PID=""
-H3_PID=""
 
 cleanup() {
   [[ -n "$NGINX_PID" ]] && kill "$NGINX_PID" 2>/dev/null || true
-  [[ -n "$H3_PID" ]] && kill "$H3_PID" 2>/dev/null || true
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -117,34 +115,8 @@ if ! json_valid_qps < "$WORK/h2.json"; then
 fi
 echo "HTTP/2 gate: PASS"
 
-# ---------------------------------------------------------------------------
-# HTTP/3 soft check via aioquic (documented known limitation, non-blocking)
-# ---------------------------------------------------------------------------
 echo ""
-echo "--- HTTP/3 (aioquic) [BEST-EFFORT / NON-BLOCKING] ---"
-if python3 -c 'import aioquic' 2>/dev/null; then
-  H3_PORT="$(free_port)"
-  python3 "$REPO/scripts/h3_server.py" "$H3_PORT" "$WORK/cert.pem" "$WORK/key.pem" \
-    > "$WORK/h3.log" 2>&1 &
-  H3_PID=$!
-  sleep 2
-  set +e
-  "$BIN" --h3 -c 2 -t 1 -d 3s --json "https://127.0.0.1:$H3_PORT/" > "$WORK/h3.json"
-  H3_EXIT=$?
-  set -e
-  echo "zlbench H3 process exit=$H3_EXIT"
-  if [[ "$H3_EXIT" -eq 0 ]] && json_valid_qps < "$WORK/h3.json"; then
-    echo "HTTP/3 end-to-end: PASS (interop confirmed)"
-  else
-    cat "$WORK/h3.json" 2>/dev/null || true
-    echo "NOTE: HTTP/3 vs aioquic did not complete end-to-end."
-    echo "      This is a KNOWN, DOCUMENTED limitation (hand-written QPACK client"
-    echo "      vs strict aioquic decoder); H3 is covered by unit tests only."
-    echo "      Non-blocking for CI."
-  fi
-else
-  echo "SKIP: aioquic not installed (H3 diagnostic unavailable)"
-fi
-
+echo "NOTE: HTTP/3 is EXPERIMENTAL and intentionally NOT gated (hand-written QPACK"
+echo "      static-table client; no end-to-end interop claim; no Python H3 server)."
 echo ""
-echo "INTEGRATION_GATE_RESULT=PASS (H2 hard gate green)"
+echo "INTEGRATION_GATE_RESULT=PASS (H2 hard gate green; H3 experimental, ungated)"

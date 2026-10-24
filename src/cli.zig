@@ -683,6 +683,7 @@ pub const Config = struct {
             \\      --warmup <time>       Warmup duration before timed measurement (default: 0)
             \\      --timeout <time>      Per-connection inactivity timeout (default: 10s)
             \\  -b, --bind <ip>            Source IPv4 address to bind (for multi-IP routing)
+            \\      --host <ip>            Control-plane bind address for ui/agent (default: all interfaces)
             \\      --cpu-offset <int>     Starting CPU core ID for worker affinity (default: 0)
             \\  -H, --header <string>      Custom header (e.g. "Authorization: Bearer ...")
             \\  -X, --method <METHOD>      HTTP method, e.g. GET, POST, PUT (default: GET)

@@ -16,6 +16,7 @@ const c = @cImport({
     @cInclude("fcntl.h");
     @cInclude("unistd.h");
     @cInclude("stdlib.h");
+    @cInclude("sys/time.h");
 });
 
 pub const SpinLock = struct {
@@ -145,25 +146,45 @@ fn authorized(req: []const u8) bool {
 
 pub fn startServer(allocator: std.mem.Allocator, host: []const u8, port: u16, zl_cfg: config_mod.ZlbenchConfig) !void {
     _ = zl_cfg;
-    const sock_fd = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
+    const sock_fd = c.socket(c.AF_INET6, c.SOCK_STREAM, 0);
     if (sock_fd < 0) return error.SocketCreationFailed;
     defer _ = c.close(sock_fd);
 
     const optval: c_int = 1;
     _ = c.setsockopt(sock_fd, c.SOL_SOCKET, c.SO_REUSEADDR, &optval, @sizeOf(c_int));
     _ = c.setsockopt(sock_fd, c.SOL_SOCKET, c.SO_REUSEPORT, &optval, @sizeOf(c_int));
+    // 双栈监听：关闭 V6ONLY，使 IPv4 客户端经 ::ffff:x.x.x.x 也能连入。
+    // 失败即意味着 IPv4 静默不可达，必须显式告警而不是忽略返回值。
+    var v6only: c_int = 0;
+    if (c.setsockopt(sock_fd, c.IPPROTO_IPV6, c.IPV6_V6ONLY, &v6only, @sizeOf(c_int)) != 0) {
+        std.debug.print("WARN: 关闭 IPV6_V6ONLY 失败，IPv4 客户端可能不可达（检查 net.ipv6.bindv6only）\n", .{});
+    }
 
-    var addr: c.sockaddr_in = std.mem.zeroes(c.sockaddr_in);
-    addr.sin_family = c.AF_INET;
-    addr.sin_port = std.mem.nativeToBig(u16, port);
+    // 双栈绑定地址：IPv6 字面量直用；IPv4 字面量转 ::ffff:a.b.c.d；
+    // 0.0.0.0 / 空 / 主机名 → ::（同时收 IPv4/IPv6）。
+    var addr: c.sockaddr_in6 = std.mem.zeroes(c.sockaddr_in6);
+    addr.sin6_family = c.AF_INET6;
+    addr.sin6_port = std.mem.nativeToBig(u16, port);
 
     var host_buf: [64]u8 = undefined;
     const host_z = try std.fmt.bufPrintZ(&host_buf, "{s}", .{host});
-    if (c.inet_pton(c.AF_INET, host_z.ptr, &addr.sin_addr) <= 0) {
-        addr.sin_addr.s_addr = c.INADDR_ANY;
+    var v4: c.in_addr = undefined;
+    if (c.inet_pton(c.AF_INET6, host_z.ptr, &addr.sin6_addr) == 1) {
+        // IPv6 字面量（含未指明 ::）已写入 addr.sin6_addr
+    } else if (c.inet_pton(c.AF_INET, host_z.ptr, &v4) == 1 and v4.s_addr != 0) {
+        // IPv4 → ::ffff:a.b.c.d 双栈映射地址
+        addr.sin6_addr = std.mem.zeroes(c.in6_addr);
+        var mapped_buf: [80]u8 = undefined;
+        const mapped_z = std.fmt.bufPrintZ(&mapped_buf, "::ffff:{s}", .{host}) catch null;
+        if (mapped_z) |mz| {
+            _ = c.inet_pton(c.AF_INET6, mz.ptr, &addr.sin6_addr);
+        }
+    } else {
+        // 0.0.0.0 / 主机名 / 空 → :: （双栈 any）
+        addr.sin6_addr = std.mem.zeroes(c.in6_addr);
     }
 
-    if (c.bind(sock_fd, @ptrCast(&addr), @sizeOf(c.sockaddr_in)) < 0) {
+    if (c.bind(sock_fd, @ptrCast(&addr), @sizeOf(c.sockaddr_in6)) < 0) {
         return error.BindFailed;
     }
 
@@ -174,9 +195,20 @@ pub fn startServer(allocator: std.mem.Allocator, host: []const u8, port: u16, zl
     std.debug.print("===================================================================\n", .{});
     std.debug.print("🌐 ZLBench Enterprise WebUI & CI/CD Automation Gateway\n", .{});
     std.debug.print("===================================================================\n", .{});
-    std.debug.print("WebUI Dashboard:    http://{s}:{d}/\n", .{ if (std.mem.eql(u8, host, "0.0.0.0")) "127.0.0.1" else host, port });
-    std.debug.print("CI/CD REST API:     POST http://{s}:{d}/api/v1/benchmark (Blocking CI)\n", .{ if (std.mem.eql(u8, host, "0.0.0.0")) "127.0.0.1" else host, port });
-    std.debug.print("Job Queue API:      POST http://{s}:{d}/api/v1/jobs, GET /api/v1/jobs\n", .{ if (std.mem.eql(u8, host, "0.0.0.0")) "127.0.0.1" else host, port });
+    // 横幅必须显示真实绑定地址：绑全部接口时打印 [::] 并显式告警，
+    // 不得把 0.0.0.0 显示成 127.0.0.1（会掩盖控制面对网络的暴露面）。
+    var banner_buf: [80]u8 = undefined;
+    const bind_all = std.mem.eql(u8, host, "0.0.0.0") or std.mem.eql(u8, host, "::") or host.len == 0;
+    const banner_host = blk: {
+        if (bind_all) break :blk "[::]";
+        if (std.mem.indexOfScalar(u8, host, ':') != null) {
+            break :blk std.fmt.bufPrint(&banner_buf, "[{s}]", .{host}) catch host; // IPv6 加方括号
+        }
+        break :blk host;
+    };
+    std.debug.print("WebUI Dashboard:    http://{s}:{d}/\n", .{ banner_host, port });
+    std.debug.print("CI/CD REST API:     POST http://{s}:{d}/api/v1/benchmark (Blocking CI)\n", .{ banner_host, port });
+    std.debug.print("Job Queue API:      POST http://{s}:{d}/api/v1/jobs, GET /api/v1/jobs\n", .{ banner_host, port });
     std.debug.print("Status:             Online & Listening for CI/CD invocations\n", .{});
     g_api_token = loadApiToken();
     if (g_api_token.len == 0) {
@@ -184,10 +216,14 @@ pub fn startServer(allocator: std.mem.Allocator, host: []const u8, port: u16, zl
     } else {
         std.debug.print("Security:           Bearer token auth ENABLED (POST /api/* requires Authorization header)\n", .{});
     }
+    if (bind_all) {
+        std.debug.print("Security:           [WARNING] 控制面监听全部接口 (0.0.0.0/::)，网络内可达；" ++
+            "仅本机使用请加 --host 127.0.0.1，跨机使用务必配置令牌与防火墙\n", .{});
+    }
     std.debug.print("===================================================================\n", .{});
 
-    var client_addr: c.sockaddr_in = undefined;
-    var client_len: c.socklen_t = @sizeOf(c.sockaddr_in);
+    var client_addr: c.sockaddr_storage = std.mem.zeroes(c.sockaddr_storage);
+    var client_len: c.socklen_t = @sizeOf(c.sockaddr_storage);
 
     while (true) {
         const client_fd = c.accept(sock_fd, @ptrCast(&client_addr), &client_len);
@@ -195,6 +231,12 @@ pub fn startServer(allocator: std.mem.Allocator, host: []const u8, port: u16, zl
             time.sleepNs(10_000_000);
             continue;
         }
+        // 读/写超时保护：防止 hung/静默客户端长时间占用单线程 accept 循环。
+        const rcv_tv = c.timeval{ .tv_sec = 10, .tv_usec = 0 };
+        _ = c.setsockopt(client_fd, c.SOL_SOCKET, c.SO_RCVTIMEO, &rcv_tv, @sizeOf(c.timeval));
+        // 发送超时：不读响应的客户端不得让 send（大块 JSON / 35KB 静态页）无限阻塞。
+        const snd_tv = c.timeval{ .tv_sec = 10, .tv_usec = 0 };
+        _ = c.setsockopt(client_fd, c.SOL_SOCKET, c.SO_SNDTIMEO, &snd_tv, @sizeOf(c.timeval));
 
         handleClient(allocator, client_fd) catch |err| {
             std.debug.print("WebUI API error: {any}\n", .{err});
@@ -233,7 +275,12 @@ fn handleClient(allocator: std.mem.Allocator, fd: c_int) !void {
             try sendStatusJson(allocator, fd);
             return;
         } else if (std.mem.eql(u8, raw_path, "/api/v1/jobs") or std.mem.eql(u8, raw_path, "/api/jobs")) {
-            try sendJobListJson(fd);
+            // 序列化失败（如 OOM）必须回显式 500，禁止静默回 0 字节。
+            sendJobListJson(allocator, fd) catch |err| {
+                std.debug.print("WebUI job list error: {any}\n", .{err});
+                sendJsonResponse(fd, 500, "{\"status\":\"error\",\"message\":\"job list serialization failed\"}") catch {};
+                return;
+            };
             return;
         } else if (std.mem.startsWith(u8, raw_path, "/api/v1/jobs/") or std.mem.startsWith(u8, raw_path, "/api/jobs/")) {
             try handleJobDetailRoute(allocator, fd, raw_path);
@@ -312,111 +359,123 @@ fn sendNotFound(fd: c_int) !void {
 
 fn sendStatusJson(allocator: std.mem.Allocator, fd: c_int) !void {
     _ = allocator;
-    global_ui_state.lock.lock();
-    defer global_ui_state.lock.unlock();
-
-    var active_qps: f64 = 0.0;
-    var active_p50: f64 = 0.0;
-    var active_p99: f64 = 0.0;
-    var active_conns: usize = 0;
-    var active_errors: u64 = 0;
-    var active_dur: f64 = 0.0;
-    var active_elapsed: f64 = 0.0;
-
-    if (global_ui_state.job_count > 0) {
-        const last_job = &global_ui_state.jobs[global_ui_state.job_count - 1];
-        active_qps = last_job.qps;
-        active_p50 = last_job.p50_ms;
-        active_p99 = last_job.p99_ms;
-        active_conns = last_job.concurrency;
-        active_errors = last_job.errors;
-        active_dur = last_job.duration_s;
-        active_elapsed = last_job.elapsed_s;
-    }
-
     var json_buf: [1024]u8 = undefined;
-    const json_str = try std.fmt.bufPrint(&json_buf,
-        \\{{
-        \\  "running": {any},
-        \\  "qps": {d:.2},
-        \\  "mb_s": 0.0,
-        \\  "p50_ms": {d:.2},
-        \\  "p99_ms": {d:.2},
-        \\  "concurrency": {d},
-        \\  "knee_conns": {d},
-        \\  "errors": {d},
-        \\  "error_rate": 0.0,
-        \\  "elapsed_s": {d:.1},
-        \\  "total_duration_s": {d:.1},
-        \\  "total_jobs": {d}
-        \\}}
-    , .{
-        global_ui_state.running,
-        active_qps,
-        active_p50,
-        active_p99,
-        active_conns,
-        active_conns,
-        active_errors,
-        active_elapsed,
-        active_dur,
-        global_ui_state.job_count,
-    });
+    var json_str: []const u8 = "";
+
+    // 锁内只做共享状态读取 + JSON 格式化（纯 CPU，无阻塞）；
+    // 阻塞式 c.send 移到解锁之后，慢客户端不再占用全局锁。
+    {
+        global_ui_state.lock.lock();
+        defer global_ui_state.lock.unlock();
+
+        var active_qps: f64 = 0.0;
+        var active_p50: f64 = 0.0;
+        var active_p99: f64 = 0.0;
+        var active_conns: usize = 0;
+        var active_errors: u64 = 0;
+        var active_dur: f64 = 0.0;
+        var active_elapsed: f64 = 0.0;
+
+        if (global_ui_state.job_count > 0) {
+            const last_job = &global_ui_state.jobs[global_ui_state.job_count - 1];
+            active_qps = last_job.qps;
+            active_p50 = last_job.p50_ms;
+            active_p99 = last_job.p99_ms;
+            active_conns = last_job.concurrency;
+            active_errors = last_job.errors;
+            active_dur = last_job.duration_s;
+            active_elapsed = last_job.elapsed_s;
+        }
+
+        const running = global_ui_state.running;
+        const total_jobs = global_ui_state.job_count;
+
+        json_str = try std.fmt.bufPrint(&json_buf,
+            \\{{
+            \\  "running": {any},
+            \\  "qps": {d:.2},
+            \\  "mb_s": 0.0,
+            \\  "p50_ms": {d:.2},
+            \\  "p99_ms": {d:.2},
+            \\  "concurrency": {d},
+            \\  "knee_conns": {d},
+            \\  "errors": {d},
+            \\  "error_rate": 0.0,
+            \\  "elapsed_s": {d:.1},
+            \\  "total_duration_s": {d:.1},
+            \\  "total_jobs": {d}
+            \\}}
+        , .{
+            running,
+            active_qps,
+            active_p50,
+            active_p99,
+            active_conns,
+            active_conns,
+            active_errors,
+            active_elapsed,
+            active_dur,
+            total_jobs,
+        });
+    }
 
     try sendJsonResponse(fd, 200, json_str);
 }
 
-fn sendJobListJson(fd: c_int) !void {
-    global_ui_state.lock.lock();
-    defer global_ui_state.lock.unlock();
+fn sendJobListJson(allocator: std.mem.Allocator, fd: c_int) !void {
+    // 动态缓冲：单条含最长 256B 的 target_url，MAX_JOBS=32 时总长可超 16KB；
+    // 原先 8KB 定长缓冲写满后整条响应丢失（error.NoSpaceLeft），故按实际长度扩容。
+    var list: std.ArrayListUnmanaged(u8) = .empty;
+    defer list.deinit(allocator);
 
-    var buf: [8192]u8 = undefined;
-    var offset: usize = 0;
-    const header = "[\n";
-    @memcpy(buf[offset .. offset + header.len], header);
-    offset += header.len;
+    // 锁内把共享 job 数据序列化（纯 CPU，无阻塞 I/O）；解锁后再发送响应。
+    {
+        global_ui_state.lock.lock();
+        defer global_ui_state.lock.unlock();
 
-    const count = global_ui_state.job_count;
-    for (0..count) |i| {
-        const j = &global_ui_state.jobs[i];
-        const item_str = try std.fmt.bufPrint(buf[offset..],
-            \\  {{
-            \\    "job_id": "{s}",
-            \\    "project": "{s}",
-            \\    "target_url": "{s}",
-            \\    "scenario": "{s}",
-            \\    "concurrency": {d},
-            \\    "duration_s": {d:.1},
-            \\    "status": "{s}",
-            \\    "sla_pass": {any},
-            \\    "qps": {d:.1},
-            \\    "p50_ms": {d:.2},
-            \\    "p99_ms": {d:.2},
-            \\    "errors": {d}
-            \\  }}{s}
-            \\
-        , .{
-            j.id(),
-            j.project(),
-            j.targetUrl(),
-            j.scenario(),
-            j.concurrency,
-            j.duration_s,
-            j.status.asString(),
-            j.sla_pass,
-            j.qps,
-            j.p50_ms,
-            j.p99_ms,
-            j.errors,
-            if (i + 1 < count) "," else "",
-        });
-        offset += item_str.len;
+        try list.appendSlice(allocator, "[\n");
+
+        const count = global_ui_state.job_count;
+        for (0..count) |i| {
+            const j = &global_ui_state.jobs[i];
+            const item_str = try std.fmt.allocPrint(allocator,
+                \\  {{
+                \\    "job_id": "{s}",
+                \\    "project": "{s}",
+                \\    "target_url": "{s}",
+                \\    "scenario": "{s}",
+                \\    "concurrency": {d},
+                \\    "duration_s": {d:.1},
+                \\    "status": "{s}",
+                \\    "sla_pass": {any},
+                \\    "qps": {d:.1},
+                \\    "p50_ms": {d:.2},
+                \\    "p99_ms": {d:.2},
+                \\    "errors": {d}
+                \\  }}{s}
+                \\
+            , .{
+                j.id(),
+                j.project(),
+                j.targetUrl(),
+                j.scenario(),
+                j.concurrency,
+                j.duration_s,
+                j.status.asString(),
+                j.sla_pass,
+                j.qps,
+                j.p50_ms,
+                j.p99_ms,
+                j.errors,
+                if (i + 1 < count) "," else "",
+            });
+            defer allocator.free(item_str);
+            try list.appendSlice(allocator, item_str);
+        }
+        try list.appendSlice(allocator, "]\n");
     }
-    const footer = "]\n";
-    @memcpy(buf[offset .. offset + footer.len], footer);
-    offset += footer.len;
 
-    try sendJsonResponse(fd, 200, buf[0..offset]);
+    try sendJsonResponse(fd, 200, list.items);
 }
 
 fn handleJobDetailRoute(allocator: std.mem.Allocator, fd: c_int, path: []const u8) !void {
@@ -575,10 +634,27 @@ fn runBlockingBenchmarkThread(allocator: std.mem.Allocator, fd: c_int, req: []co
     };
 }
 
+/// P3-6: 落库前先校验字段不超过 BenchmarkJob 定长缓冲容量，
+/// 避免 target_url/project/scenario 被静默截断致报表与实际压测目标不一致（fail-closed）。
+fn jobSpecTooLong(spec: ParsedJobSpec) ?[]const u8 {
+    const proto = comptime std.mem.zeroes(BenchmarkJob);
+    if (spec.target_url.len > proto.target_url_buf.len) return "target_url";
+    if (spec.project.len > proto.project_buf.len) return "project";
+    if (spec.scenario.len > proto.scenario_buf.len) return "scenario";
+    return null;
+}
+
 fn serveBlockingBenchmark(allocator: std.mem.Allocator, fd: c_int, req: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const job_spec = parseJobSpecFromHttp(arena.allocator(), req);
+    if (jobSpecTooLong(job_spec)) |field| {
+        var ebuf: [160]u8 = undefined;
+        const emsg = std.fmt.bufPrint(&ebuf, "{{\"status\":\"error\",\"message\":\"field exceeds storage limit: {s}\"}}", .{field}) catch
+            "{{\"status\":\"error\",\"message\":\"field exceeds storage limit\"}}";
+        try sendJsonResponse(fd, 400, emsg);
+        return;
+    }
 
     var raw_cfg = cli.Config{
         .connections = job_spec.concurrency,
@@ -701,6 +777,13 @@ fn handleAsyncJobSubmit(allocator: std.mem.Allocator, fd: c_int, req: []const u8
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const job_spec = parseJobSpecFromHttp(arena.allocator(), req);
+    if (jobSpecTooLong(job_spec)) |field| {
+        var ebuf: [160]u8 = undefined;
+        const emsg = std.fmt.bufPrint(&ebuf, "{{\"status\":\"error\",\"message\":\"field exceeds storage limit: {s}\"}}", .{field}) catch
+            "{{\"status\":\"error\",\"message\":\"field exceeds storage limit\"}}";
+        try sendJsonResponse(fd, 400, emsg);
+        return;
+    }
 
     global_ui_state.lock.lock();
     if (global_ui_state.running) {

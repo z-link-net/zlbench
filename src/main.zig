@@ -229,7 +229,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         },
         .agent => {
             const port = config.agent_port;
-            try agent_mod.startAgentDaemon(allocator, port);
+            try agent_mod.startAgentDaemon(allocator, config.agent_bind_ip, port);
             return;
         },
         .ladder => {

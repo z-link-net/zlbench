@@ -3,8 +3,50 @@ pub const cli = @import("../cli.zig");
 pub const metrics = @import("../stats/metrics.zig");
 pub const time = @import("../stats/time.zig");
 pub const config_mod = @import("../config/config.zig");
+pub const address = @import("../proto/address.zig");
 pub const ZlbenchConfig = config_mod.ZlbenchConfig;
 pub const Endpoint = config_mod.Endpoint;
+
+/// 判断 `ip -o addr show` 输出中是否真的存在该地址。
+/// 必须比较解析后的二进制地址：字符串子串会把 `10.0.0.1` 误判为已绑定
+/// （实际只绑了 `10.0.0.10`），也会因 IPv6 压缩/展开写法不同而漏判。
+fn hasAddress(output: []const u8, addr_text: []const u8) bool {
+    const want = address.parseIpLiteral(addr_text, 0) orelse
+        return std.mem.indexOf(u8, output, addr_text) != null; // 非字面量（主机名等）回退字符串匹配
+    var it = std.mem.tokenizeAny(u8, output, " \t\r\n");
+    while (it.next()) |tok| {
+        const slash = std.mem.indexOfScalar(u8, tok, '/') orelse continue; // 只认 a.b.c.d/len 形式
+        const cand = address.parseIpLiteral(tok[0..slash], 0) orelse continue;
+        if (cand.family() != want.family()) continue;
+        if (cand.family() == address.c.AF_INET) {
+            const a: *const address.c.sockaddr_in = @ptrCast(&cand.sa);
+            const b: *const address.c.sockaddr_in = @ptrCast(&want.sa);
+            if (std.mem.eql(u8, std.mem.asBytes(&a.sin_addr), std.mem.asBytes(&b.sin_addr))) return true;
+        } else {
+            const a: *const address.c.sockaddr_in6 = @ptrCast(&cand.sa);
+            const b: *const address.c.sockaddr_in6 = @ptrCast(&want.sa);
+            if (std.mem.eql(u8, std.mem.asBytes(&a.sin6_addr), std.mem.asBytes(&b.sin6_addr))) return true;
+        }
+    }
+    return false;
+}
+
+test "hasAddress compares binary addresses, not substrings" {
+    const out =
+        \\2: eth0    inet 10.0.0.10/24 brd 10.0.0.255 scope global eth0
+        \\2: eth0    inet 10.0.0.11/32 scope global eth0
+        \\3: eth1    inet6 2001:db8::1/64 scope global
+        \\
+    ;
+    try std.testing.expect(!hasAddress(out, "10.0.0.1")); // 子串误判回归
+    try std.testing.expect(hasAddress(out, "10.0.0.10"));
+    try std.testing.expect(hasAddress(out, "10.0.0.11"));
+    try std.testing.expect(!hasAddress(out, "10.0.0.12"));
+    try std.testing.expect(hasAddress(out, "2001:db8::1"));
+    try std.testing.expect(hasAddress(out, "2001:0db8:0000:0000:0000:0000:0000:0001")); // 展开写法等价
+    try std.testing.expect(!hasAddress(out, "2001:db8::2"));
+    try std.testing.expect(!hasAddress(out, "::1"));
+}
 
 pub const NodeResult = struct {
     endpoint: Endpoint,
@@ -113,7 +155,7 @@ pub fn runClusterStatus(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig) !vo
     for (hosts) |host| {
         total_nodes += 1;
         const start_ns = time.nanoTimestamp();
-        const res = execSsh(allocator, zl_cfg.cluster.bind_ip, host, "zlbench version && ip -4 -o addr show") catch |err| {
+        const res = execSsh(allocator, zl_cfg.cluster.bind_ip, host, "zlbench version && ip -o addr show") catch |err| {
             std.debug.print("SSH to {s} error: {}\n", .{ host, err });
             std.debug.print("{s:<16} | {s:<10} | {s:<20} | {s:<22} | {s:<8}\n", .{
                 host,
@@ -150,7 +192,7 @@ pub fn runClusterStatus(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig) !vo
             if (std.mem.eql(u8, g.ip, host)) {
                 for (g.vips) |vip| {
                     vip_count += 1;
-                    if (std.mem.indexOf(u8, res.stdout, vip) == null) {
+                    if (!hasAddress(res.stdout, vip)) {
                         vips_ok = false;
                     }
                 }

@@ -590,7 +590,10 @@ pub const AggregatedMetrics = struct {
             p99_ms,
             p999_ms,
             max_ms,
-        }) catch return;
+        }) catch {
+            std.debug.print("FATAL: printJson overflow writing part1 (cap 8192B); emitting no JSON — gate must fail-closed.\n", .{});
+            return;
+        };
 
         const part2 = std.fmt.bufPrint(
             json_buf[part1.len..],
@@ -613,7 +616,10 @@ pub const AggregatedMetrics = struct {
             co_p99_ms,
             co_p999_ms,
             co_max_ms,
-        }) catch return;
+        }) catch {
+            std.debug.print("FATAL: printJson overflow writing part2 (cap 8192B); emitting no JSON — gate must fail-closed.\n", .{});
+            return;
+        };
 
         const total_len = part1.len + part2.len;
         _ = std.c.write(1, json_buf[0..total_len].ptr, total_len);

@@ -55,10 +55,6 @@ jobs:
           make -j"$(nproc)"
           sudo make install
 
-      - name: Install aioquic (H3 e2e server)
-        run: |
-          python3 -m pip install --break-system-packages aioquic || python3 -m pip install aioquic
-
       - name: Build + unit tests
         working-directory: zlbench
         run: zig build test --summary all
@@ -71,6 +67,6 @@ jobs:
         working-directory: zlbench
         run: python3 scripts/test_cli_gate.py
 
-      - name: H2/H3 integration gate (nginx + aioquic)
+      - name: H2 integration gate (nginx TLS + ALPN h2)
         working-directory: zlbench
         run: bash scripts/test_integration.sh
