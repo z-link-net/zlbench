@@ -16,6 +16,10 @@ const linux = std.os.linux;
 pub const parser_mod = @import("http3/parser.zig");
 pub const slots_mod = @import("http3/slots.zig");
 pub const callbacks_mod = @import("http3/callbacks.zig");
+const quic_setup = @import("http3/quic_setup.zig");
+// 建链装配两块逻辑迁出后，父文件按原名私有绑定，调用点写法不变可寻址。
+const initNgtcp2Client = quic_setup.initNgtcp2Client;
+const openControlStreams = quic_setup.openControlStreams;
 // 再导出：保持 engine/http3.zig 对外符号不变（worker.zig 等只认 httpN.zig 门面）。
 pub const StreamSlot = slots_mod.StreamSlot;
 pub const H3ResponseParser = parser_mod.H3ResponseParser;
@@ -298,7 +302,7 @@ pub const Http3Conn = struct {
         }
 
         // 初始化 ngtcp2 客户端实例
-        try self.initNgtcp2Client(m);
+        try initNgtcp2Client(self, m);
 
         self.hs_start_ns = time.nanoTimestamp();
         self.hs_done = false;
@@ -307,151 +311,6 @@ pub const Http3Conn = struct {
 
         // 触发发送 Client Initial 包
         try self.driveSend(epoll_fd, m);
-    }
-
-    fn initNgtcp2Client(self: *Http3Conn, m: *metrics.WorkerMetrics) !void {
-        _ = m;
-        // 1. 初始化 Connection ID (8 字节随机)
-        self.dcid.datalen = 8;
-        quic_tls.fillRandom(self.dcid.data[0..8]);
-        self.scid.datalen = 8;
-        quic_tls.fillRandom(self.scid.data[0..8]);
-
-        // 2. 初始化网络路径（local_sa 已由 startConnect 中 getsockname 填充，不再清零）
-        @memset(std.mem.asBytes(&self.remote_sa), 0);
-        self.remote_sa = self.target_addr;
-
-        self.path_info = .{
-            .local = .{
-                .addr = @ptrCast(&self.local_sa),
-                .addrlen = self.local_sa_len,
-            },
-            .remote = .{
-                .addr = @ptrCast(&self.remote_sa),
-                .addrlen = self.target_addr_len,
-            },
-            .user_data = null,
-        };
-
-        // 3. 回调函数配置
-        @memset(std.mem.asBytes(&self.callbacks), 0);
-        self.callbacks.client_initial = clientInitialCallback;
-        self.callbacks.recv_crypto_data = recvCryptoDataCallback;
-        self.callbacks.encrypt = ngtcp2_crypto.encryptCallback;
-        self.callbacks.decrypt = ngtcp2_crypto.decryptCallback;
-        self.callbacks.hp_mask = ngtcp2_crypto.hpMaskCallback;
-        self.callbacks.recv_stream_data = recvStreamDataCallback;
-        self.callbacks.acked_stream_data_offset = ackedStreamDataOffsetCallback;
-        self.callbacks.stream_close = streamCloseCallback;
-        self.callbacks.rand = randCallback;
-        self.callbacks.get_new_connection_id = getNewConnectionIdCallback;
-        self.callbacks.get_new_connection_id2 = getNewConnectionId2Callback;
-        self.callbacks.remove_connection_id = removeConnectionIdCallback;
-        self.callbacks.update_key = updateKeyCallback;
-        self.callbacks.delete_crypto_aead_ctx = ngtcp2_crypto.deleteCryptoAeadCtxCallback;
-        self.callbacks.delete_crypto_cipher_ctx = ngtcp2_crypto.deleteCryptoCipherCtxCallback;
-        self.callbacks.get_path_challenge_data = getPathChallengeDataCallback;
-        self.callbacks.get_path_challenge_data2 = getPathChallengeData2Callback;
-        self.callbacks.recv_retry = recvRetryCallback;
-        self.callbacks.version_negotiation = versionNegotiationCallback;
-
-        // 4. 配置与参数
-        var settings: c.ngtcp2_settings = undefined;
-        var params: c.ngtcp2_transport_params = undefined;
-        c.ngtcp2_settings_default_versioned(c.NGTCP2_SETTINGS_VERSION, &settings);
-        c.ngtcp2_transport_params_default_versioned(c.NGTCP2_TRANSPORT_PARAMS_VERSION, &params);
-        settings.initial_ts = time.nanoTimestamp();
-        settings.handshake_timeout = 5 * 1_000_000_000;
-
-        params.initial_max_streams_bidi = 262144;
-        params.initial_max_streams_uni = 262144;
-        params.initial_max_stream_data_bidi_local = 32 * 1024 * 1024;
-        params.initial_max_stream_data_bidi_remote = 32 * 1024 * 1024;
-        params.initial_max_stream_data_uni = 32 * 1024 * 1024;
-        params.initial_max_data = 1024 * 1024 * 1024;
-        params.max_idle_timeout = 30 * 1_000_000_000;
-        params.active_connection_id_limit = 4;
-        params.max_datagram_frame_size = 1500;
-        params.initial_scid = self.scid;
-
-        var pconn: ?*c.ngtcp2_conn = null;
-        const rv = c.ngtcp2_conn_client_new_versioned(
-            &pconn,
-            &self.dcid,
-            &self.scid,
-            &self.path_info,
-            c.NGTCP2_PROTO_VER_V1,
-            c.NGTCP2_CALLBACKS_VERSION,
-            &self.callbacks,
-            c.NGTCP2_SETTINGS_VERSION,
-            &settings,
-            c.NGTCP2_TRANSPORT_PARAMS_VERSION,
-            &params,
-            null,
-            self,
-        );
-        if (rv != 0 or pconn == null) {
-            return error.Ngtcp2ClientNewFailed;
-        }
-        self.conn = pconn.?;
-    }
-
-    /// 开启 HTTP/3 控制流与 QPACK 单向流 (RFC 9114 §6.2)，三包合并为一次 sendmmsg
-    fn openControlStreams(self: *Http3Conn) void {
-        if (self.control_streams_opened or self.conn == null) return;
-        self.control_streams_opened = true;
-
-        const payloads = [_][]const u8{
-            &[_]u8{ 0x00, 0x04, 0x00 }, // Control Stream + SETTINGS(len 0)
-            &[_]u8{0x02}, // QPACK Encoder
-            &[_]u8{0x03}, // QPACK Decoder
-        };
-
-        var pkt_bufs: [3][1500]u8 = undefined;
-        var iovs: [3]std.posix.iovec = undefined;
-        var msgs: [3]linux.mmsghdr = std.mem.zeroes([3]linux.mmsghdr);
-        var count: usize = 0;
-        const now = time.nanoTimestamp();
-
-        for (payloads) |pl| {
-            var stream_id: i64 = -1;
-            if (c.ngtcp2_conn_open_uni_stream(self.conn.?, &stream_id, null) != 0) continue;
-            var vec = c.ngtcp2_vec{ .base = @constCast(pl.ptr), .len = pl.len };
-            var pdatalen: c.ngtcp2_ssize = 0;
-            const nwrite = c.ngtcp2_conn_writev_stream_versioned(
-                self.conn.?,
-                &self.path_info,
-                c.NGTCP2_PKT_INFO_VERSION,
-                null,
-                &pkt_bufs[count],
-                pkt_bufs[count].len,
-                &pdatalen,
-                c.NGTCP2_WRITE_STREAM_FLAG_NONE,
-                stream_id,
-                &vec,
-                1,
-                now,
-            );
-            if (nwrite <= 0 or pdatalen <= 0) continue;
-            iovs[count].base = &pkt_bufs[count];
-            iovs[count].len = @intCast(nwrite);
-            msgs[count].hdr.iov = @ptrCast(&iovs[count]);
-            msgs[count].hdr.iovlen = 1;
-            count += 1;
-        }
-
-        if (count > 0) {
-            const sent = linux.sendmmsg(self.fd, &msgs, @intCast(count), 0);
-            if (linux.errno(sent) == .SUCCESS) {
-                if (self.metrics) |m| {
-                    var i: usize = 0;
-                    while (i < sent) : (i += 1) {
-                        m.recordBytesSentAt(@intCast(msgs[i].len), time.nanoTimestamp());
-                    }
-                }
-            }
-        }
-        _ = c.ngtcp2_conn_update_pkt_tx_time(self.conn.?, now);
     }
 
     /// 发射 HTTP/3 请求流，填充在途并发槽位。
@@ -472,7 +331,7 @@ pub const Http3Conn = struct {
     /// 留在槽位里，下一轮从 offered=0 重试；首包已发出的流续传剩余字节。
     pub fn fillStreams(self: *Http3Conn, m: *metrics.WorkerMetrics) void {
         if (self.state != .active or self.conn == null) return;
-        self.openControlStreams();
+        openControlStreams(self);
 
         const now = time.nanoTimestamp();
         if (m.measurement_end_ns != 0 and now >= m.measurement_end_ns) return;
