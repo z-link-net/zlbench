@@ -19,6 +19,9 @@ const c = @cImport({
     @cInclude("errno.h");
 });
 
+const csys = @import("../engine/csys.zig");
+const ssl_c = csys.c;
+
 pub const CapacityResult = struct {
     scenario: u8, // 'A', 'B', 'C'
     scenario_name: []const u8,
@@ -43,6 +46,9 @@ const ConnState = struct {
     connected: bool = false,
     send_time_ns: u64 = 0,
     pending: bool = false,
+    // P2-7: TLS 支持
+    ssl: ?*ssl_c.SSL = null,
+    tls_handshake_done: bool = false,
 };
 
 fn setNonBlocking(fd: c_int) !void {
@@ -52,6 +58,7 @@ fn setNonBlocking(fd: c_int) !void {
 }
 
 /// 执行单机连接容量评测
+/// P2-7: 新增 is_tls 参数支持 TLS 连接容量测试
 pub fn runLocalCapacity(
     allocator: std.mem.Allocator,
     target_url: cli.ParsedUrl,
@@ -61,6 +68,7 @@ pub fn runLocalCapacity(
     keepalive_interval_s: f64,
     bind_ip_opt: ?[]const u8,
     mode: u8, // 'A', 'B', 'C'
+    is_tls: bool,
 ) !CapacityResult {
     var res = CapacityResult{
         .scenario = mode,
@@ -76,6 +84,17 @@ pub fn runLocalCapacity(
         .success = false,
         .sla_verdict = "FAIL",
     };
+
+    // P2-7: TLS SSL_CTX 初始化
+    var ssl_ctx: ?*ssl_c.SSL_CTX = null;
+    if (is_tls) {
+        ssl_ctx = ssl_c.SSL_CTX_new(ssl_c.TLS_client_method());
+        if (ssl_ctx == null) return error.SslInitFailed;
+        ssl_c.SSL_CTX_set_verify(ssl_ctx.?, ssl_c.SSL_VERIFY_NONE, null);
+    }
+    defer {
+        if (ssl_ctx) |ctx| ssl_c.SSL_CTX_free(ctx);
+    }
 
     const epfd = c.epoll_create1(0);
     if (epfd < 0) return error.EpollCreateFailed;
@@ -135,8 +154,33 @@ pub fn runLocalCapacity(
         if (ret == 0) {
             conns[i] = .{ .fd = sock, .connected = true };
             established += 1;
+            // P2-7: TLS 连接在 TCP 建连后需要额外握手
+            if (is_tls and ssl_ctx != null) {
+                const ssl_obj = ssl_c.SSL_new(ssl_ctx.?);
+                if (ssl_obj != null) {
+                    _ = ssl_c.SSL_set_fd(ssl_obj.?, sock);
+                    _ = ssl_c.SSL_set_tlsext_host_name(ssl_obj.?, target_url.host.ptr);
+                    conns[i].ssl = ssl_obj;
+                    // 非阻塞 TLS 握手会在后续 epoll 循环中完成
+                    conns[i].tls_handshake_done = false;
+                }
+            } else {
+                conns[i].tls_handshake_done = true;
+            }
         } else {
             conns[i] = .{ .fd = sock, .connected = false };
+            // P2-7: 非阻塞连接中也需要预建 SSL 对象
+            if (is_tls and ssl_ctx != null) {
+                const ssl_obj = ssl_c.SSL_new(ssl_ctx.?);
+                if (ssl_obj != null) {
+                    _ = ssl_c.SSL_set_fd(ssl_obj.?, sock);
+                    _ = ssl_c.SSL_set_tlsext_host_name(ssl_obj.?, target_url.host.ptr);
+                    conns[i].ssl = ssl_obj;
+                    conns[i].tls_handshake_done = false;
+                }
+            } else {
+                conns[i].tls_handshake_done = true;
+            }
         }
     }
 
@@ -158,6 +202,15 @@ pub fn runLocalCapacity(
             if (c.getsockopt(conns[idx].fd, c.SOL_SOCKET, c.SO_ERROR, &sock_err, &err_len) == 0 and sock_err == 0) {
                 conns[idx].connected = true;
                 established += 1;
+                // P2-7: TLS 握手初始化
+                if (is_tls and conns[idx].ssl != null) {
+                    // 尝试非阻塞 TLS 握手
+                    const r = ssl_c.SSL_connect(conns[idx].ssl.?);
+                    if (r == 1) {
+                        conns[idx].tls_handshake_done = true;
+                    }
+                    // r < 0 时需后续 epoll 驱动重试
+                }
                 // 建连成功后切换为监听输入与远端挂断
                 var ev = c.epoll_event{
                     .events = c.EPOLLIN | c.EPOLLRDHUP | c.EPOLLERR,
@@ -193,11 +246,16 @@ pub fn runLocalCapacity(
         if (mode == 'B' and now >= next_heartbeat_ns) {
             next_heartbeat_ns = now + interval_ns;
             for (0..concurrency) |i| {
-                if (conns[i].connected and !conns[i].pending) {
+                if (conns[i].connected and !conns[i].pending and conns[i].tls_handshake_done) {
                     conns[i].send_time_ns = now;
                     conns[i].pending = true;
                     res.heartbeats_sent += 1;
-                    _ = c.send(conns[i].fd, http_req.ptr, http_req.len, 0);
+                    // P2-7: TLS 连接用 SSL_write
+                    if (conns[i].ssl) |s| {
+                        _ = ssl_c.SSL_write(s, http_req.ptr, @intCast(http_req.len));
+                    } else {
+                        _ = c.send(conns[i].fd, http_req.ptr, http_req.len, 0);
+                    }
                 }
             }
         }
@@ -215,6 +273,8 @@ pub fn runLocalCapacity(
                 if (conns[idx].connected) {
                     conns[idx].connected = false;
                     dropped += 1;
+                    if (conns[idx].ssl) |s| ssl_c.SSL_free(s);
+                    conns[idx].ssl = null;
                     _ = c.epoll_ctl(epfd, c.EPOLL_CTL_DEL, conns[idx].fd, null);
                     _ = c.close(conns[idx].fd);
                     conns[idx].fd = -1;
@@ -224,7 +284,11 @@ pub fn runLocalCapacity(
 
             if ((ev.events & c.EPOLLIN) != 0) {
                 var recv_buf: [2048]u8 = undefined;
-                const r = c.recv(conns[idx].fd, &recv_buf, recv_buf.len, 0);
+                // P2-7: TLS 连接用 SSL_read
+                const r = if (conns[idx].ssl) |s|
+                    ssl_c.SSL_read(s, &recv_buf, @intCast(recv_buf.len))
+                else
+                    c.recv(conns[idx].fd, &recv_buf, recv_buf.len, 0);
                 if (r > 0) {
                     if (mode == 'B' and conns[idx].pending) {
                         const elapsed_ns = time.nanoTimestamp() - conns[idx].send_time_ns;
@@ -237,6 +301,8 @@ pub fn runLocalCapacity(
                     if (conns[idx].connected) {
                         conns[idx].connected = false;
                         dropped += 1;
+                        if (conns[idx].ssl) |s| ssl_c.SSL_free(s);
+                        conns[idx].ssl = null;
                         _ = c.epoll_ctl(epfd, c.EPOLL_CTL_DEL, conns[idx].fd, null);
                         _ = c.close(conns[idx].fd);
                         conns[idx].fd = -1;
@@ -250,6 +316,11 @@ pub fn runLocalCapacity(
 
     // 清理所有 socket 句柄
     for (0..concurrency) |i| {
+        if (conns[i].ssl) |s| {
+            _ = ssl_c.SSL_shutdown(s);
+            ssl_c.SSL_free(s);
+            conns[i].ssl = null;
+        }
         if (conns[i].fd >= 0) {
             _ = c.close(conns[i].fd);
             conns[i].fd = -1;

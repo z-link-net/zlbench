@@ -16,6 +16,7 @@ pub const WsState = enum {
     OPEN,
     CLOSING,
     CLOSED,
+    BACKOFF,
 };
 
 pub const WsConnection = struct {
@@ -33,11 +34,28 @@ pub const WsConnection = struct {
     recv_len: usize = 0,
     handshake_done: bool = false,
     last_send_ns: u64 = 0,
+    last_activity_ns: u64 = 0,
+    // 指数退避重连（复用 conn_fsm.backoffDelayNs 计算公式）
+    reconnect_attempts: u32 = 0,
+    next_retry_ns: u64 = 0,
+    // 限速令牌桶状态
+    last_token_ns: u64 = 0,
+    token_accum: f64 = 0.0,
+    // ping/pong 心跳
+    last_ping_ns: u64 = 0,
+    ping_in_flight: bool = false,
 
     pub fn init() WsConnection {
         return .{};
     }
 };
+
+/// 默认连接超时：30 秒静默无活动即判定连接死并重连
+const DEFAULT_TIMEOUT_NS: u64 = 30_000_000_000;
+/// ping 心跳间隔：10 秒
+const PING_INTERVAL_NS: u64 = 10_000_000_000;
+/// pong 等待超时：5 秒无响应则判定连接死
+const PONG_TIMEOUT_NS: u64 = 5_000_000_000;
 
 /// 运行纯 Zig 原生 WebSocket 压测引擎
 pub fn runWebSocketEngine(
@@ -83,9 +101,16 @@ pub fn runWebSocketEngine(
         try startWsConnect(conn, cfg, is_tls, ssl_ctx, epoll_fd, @intCast(idx));
     }
 
+    // 限速配置：per-connection 令牌桶（总 QPS / 连接数）
+    const rate_per_conn: f64 = if (cfg.rate_limit > 0 and conns_count > 0)
+        @as(f64, @floatFromInt(cfg.rate_limit)) / @as(f64, @floatFromInt(conns_count))
+    else
+        0.0;
+
     var events: [128]c.epoll_event = undefined;
     const start_ns = time.nanoTimestamp();
     const duration_ns = @as(u64, @intFromFloat(cfg.duration_s * 1_000_000_000.0));
+    var last_maintain_ns = start_ns;
 
     while (!stop_flag.*) {
         const now = time.nanoTimestamp();
@@ -101,6 +126,7 @@ pub fn runWebSocketEngine(
             const ev = events[i];
             const conn_idx: usize = @intCast(ev.data.u64);
             const conn = &conns[conn_idx];
+            conn.last_activity_ns = now;
 
             if ((ev.events & (c.EPOLLERR | c.EPOLLHUP)) != 0) {
                 metrics.errors_connect += 1;
@@ -109,11 +135,19 @@ pub fn runWebSocketEngine(
             }
 
             if ((ev.events & c.EPOLLOUT) != 0) {
-                handleWsWritable(conn, cfg, metrics, epoll_fd, @intCast(conn_idx));
+                handleWsWritable(conn, cfg, metrics, epoll_fd, @intCast(conn_idx), rate_per_conn);
             }
 
             if ((ev.events & c.EPOLLIN) != 0) {
                 handleWsReadable(conn, cfg, metrics, epoll_fd, @intCast(conn_idx));
+            }
+        }
+
+        // 周期性维护（~10Hz）：退避到期重连 + 超时检测 + ping 心跳
+        if (now - last_maintain_ns >= 100_000_000) {
+            last_maintain_ns = now;
+            for (conns, 0..) |*conn, idx| {
+                maintainWs(conn, cfg, metrics, epoll_fd, @intCast(idx), now, rate_per_conn);
             }
         }
     }
@@ -133,16 +167,28 @@ fn startWsConnect(
     idx: u64,
 ) !void {
     _ = is_tls;
+    // 退避门：CLOSED 状态视为重连，需先过退避
+    if (conn.state == .CLOSED) {
+        conn.reconnect_attempts += 1;
+        conn.next_retry_ns = time.nanoTimestamp() + conn_fsm.backoffDelayNs(conn.reconnect_attempts);
+        if (time.nanoTimestamp() < conn.next_retry_ns) {
+            conn.state = .BACKOFF;
+            return;
+        }
+    }
+
     const tip = if (cfg.target_ip.len > 0) cfg.target_ip else cfg.url.host;
     const parsed = address.parseIpLiteral(tip, cfg.url.port) orelse return error.InvalidTargetIp;
 
     const sock_fd = c.socket(parsed.sa.ss_family, c.SOCK_STREAM | c.SOCK_NONBLOCK, 0);
     if (sock_fd < 0) return error.SocketCreationFailed;
+    const saved_ssl_ctx = conn.ssl_ctx;
     conn.* = WsConnection.init();
     conn.fd = sock_fd;
-    conn.ssl_ctx = ssl_ctx;
+    conn.ssl_ctx = if (saved_ssl_ctx != null) saved_ssl_ctx else ssl_ctx;
     conn.host = cfg.url.host;
     conn.state = .CONNECTING_TCP;
+    conn.last_activity_ns = time.nanoTimestamp();
 
     // TCP_NODELAY
     const one: c_int = 1;
@@ -205,8 +251,29 @@ fn flushWsSend(conn: *WsConnection) void {
     }
 }
 
-fn sendNextWsFrame(conn: *WsConnection, cfg: cli.Config, metrics: *metrics_mod.WorkerMetrics) void {
+/// 令牌桶限速检查：返回 true 表示获得令牌可发送
+fn tryAcquireToken(conn: *WsConnection, rate_per_conn: f64) bool {
+    if (rate_per_conn <= 0.0) return true;
+    const now = time.nanoTimestamp();
+    if (conn.last_token_ns == 0) conn.last_token_ns = now;
+    const elapsed_s = @as(f64, @floatFromInt(now - conn.last_token_ns)) / 1_000_000_000.0;
+    conn.token_accum += elapsed_s * rate_per_conn;
+    // 封顶令牌数，允许积累最多 1 秒的令牌
+    if (conn.token_accum > rate_per_conn) conn.token_accum = rate_per_conn;
+    conn.last_token_ns = now;
+    if (conn.token_accum >= 1.0) {
+        conn.token_accum -= 1.0;
+        return true;
+    }
+    return false;
+}
+
+fn sendNextWsFrame(conn: *WsConnection, cfg: cli.Config, metrics: *metrics_mod.WorkerMetrics, rate_per_conn: f64) void {
+    // 限速检查：令牌不足时不发送
+    if (!tryAcquireToken(conn, rate_per_conn)) return;
+
     conn.last_send_ns = time.nanoTimestamp();
+    conn.ping_in_flight = false; // 正常帧清除 ping 等待
     const payload = if (cfg.data) |d| d else "ping";
     const header = ws_frame.FrameHeader{
         .fin = true,
@@ -218,6 +285,21 @@ fn sendNextWsFrame(conn: *WsConnection, cfg: cli.Config, metrics: *metrics_mod.W
     conn.send_len = encoded_len;
     conn.send_pos = 0;
     metrics.requests_sent += 1;
+}
+
+/// 发送 WebSocket ping 控制帧
+fn sendWsPing(conn: *WsConnection) void {
+    conn.last_ping_ns = time.nanoTimestamp();
+    conn.ping_in_flight = true;
+    const header = ws_frame.FrameHeader{
+        .fin = true,
+        .opcode = .ping,
+        .masked = true,
+        .payload_len = 0,
+    };
+    const encoded_len = ws_frame.encodeFrame(header, "", &conn.send_buf) catch return;
+    conn.send_len = encoded_len;
+    conn.send_pos = 0;
 }
 
 fn driveWsTlsHandshake(
@@ -248,6 +330,7 @@ fn handleWsWritable(
     metrics: *metrics_mod.WorkerMetrics,
     epoll_fd: c_int,
     idx: u64,
+    rate_per_conn: f64,
 ) void {
     if (conn.state == .CONNECTING_TCP) {
         var sock_err: c_int = 0;
@@ -284,7 +367,7 @@ fn handleWsWritable(
     if (conn.state == .OPEN) {
         flushWsSend(conn);
         if (conn.send_pos >= conn.send_len) {
-            sendNextWsFrame(conn, cfg, metrics);
+            sendNextWsFrame(conn, cfg, metrics, rate_per_conn);
             flushWsSend(conn);
         }
     }
@@ -298,7 +381,7 @@ fn handleWsReadable(
     idx: u64,
 ) void {
     if (conn.state == .CONNECTING_TCP) {
-        handleWsWritable(conn, cfg, metrics, epoll_fd, idx);
+        handleWsWritable(conn, cfg, metrics, epoll_fd, idx, 0.0);
         return;
     }
     if (conn.state == .HANDSHAKING_TLS) {
@@ -330,8 +413,10 @@ fn handleWsReadable(
                 }
                 conn.recv_len = remaining;
 
+                // 握手成功后重置退避计数
+                conn.reconnect_attempts = 0;
                 // 握手成功后发送首个帧
-                sendNextWsFrame(conn, cfg, metrics);
+                sendNextWsFrame(conn, cfg, metrics, 0.0);
                 flushWsSend(conn);
             } else {
                 conn.state = .CLOSED;
@@ -357,18 +442,24 @@ fn handleWsReadable(
 
             // 完整数据帧接收完成
             const now = time.nanoTimestamp();
-            const rtt_ns = if (conn.last_send_ns > 0 and now >= conn.last_send_ns)
-                now - conn.last_send_ns
-            else
-                1000;
 
-            if (decoded.header.opcode == .close) {
+            // pong 响应：清除 ping 等待状态
+            if (decoded.header.opcode == .pong) {
+                conn.ping_in_flight = false;
+            } else if (decoded.header.opcode == .close) {
                 conn.state = .CLOSED;
                 reconnectWs(conn, cfg, epoll_fd, idx);
                 return;
             }
 
-            metrics.recordCompletion(101, rtt_ns);
+            // text/binary 帧记录完成
+            if (decoded.header.opcode == .text or decoded.header.opcode == .binary) {
+                const rtt_ns = if (conn.last_send_ns > 0 and now >= conn.last_send_ns)
+                    now - conn.last_send_ns
+                else
+                    1000;
+                metrics.recordCompletion(101, rtt_ns);
+            }
 
             // 压实缓冲
             if (conn.recv_len > total_frame_len) {
@@ -378,9 +469,64 @@ fn handleWsReadable(
 
             // 接收完成触发下一个发送
             if (conn.send_pos >= conn.send_len) {
-                sendNextWsFrame(conn, cfg, metrics);
+                sendNextWsFrame(conn, cfg, metrics, 0.0);
                 flushWsSend(conn);
             }
+        }
+    }
+}
+
+/// 周期性维护：退避到期重连 + 超时检测 + ping 心跳
+fn maintainWs(
+    conn: *WsConnection,
+    cfg: cli.Config,
+    metrics: *metrics_mod.WorkerMetrics,
+    epoll_fd: c_int,
+    idx: u64,
+    now: u64,
+    rate_per_conn: f64,
+) void {
+    // 退避到期：尝试重连
+    if (conn.state == .BACKOFF) {
+        if (now >= conn.next_retry_ns) {
+            startWsConnect(conn, cfg, conn.ssl_ctx != null, conn.ssl_ctx, epoll_fd, idx) catch {};
+        }
+        return;
+    }
+
+    // 超时检测：曾经活动过且超过 DEFAULT_TIMEOUT_NS 无活动
+    if (conn.state == .CONNECTING_TCP or conn.state == .HANDSHAKING_TLS or
+        conn.state == .HANDSHAKING_WS or conn.state == .OPEN)
+    {
+        if (conn.last_activity_ns != 0 and now - conn.last_activity_ns > DEFAULT_TIMEOUT_NS) {
+            metrics.errors_timeout += 1;
+            reconnectWs(conn, cfg, epoll_fd, idx);
+            return;
+        }
+    }
+
+    // ping 心跳：OPEN 状态下周期性发送 ping
+    if (conn.state == .OPEN) {
+        // pong 超时：ping 发出后 PONG_TIMEOUT_NS 无 pong 响应则判定连接死
+        if (conn.ping_in_flight and now - conn.last_ping_ns > PONG_TIMEOUT_NS) {
+            metrics.errors_timeout += 1;
+            reconnectWs(conn, cfg, epoll_fd, idx);
+            return;
+        }
+
+        // 定期发送 ping
+        if (!conn.ping_in_flight and now - conn.last_ping_ns > PING_INTERVAL_NS) {
+            // 仅当没有待发送的数据帧时才发 ping
+            if (conn.send_pos >= conn.send_len) {
+                sendWsPing(conn);
+                flushWsSend(conn);
+            }
+        }
+
+        // 限速下：如果令牌可用，主动驱动发送
+        if (rate_per_conn > 0.0 and conn.send_pos >= conn.send_len) {
+            sendNextWsFrame(conn, cfg, metrics, rate_per_conn);
+            flushWsSend(conn);
         }
     }
 }
@@ -388,6 +534,7 @@ fn handleWsReadable(
 fn reconnectWs(conn: *WsConnection, cfg: cli.Config, epoll_fd: c_int, idx: u64) void {
     const ssl_ctx = conn.ssl_ctx;
     closeWs(conn);
+    // 退避门：CLOSED 状态进入 startWsConnect 时会检查退避
     _ = startWsConnect(conn, cfg, ssl_ctx != null, ssl_ctx, epoll_fd, idx) catch {};
 }
 

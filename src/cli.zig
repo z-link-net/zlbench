@@ -1,6 +1,9 @@
 const std = @import("std");
 pub const config_mod = @import("config/config.zig");
 pub const ZlbenchConfig = config_mod.ZlbenchConfig;
+// P3-14: 从 build_options 获取版本号用于 --version/-V
+const build_options = @import("build_options");
+pub const ZLBENCH_VERSION = build_options.version;
 
 pub const c = @cImport({
     @cInclude("arpa/inet.h");
@@ -188,6 +191,9 @@ pub const Config = struct {
     tolerate_errors: bool = false,
     verify_tls: bool = false,
 
+    // P2-6: Soak 场景连接复用——保持连接不关闭，模拟真实长连接稳定性
+    keepalive_mode: bool = false,
+
     // 场景参数扩展
     gradients: ?[]const usize = null,
     owned_gradients: ?[]usize = null,
@@ -339,6 +345,10 @@ pub const Config = struct {
                     .agent => printAgentHelp(),
                     else => printHelp(),
                 }
+                std.process.exit(0);
+            } else if (std.mem.eql(u8, arg, "-V") or std.mem.eql(u8, arg, "--version")) {
+                // P3-14: 版本信息输出
+                std.debug.print("zlbench v{s}\n", .{ZLBENCH_VERSION});
                 std.process.exit(0);
             } else if (std.mem.eql(u8, arg, "-D") or std.mem.eql(u8, arg, "--distributed")) {
                 config.distributed = true;

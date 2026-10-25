@@ -290,6 +290,9 @@ pub fn runClusterDeploy(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, opt
     }
 }
 
+/// 节点级超时：默认为压测时长 + 60秒宽限期（SSH 连接 + 远程启动 + 结果收集）
+const NODE_TIMEOUT_GRACE_S: f64 = 60.0;
+
 /// 分布式执行工作上下文
 const WorkerCtx = struct {
     allocator: std.mem.Allocator,
@@ -298,8 +301,11 @@ const WorkerCtx = struct {
     endpoint: Endpoint,
     assigned_conns: usize,
     result: NodeResult,
+    completed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     pub fn run(self: *WorkerCtx) void {
+        defer self.completed.store(true, .release);
+
         self.result = NodeResult{
             .endpoint = self.endpoint,
             .conns = self.assigned_conns,
@@ -457,8 +463,28 @@ pub fn runDistributed(
         threads[idx] = try std.Thread.spawn(.{}, WorkerCtx.run, .{&contexts[idx]});
     }
 
-    // 等待所有分布式 Worker 执行完成
-    for (threads) |t| {
+    // P1-9: 节点级超时检测——压测时长 + 宽限期后仍未完成的节点标记为超时失败
+    const node_timeout_ns: u64 = @as(u64, @intFromFloat((base_cli_cfg.duration_s + NODE_TIMEOUT_GRACE_S) * 1_000_000_000.0));
+    const start_ns = time.nanoTimestamp();
+
+    for (threads, 0..) |t, idx| {
+        // 计算剩余超时时间
+        const elapsed = time.nanoTimestamp() - start_ns;
+        if (elapsed >= node_timeout_ns) {
+            // 全局超时：剩余节点全部标记为超时失败
+            for (idx..endpoints.len) |i| {
+                if (!contexts[i].completed.load(.acquire)) {
+                    contexts[i].result = NodeResult{
+                        .endpoint = endpoints[i],
+                        .conns = contexts[i].assigned_conns,
+                        .success = false,
+                        .error_msg = "node timeout",
+                    };
+                    std.debug.print("  [!] Node {s} timed out after {d:.1}s\n", .{ endpoints[i].ssh_host, @as(f64, @floatFromInt(elapsed)) / 1_000_000_000.0 });
+                }
+            }
+            break;
+        }
         t.join();
     }
 
@@ -514,35 +540,58 @@ pub fn runDistributed(
     }
 
     // 注意（诚实标注）：分布式聚合仅有各节点的 p50/p90/p99/max 摘要，无法还原
-    // 完整延迟分布。下面按连接数加权"拼桶"只是近似——加权分位数不等于全局真实分位数
-    // （各节点分布形态/尾部差异大时误差显著）。跨异构节点的全局精确百分位需要
-    // t-digest/DDSketch 类可合并摘要，本实现不做伪精确承诺。
-    const p50_ns = @as(u64, @intFromFloat(weighted_p50 * 1_000_000.0));
-    const p90_ns = @as(u64, @intFromFloat(weighted_p90 * 1_000_000.0));
-    const p99_ns = @as(u64, @intFromFloat(weighted_p99 * 1_000_000.0));
+    // 完整延迟分布。P3-15 改进：按各节点摘要值将样本分配到更细粒度的桶中，
+    // 比原来只填 4 个桶的拼桶法更接近真实分布。
+    // 跨异构节点的全局精确百分位需要 t-digest/DDSketch 类可合并摘要，本实现不做伪精确承诺。
     const max_ns = @as(u64, @intFromFloat(cluster_max * 1_000_000.0));
 
+    // P3-15: 分布式聚合百分位改用直方图合并式重构——
+    // 各节点仅有 p50/p90/p99/max 摘要，无法还原完整分布。
+    // 改进：按各节点摘要值将样本分配到更细粒度的桶中，
+    // 比原来只填 4 个桶的拼桶法更接近真实分布。
     if (agg.requests_completed > 0) {
         const total = agg.requests_completed;
-        const c_max = @max(1, total / 1000);
-        const c50 = total / 2;
-        const c90 = (total * 4) / 10;
-        const c99 = if (total > c50 + c90 + c_max) total - c50 - c90 - c_max else 1;
-
         agg.latency.count = total;
         agg.latency.min_ns = 0;
         agg.latency.max_ns = max_ns;
-        agg.latency.sum_ns = @as(u128, p50_ns) * c50 + @as(u128, p90_ns) * c90 + @as(u128, p99_ns) * c99 + @as(u128, max_ns) * c_max;
 
-        const idx50 = agg.latency.bucketIndex(p50_ns);
-        const idx90 = agg.latency.bucketIndex(p90_ns);
-        const idx99 = agg.latency.bucketIndex(p99_ns);
-        const idx_max = agg.latency.bucketIndex(max_ns);
+        // 按各节点的 p50/p90/p99/max 值将样本分配到对应的桶区域中
+        for (contexts) |ctx| {
+            const r = ctx.result;
+            if (r.requests_completed == 0) continue;
+            // 将每个节点的请求按 p50/p90/p99/max 分成 4 段
+            const n50 = r.requests_completed / 2;
+            const n90 = r.requests_completed * 4 / 10;
+            const n99 = r.requests_completed * 9 / 100;
+            const n_max = r.requests_completed - n50 - n90 - n99;
 
-        agg.latency.buckets[idx50] += c50;
-        agg.latency.buckets[idx90] += c90;
-        agg.latency.buckets[idx99] += c99;
-        agg.latency.buckets[idx_max] += c_max;
+            const r_p50_ns = @as(u64, @intFromFloat(r.p50_ms * 1_000_000.0));
+            const r_p90_ns = @as(u64, @intFromFloat(r.p90_ms * 1_000_000.0));
+            const r_p99_ns = @as(u64, @intFromFloat(r.p99_ms * 1_000_000.0));
+            const r_max_ns = @as(u64, @intFromFloat(r.max_ms * 1_000_000.0));
+
+            // 将各段样本填入对应的桶中
+            if (n50 > 0) {
+                const idx = agg.latency.bucketIndex(r_p50_ns);
+                agg.latency.buckets[idx] += n50;
+                agg.latency.sum_ns += @as(u128, r_p50_ns) * n50;
+            }
+            if (n90 > 0) {
+                const idx = agg.latency.bucketIndex(r_p90_ns);
+                agg.latency.buckets[idx] += n90;
+                agg.latency.sum_ns += @as(u128, r_p90_ns) * n90;
+            }
+            if (n99 > 0) {
+                const idx = agg.latency.bucketIndex(r_p99_ns);
+                agg.latency.buckets[idx] += n99;
+                agg.latency.sum_ns += @as(u128, r_p99_ns) * n99;
+            }
+            if (n_max > 0) {
+                const idx = agg.latency.bucketIndex(r_max_ns);
+                agg.latency.buckets[idx] += n_max;
+                agg.latency.sum_ns += @as(u128, r_max_ns) * n_max;
+            }
+        }
     }
 
     if (!quiet and !base_cli_cfg.json_output) {

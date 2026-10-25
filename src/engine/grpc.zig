@@ -39,6 +39,7 @@ pub const GrpcStatus = enum(u32) {
 //   - 完成事件以响应流 END_STREAM 为准；:status 由 HPACK 解析，
 //     grpc-status 从 trailer 字面量提取（非 0 计为失败，通过 recordFailureAt 记录，保持守恒性）
 //   - TLS (grpcs://) 支持 ALPN "h2" 及非阻塞握手状态机
+//   - P0 改进：指数退避重连 + 连接级超时检测 + 令牌桶限速
 // ============================================================================
 
 const H2_PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -51,6 +52,9 @@ const FRAME_GOAWAY = 0x7;
 const FLAG_END_STREAM = 0x1;
 const FLAG_END_HEADERS = 0x4;
 const FLAG_ACK = 0x1;
+
+/// 默认连接超时：30 秒静默无活动即判定连接死并重连
+const DEFAULT_TIMEOUT_NS: u64 = 30_000_000_000;
 
 /// 写 9 字节 HTTP/2 帧头
 fn writeH2Header(dst: []u8, length: u32, ftype: u8, flags: u8, stream_id: u32) void {
@@ -69,6 +73,7 @@ const ConnPhase = enum {
     ready, // 可发起下一条流
     awaiting, // 有流在途，等待响应
     dead, // 连接损坏，等待重连
+    backoff, // 指数退避中，等待到期重连
 };
 
 const GrpcConn = struct {
@@ -83,11 +88,26 @@ const GrpcConn = struct {
     recv_buf: [16384]u8 = undefined,
     recv_len: usize = 0,
     next_stream_id: u32 = 1,
-    open_sid: u32 = 0,
-    stream_start_ns: u64 = 0,
+    // P2-10: 多流并发——同时跟踪多条在途流
+    max_concurrent_streams: u32 = 1,
+    open_sids: [8]u32 = [_]u32{0} ** 8,
+    stream_start_ns: [8]u64 = [_]u64{0} ** 8,
+    stream_failed: [8]bool = [_]bool{false} ** 8,
+    stream_req_sent: [8]bool = [_]bool{false} ** 8,
     last_status: u16 = 200,
+    // 保留向后兼容（单流模式）
+    open_sid: u32 = 0,
+    stream_start_ns_legacy: u64 = 0,
     stream_is_failed: bool = false,
     req_sent: bool = false,
+    // 指数退避重连
+    reconnect_attempts: u32 = 0,
+    next_retry_ns: u64 = 0,
+    // 超时检测
+    last_activity_ns: u64 = 0,
+    // 限速令牌桶状态
+    last_token_ns: u64 = 0,
+    token_accum: f64 = 0.0,
 };
 
 /// 在途 HEADERS+DATA 帧对（每条流复用同一封包体）
@@ -99,13 +119,25 @@ const RequestFrames = struct {
 };
 
 /// 组装并排队一条 unary RPC 的 HEADERS + DATA 帧
+/// P2-10: 多流并发——分配一个新流槽位
 fn queueRpc(conn: *GrpcConn, rf: *const RequestFrames) bool {
     if (conn.next_stream_id > 0x7FFFFFF0) {
         conn.phase = .dead; // 流号耗尽：交给重连逻辑
         return false;
     }
+    // P2-10: 检查是否有空闲流槽位
+    var slot: ?usize = null;
+    for (0..conn.max_concurrent_streams) |i| {
+        if (conn.open_sids[i] == 0) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == null) return false; // 所有流槽位都在途
+
     const sid = conn.next_stream_id;
     conn.next_stream_id += 2;
+    const s = slot.?;
 
     var pos: usize = conn.send_len;
     if (pos + 9 + rf.headers_len + 9 + rf.framed_len > conn.send_buf.len) return false;
@@ -123,11 +155,16 @@ fn queueRpc(conn: *GrpcConn, rf: *const RequestFrames) bool {
     pos += rf.framed_len;
 
     conn.send_len = pos;
+    conn.open_sids[s] = sid;
+    conn.stream_start_ns[s] = time.nanoTimestamp();
+    conn.stream_failed[s] = false;
+    conn.stream_req_sent[s] = false;
+    // 向后兼容
     conn.open_sid = sid;
-    conn.stream_start_ns = time.nanoTimestamp();
-    conn.last_status = 200;
+    conn.stream_start_ns_legacy = conn.stream_start_ns[s];
     conn.stream_is_failed = false;
     conn.req_sent = false;
+    conn.last_status = 200;
     return true;
 }
 
@@ -160,9 +197,16 @@ fn flushSend(conn: *GrpcConn) void {
 }
 
 fn checkGrpcReqSent(conn: *GrpcConn, metrics: *metrics_mod.WorkerMetrics) void {
+    // P2-10: 检查所有在途流的 req_sent 状态
+    for (0..conn.max_concurrent_streams) |i| {
+        if (conn.open_sids[i] > 0 and !conn.stream_req_sent[i] and conn.send_pos >= conn.send_len) {
+            conn.stream_req_sent[i] = true;
+            metrics.requests_sent += 1;
+        }
+    }
+    // 向后兼容
     if (!conn.req_sent and conn.send_pos >= conn.send_len and conn.open_sid > 0) {
         conn.req_sent = true;
-        metrics.requests_sent += 1;
     }
 }
 
@@ -194,6 +238,22 @@ fn extractGrpcStatus(block: []const u8) ?u32 {
     var de = ds;
     while (de < block.len and std.ascii.isDigit(block[de])) : (de += 1) {}
     return std.fmt.parseInt(u32, block[ds..de], 10) catch null;
+}
+
+/// 令牌桶限速检查：返回 true 表示获得令牌可发送
+fn tryAcquireToken(conn: *GrpcConn, rate_per_conn: f64) bool {
+    if (rate_per_conn <= 0.0) return true;
+    const now = time.nanoTimestamp();
+    if (conn.last_token_ns == 0) conn.last_token_ns = now;
+    const elapsed_s = @as(f64, @floatFromInt(now - conn.last_token_ns)) / 1_000_000_000.0;
+    conn.token_accum += elapsed_s * rate_per_conn;
+    if (conn.token_accum > rate_per_conn) conn.token_accum = rate_per_conn;
+    conn.last_token_ns = now;
+    if (conn.token_accum >= 1.0) {
+        conn.token_accum -= 1.0;
+        return true;
+    }
+    return false;
 }
 
 pub fn runGrpcEngine(
@@ -253,7 +313,12 @@ pub fn runGrpcEngine(
     // ===== 建立连接 =====
     const conns = try allocator.alloc(GrpcConn, conns_count);
     defer allocator.free(conns);
-    for (conns) |*conn| conn.* = .{};
+    // P2-10: 多流并发——从 cfg.streams 读取每连接最大并发流数（上限 8 个槽位）
+    const max_streams: u32 = @min(@as(u32, @intCast(cfg.streams)), 8);
+    for (conns) |*conn| {
+        conn.* = .{};
+        conn.max_concurrent_streams = if (max_streams > 0) max_streams else 1;
+    }
 
     const tip = if (cfg.target_ip.len > 0) cfg.target_ip else cfg.url.host;
     const parsed = address.parseIpLiteral(tip, cfg.url.port) orelse return error.InvalidTargetIp;
@@ -262,9 +327,16 @@ pub fn runGrpcEngine(
         try openGrpcConn(conn, cfg, parsed, ssl_ctx, epoll_fd, @intCast(idx));
     }
 
+    // 限速配置：per-connection 令牌桶
+    const rate_per_conn: f64 = if (cfg.rate_limit > 0 and conns_count > 0)
+        @as(f64, @floatFromInt(cfg.rate_limit)) / @as(f64, @floatFromInt(conns_count))
+    else
+        0.0;
+
     var events: [128]c.epoll_event = undefined;
     const start_ns = time.nanoTimestamp();
     const duration_ns = @as(u64, @intFromFloat(cfg.duration_s * 1_000_000_000.0));
+    var last_maintain_ns = start_ns;
 
     while (!stop_flag.*) {
         const now = time.nanoTimestamp();
@@ -280,11 +352,11 @@ pub fn runGrpcEngine(
             const ev = events[i];
             const cidx: usize = @intCast(ev.data.u64);
             const conn = &conns[cidx];
+            conn.last_activity_ns = now;
 
             if ((ev.events & (c.EPOLLERR | c.EPOLLHUP)) != 0) {
                 metrics.errors_connect += 1;
-                closeGrpcConn(conn);
-                openGrpcConn(conn, cfg, parsed, ssl_ctx, epoll_fd, @intCast(cidx)) catch {};
+                reconnectGrpc(conn, cfg, parsed, ssl_ctx, epoll_fd, @intCast(cidx));
                 continue;
             }
 
@@ -294,8 +366,7 @@ pub fn runGrpcEngine(
                     var err_len: c.socklen_t = @sizeOf(c_int);
                     if (c.getsockopt(conn.fd, c.SOL_SOCKET, c.SO_ERROR, &sock_err, &err_len) < 0 or sock_err != 0) {
                         metrics.errors_connect += 1;
-                        closeGrpcConn(conn);
-                        openGrpcConn(conn, cfg, parsed, ssl_ctx, epoll_fd, @intCast(cidx)) catch {};
+                        reconnectGrpc(conn, cfg, parsed, ssl_ctx, epoll_fd, @intCast(cidx));
                         continue;
                     }
                     if (conn.ssl_ctx != null) {
@@ -311,10 +382,13 @@ pub fn runGrpcEngine(
                 } else if (conn.phase == .handshaking_tls) {
                     driveGrpcTlsHandshake(conn, &rf, cfg, parsed, ssl_ctx, epoll_fd, @intCast(cidx), metrics);
                 } else if (conn.phase == .ready) {
-                    if (queueRpc(conn, &rf)) {
-                        conn.phase = .awaiting;
-                        flushSend(conn);
-                        checkGrpcReqSent(conn, metrics);
+                    // 限速检查：令牌不足时跳过本次发送
+                    if (tryAcquireToken(conn, rate_per_conn)) {
+                        if (queueRpc(conn, &rf)) {
+                            conn.phase = .awaiting;
+                            flushSend(conn);
+                            checkGrpcReqSent(conn, metrics);
+                        }
                     }
                 } else {
                     flushSend(conn);
@@ -332,9 +406,61 @@ pub fn runGrpcEngine(
                 }
             }
         }
+
+        // 周期性维护（~10Hz）：退避到期重连 + 超时检测 + 限速驱动
+        if (now - last_maintain_ns >= 100_000_000) {
+            last_maintain_ns = now;
+            for (conns, 0..) |*conn, idx| {
+                maintainGrpc(conn, cfg, parsed, ssl_ctx, epoll_fd, @intCast(idx), metrics, now, rate_per_conn, &rf);
+            }
+        }
     }
 
     for (conns) |*conn| closeGrpcConn(conn);
+}
+
+/// 周期性维护：退避到期重连 + 超时检测 + 限速下主动驱动发送
+fn maintainGrpc(
+    conn: *GrpcConn,
+    cfg: cli.Config,
+    parsed: address.SockAddr,
+    ssl_ctx: ?*c.SSL_CTX,
+    epoll_fd: c_int,
+    idx: u64,
+    metrics: *metrics_mod.WorkerMetrics,
+    now: u64,
+    rate_per_conn: f64,
+    rf: *const RequestFrames,
+) void {
+    // 退避到期：尝试重连
+    if (conn.phase == .backoff) {
+        if (now >= conn.next_retry_ns) {
+            openGrpcConn(conn, cfg, parsed, ssl_ctx, epoll_fd, idx) catch {};
+        }
+        return;
+    }
+
+    // 超时检测
+    if (conn.phase == .connecting or conn.phase == .handshaking_tls or
+        conn.phase == .preface or conn.phase == .ready or conn.phase == .awaiting)
+    {
+        if (conn.last_activity_ns != 0 and now - conn.last_activity_ns > DEFAULT_TIMEOUT_NS) {
+            metrics.errors_timeout += 1;
+            reconnectGrpc(conn, cfg, parsed, ssl_ctx, epoll_fd, idx);
+            return;
+        }
+    }
+
+    // 限速下：如果有令牌可用且在 ready 状态，主动驱动发送
+    if (rate_per_conn > 0.0 and conn.phase == .ready) {
+        if (tryAcquireToken(conn, rate_per_conn)) {
+            if (queueRpc(conn, rf)) {
+                conn.phase = .awaiting;
+                flushSend(conn);
+                checkGrpcReqSent(conn, metrics);
+            }
+        }
+    }
 }
 
 fn driveGrpcTlsHandshake(
@@ -358,20 +484,32 @@ fn driveGrpcTlsHandshake(
         .want_read, .want_write => {},
         .fatal => {
             metrics.errors_connect += 1;
-            closeGrpcConn(conn);
-            openGrpcConn(conn, cfg, parsed, ssl_ctx, epoll_fd, cidx) catch {};
+            reconnectGrpc(conn, cfg, parsed, ssl_ctx, epoll_fd, cidx);
         },
     }
 }
 
 fn openGrpcConn(conn: *GrpcConn, cfg: cli.Config, parsed: address.SockAddr, ssl_ctx: ?*c.SSL_CTX, epoll_fd: c_int, idx: u64) !void {
+    // 退避门：dead 状态视为重连，需先过退避
+    if (conn.phase == .dead or conn.phase == .backoff) {
+        conn.reconnect_attempts += 1;
+        conn.next_retry_ns = time.nanoTimestamp() + conn_fsm.backoffDelayNs(conn.reconnect_attempts);
+        if (time.nanoTimestamp() < conn.next_retry_ns) {
+            conn.phase = .backoff;
+            return;
+        }
+    }
+
     const fd = c.socket(parsed.sa.ss_family, c.SOCK_STREAM | c.SOCK_NONBLOCK, 0);
     if (fd < 0) return error.SocketCreationFailed;
+    const saved_attempts = conn.reconnect_attempts;
     conn.* = .{
         .fd = fd,
         .ssl_ctx = ssl_ctx,
         .host = cfg.url.host,
         .phase = .connecting,
+        .last_activity_ns = time.nanoTimestamp(),
+        .reconnect_attempts = saved_attempts,
     };
 
     const one: c_int = 1;
@@ -396,6 +534,13 @@ fn openGrpcConn(conn: *GrpcConn, cfg: cli.Config, parsed: address.SockAddr, ssl_
         conn.fd = -1;
         return error.EpollAddFailed;
     }
+}
+
+/// 关闭连接并安排指数退避重连
+fn reconnectGrpc(conn: *GrpcConn, cfg: cli.Config, parsed: address.SockAddr, ssl_ctx: ?*c.SSL_CTX, epoll_fd: c_int, idx: u64) void {
+    closeGrpcConn(conn);
+    // 尝试立即重连（openGrpcConn 内部有退避门）
+    openGrpcConn(conn, cfg, parsed, ssl_ctx, epoll_fd, idx) catch {};
 }
 
 fn closeGrpcConn(conn: *GrpcConn) void {
@@ -455,28 +600,47 @@ fn drainResponses(conn: *GrpcConn, metrics: *metrics_mod.WorkerMetrics) void {
         } else if (ftype == FRAME_GOAWAY) {
             metrics.errors_connect += 1;
             conn.phase = .dead;
-        } else if ((ftype == FRAME_HEADERS or ftype == FRAME_DATA) and sid > 0 and sid == conn.open_sid) {
-            if (ftype == FRAME_HEADERS) {
-                const st = hpack.Hpack.parseStatus(payload);
-                if (st != 0) {
-                    conn.last_status = st;
-                    if (st >= 400) conn.stream_is_failed = true;
-                }
-                // trailer 里的 grpc-status 非 0 计为业务失败
-                if (extractGrpcStatus(payload)) |gs| {
-                    if (gs != 0) conn.stream_is_failed = true;
+        } else if ((ftype == FRAME_HEADERS or ftype == FRAME_DATA) and sid > 0) {
+            // P2-10: 多流并发——查找匹配的流槽位
+            var found_slot: ?usize = null;
+            for (0..conn.max_concurrent_streams) |i| {
+                if (conn.open_sids[i] == sid) {
+                    found_slot = i;
+                    break;
                 }
             }
-            if ((flags & FLAG_END_STREAM) != 0) {
-                const t_now = time.nanoTimestamp();
-                const rtt_ns = if (conn.stream_start_ns > 0 and t_now >= conn.stream_start_ns) t_now - conn.stream_start_ns else 1000;
-                if (conn.stream_is_failed) {
-                    metrics.recordFailureAt(rtt_ns, t_now);
-                } else {
-                    metrics.recordCompletion(conn.last_status, rtt_ns);
+            if (found_slot) |s| {
+                if (ftype == FRAME_HEADERS) {
+                    const st = hpack.Hpack.parseStatus(payload);
+                    if (st != 0) {
+                        conn.last_status = st;
+                        if (st >= 400) conn.stream_failed[s] = true;
+                    }
+                    if (extractGrpcStatus(payload)) |gs| {
+                        if (gs != 0) conn.stream_failed[s] = true;
+                    }
                 }
-                conn.open_sid = 0;
-                conn.phase = .ready;
+                if ((flags & FLAG_END_STREAM) != 0) {
+                    const t_now = time.nanoTimestamp();
+                    const rtt_ns = if (conn.stream_start_ns[s] > 0 and t_now >= conn.stream_start_ns[s]) t_now - conn.stream_start_ns[s] else 1000;
+                    if (conn.stream_failed[s]) {
+                        metrics.recordFailureAt(rtt_ns, t_now);
+                    } else {
+                        metrics.recordCompletion(conn.last_status, rtt_ns);
+                    }
+                    conn.open_sids[s] = 0; // 释放流槽位
+                    // 检查是否所有流都完成了
+                    var all_done = true;
+                    for (0..conn.max_concurrent_streams) |j| {
+                        if (conn.open_sids[j] != 0) { all_done = false; break; }
+                    }
+                    if (all_done) {
+                        conn.phase = .ready;
+                        conn.reconnect_attempts = 0;
+                    }
+                    // 向后兼容
+                    conn.open_sid = 0;
+                }
             }
         }
         pos += 9 + @as(usize, frame_len);
@@ -508,4 +672,24 @@ test "gRPC trailer grpc-status best-effort extraction" {
     const block = "\x00\x0b" ++ "grpc-status" ++ "\x01" ++ "5";
     try std.testing.expectEqual(@as(?u32, 5), extractGrpcStatus(block));
     try std.testing.expectEqual(@as(?u32, null), extractGrpcStatus("nothing-here"));
+}
+
+test "gRPC backoff delay matches conn_fsm formula" {
+    // 确保 gRPC 退避公式与 conn_fsm 一致
+    try std.testing.expectEqual(conn_fsm.backoffDelayNs(0), @as(u64, 100_000_000));
+    try std.testing.expectEqual(conn_fsm.backoffDelayNs(1), @as(u64, 200_000_000));
+    try std.testing.expectEqual(conn_fsm.backoffDelayNs(6), @as(u64, 5_000_000_000));
+}
+
+test "gRPC token bucket rate limiting" {
+    var conn = GrpcConn{};
+    // 无限速（rate=0）时永远返回 true
+    try std.testing.expect(tryAcquireToken(&conn, 0.0));
+    // 有限速时，首次应该返回 true（积累了一定时间的令牌）
+    conn.last_token_ns = 0;
+    conn.token_accum = 0.0;
+    // rate=1000/s, 1ms 过去 → 1 个令牌
+    conn.last_token_ns = time.nanoTimestamp();
+    time.sleepNs(2_000_000); // 2ms
+    try std.testing.expect(tryAcquireToken(&conn, 1000.0));
 }

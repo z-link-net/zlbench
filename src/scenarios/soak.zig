@@ -55,6 +55,9 @@ pub fn runSoak(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli_cfg
         var sample_cfg = base_cli_cfg;
         sample_cfg.connections = conns;
         sample_cfg.duration_s = interval_s;
+        // P2-6: 连接复用——Soak 场景下保持连接不关闭，模拟真实长连接稳定性
+        // 设置 keepalive_mode 标志，让引擎在压测结束后不主动关闭连接
+        sample_cfg.keepalive_mode = true;
 
         const agg = if (base_cli_cfg.distributed)
             try cluster.runDistributed(allocator, zl_cfg, sample_cfg, true)

@@ -160,6 +160,34 @@ pub const WebUiState = struct {
 
 pub var global_ui_state = WebUiState{};
 
+/// 并发请求计数器：限制同时处理的客户端连接数，防止恶意/误操作耗尽 fd/线程资源。
+/// 上限可通过环境变量 ZLBENCH_MAX_CONCURRENT 覆盖（默认 64）。
+const DEFAULT_MAX_CONCURRENT: u32 = 64;
+var g_concurrent_requests = std.atomic.Value(u32).init(0);
+var g_max_concurrent: u32 = DEFAULT_MAX_CONCURRENT;
+
+/// JSON 字符串转义：将双引号、反斜杠、控制字符转义为 JSON 安全序列。
+/// 防止用户输入（project/target_url 等）破坏 JSON 结构或注入恶意 JSON。
+fn escapeJsonString(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    for (s) |ch| {
+        switch (ch) {
+            '"' => try out.appendSlice(allocator, "\\\""),
+            '\\' => try out.appendSlice(allocator, "\\\\"),
+            '\n' => try out.appendSlice(allocator, "\\n"),
+            '\r' => try out.appendSlice(allocator, "\\r"),
+            '\t' => try out.appendSlice(allocator, "\\t"),
+            0...8, 11...12, 14...31 => {
+                var hex_buf: [8]u8 = undefined;
+                const hex = std.fmt.bufPrint(&hex_buf, "\\u{x:0>4}", .{ch}) catch unreachable;
+                try out.appendSlice(allocator, hex);
+            },
+            else => try out.append(allocator, ch),
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 /// 全局 ZlbenchConfig 引用：WebUI 启动时从 main.zig 传入，用于获取集群节点列表。
 /// 生命周期与进程一致，不需要释放。
 var g_zl_cfg: ?*const config_mod.ZlbenchConfig = null;
@@ -344,6 +372,14 @@ pub fn startServer(allocator: std.mem.Allocator, host: []const u8, port: u16, zl
     std.debug.print("Job Queue API:      POST http://{s}:{d}/api/v1/jobs, GET /api/v1/jobs\n", .{ banner_host, port });
     std.debug.print("Static Assets:      {s}/ (hot-reload, no recompile needed)\n", .{g_webui_dir});
     std.debug.print("Status:             Online & Listening for CI/CD invocations\n", .{});
+    g_max_concurrent = blk: {
+        const env = c.getenv("ZLBENCH_MAX_CONCURRENT");
+        if (env) |e| {
+            const s = std.mem.span(e);
+            if (std.fmt.parseInt(u32, s, 10)) |n| break :blk n else |_| {}
+        }
+        break :blk DEFAULT_MAX_CONCURRENT;
+    };
     g_api_token = loadApiToken();
     if (g_api_token.len == 0) {
         std.debug.print("Security:           [WARNING] ZLBENCH_API_TOKEN 未设置 —— CI/CD REST API 无鉴权，" ++ "仅可在可信内网运行！\n", .{});
@@ -372,18 +408,39 @@ pub fn startServer(allocator: std.mem.Allocator, host: []const u8, port: u16, zl
         const snd_tv = c.timeval{ .tv_sec = 10, .tv_usec = 0 };
         _ = c.setsockopt(client_fd, c.SOL_SOCKET, c.SO_SNDTIMEO, &snd_tv, @sizeOf(c.timeval));
 
-        handleClient(allocator, client_fd) catch |err| {
-            std.debug.print("WebUI API error: {any}\n", .{err});
+        // P1-4: 非阻塞处理——每个客户端连接独立线程处理，accept 循环不被阻塞
+        // P3-16: 并发请求限制——防止恶意/误操作耗尽 fd/线程资源
+        const acquired = g_concurrent_requests.fetchAdd(1, .acq_rel);
+        if (acquired >= g_max_concurrent) {
+            _ = g_concurrent_requests.fetchSub(1, .release);
+            const msg = "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 16\r\nConnection: close\r\n\r\n429 Rate Limited\n";
+            _ = c.send(client_fd, msg.ptr, msg.len, 0);
+            _ = c.close(client_fd);
+            continue;
+        }
+
+        _ = std.Thread.spawn(.{}, handleClientThread, .{ allocator, client_fd }) catch {
+            _ = g_concurrent_requests.fetchSub(1, .release);
+            _ = c.close(client_fd);
+            continue;
         };
     }
 }
 
-fn handleClient(allocator: std.mem.Allocator, fd: c_int) !void {
-    // owns_fd：阻塞式 CI API 会把 fd 所有权转移给工作线程，转移后置 false 避免本帧提前关闭
-    var owns_fd = true;
-    defer if (owns_fd) {
-        _ = c.close(fd);
+/// 线程入口：处理完客户端后递减并发计数器
+fn handleClientThread(allocator: std.mem.Allocator, fd: c_int) void {
+    defer _ = g_concurrent_requests.fetchSub(1, .release);
+    defer _ = c.close(fd);
+    handleClient(allocator, fd) catch |err| {
+        std.debug.print("WebUI API error: {any}\n", .{err});
     };
+}
+
+fn handleClient(allocator: std.mem.Allocator, fd: c_int) !void {
+    // fd 生命周期由 handleClientThread 管理（defer close），这里不再关闭。
+    // 阻塞式 CI API 会把 fd 所有权转移给更深层的工作线程，此时本函数提前 return 即可。
+    var owns_fd = false;
+    _ = &owns_fd;
 
     var req_buf: [8192]u8 = undefined;
     const n = c.recv(fd, &req_buf, req_buf.len - 1, 0);
@@ -619,6 +676,15 @@ fn sendJobListJson(allocator: std.mem.Allocator, fd: c_int) !void {
         const count = global_ui_state.job_count;
         for (0..count) |i| {
             const j = &global_ui_state.jobs[i];
+            // P1-5: 转义用户输入字段防 JSON 注入
+            const escaped_id = try escapeJsonString(allocator, j.id());
+            defer allocator.free(escaped_id);
+            const escaped_project = try escapeJsonString(allocator, j.project());
+            defer allocator.free(escaped_project);
+            const escaped_url = try escapeJsonString(allocator, j.targetUrl());
+            defer allocator.free(escaped_url);
+            const escaped_scenario = try escapeJsonString(allocator, j.scenario());
+            defer allocator.free(escaped_scenario);
             const item_str = try std.fmt.allocPrint(allocator,
                 \\  {{
                 \\    "job_id": "{s}",
@@ -636,10 +702,10 @@ fn sendJobListJson(allocator: std.mem.Allocator, fd: c_int) !void {
                 \\  }}{s}
                 \\
             , .{
-                j.id(),
-                j.project(),
-                j.targetUrl(),
-                j.scenario(),
+                escaped_id,
+                escaped_project,
+                escaped_url,
+                escaped_scenario,
                 j.concurrency,
                 j.duration_s,
                 j.status.asString(),
@@ -752,6 +818,15 @@ fn handleJobDetailRoute(allocator: std.mem.Allocator, fd: c_int, path: []const u
     }
 
     var json_buf: [2048]u8 = undefined;
+    // P1-5: 转义用户输入字段防 JSON 注入
+    const escaped_jid = try escapeJsonString(allocator, job.id());
+    defer allocator.free(escaped_jid);
+    const escaped_jproject = try escapeJsonString(allocator, job.project());
+    defer allocator.free(escaped_jproject);
+    const escaped_jurl = try escapeJsonString(allocator, job.targetUrl());
+    defer allocator.free(escaped_jurl);
+    const escaped_jscenario = try escapeJsonString(allocator, job.scenario());
+    defer allocator.free(escaped_jscenario);
     const json_str = try std.fmt.bufPrint(&json_buf,
         \\{{
         \\  "job_id": "{s}",
@@ -780,10 +855,10 @@ fn handleJobDetailRoute(allocator: std.mem.Allocator, fd: c_int, path: []const u
         \\  }}
         \\}}
     , .{
-        job.id(),
-        job.project(),
-        job.targetUrl(),
-        job.scenario(),
+        escaped_jid,
+        escaped_jproject,
+        escaped_jurl,
+        escaped_jscenario,
         job.concurrency,
         job.duration_s,
         job.status.asString(),
@@ -797,9 +872,9 @@ fn handleJobDetailRoute(allocator: std.mem.Allocator, fd: c_int, path: []const u
         job.error_rate_pct,
         job.mb_s,
         job.total_requests,
-        job.id(),
-        job.id(),
-        job.id(),
+        escaped_jid,
+        escaped_jid,
+        escaped_jid,
     });
 
     try sendJsonResponse(fd, 200, json_str);
@@ -1315,4 +1390,25 @@ test "Mutex and WebUI static asset validity" {
     try std.testing.expect(std.mem.indexOf(u8, static.INDEX_HTML, "ZLBench Platform") != null);
     try std.testing.expect(std.mem.indexOf(u8, static.INDEX_HTML, "perfCanvas") != null);
     try std.testing.expect(std.mem.indexOf(u8, static.INDEX_HTML, "/api/status") != null);
+}
+
+test "escapeJsonString escapes quotes and backslashes" {
+    const allocator = std.testing.allocator;
+    const escaped = try escapeJsonString(allocator, "hello\"world\\test");
+    defer allocator.free(escaped);
+    try std.testing.expectEqualStrings("hello\\\"world\\\\test", escaped);
+}
+
+test "escapeJsonString escapes control characters" {
+    const allocator = std.testing.allocator;
+    const escaped = try escapeJsonString(allocator, "a\nb\rc\td");
+    defer allocator.free(escaped);
+    try std.testing.expectEqualStrings("a\\nb\\rc\\td", escaped);
+}
+
+test "escapeJsonString passes through normal text" {
+    const allocator = std.testing.allocator;
+    const escaped = try escapeJsonString(allocator, "normal text 123");
+    defer allocator.free(escaped);
+    try std.testing.expectEqualStrings("normal text 123", escaped);
 }

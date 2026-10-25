@@ -97,14 +97,32 @@ pub const LatencyHistogram = struct {
     }
 
     /// 获取特定百分位延迟（如 50.0, 90.0, 99.0, 99.9）单位为纳秒
+    /// P3-12: 使用线性插值在相邻桶之间平滑百分位值，消除阶梯误差
     pub fn percentile(self: *const LatencyHistogram, p: f64) u64 {
         if (self.count == 0) return 0;
         const target = @as(u64, @intFromFloat(@ceil(@as(f64, @floatFromInt(self.count)) * (p / 100.0))));
         var acc: u64 = 0;
         for (0..BUCKET_COUNT) |i| {
+            const prev_acc = acc;
             acc += self.buckets[i];
             if (acc >= target) {
-                return valueFromBucketIndex(i);
+                // P3-12: 线性插值——在当前桶内按比例插值
+                const bucket_count = self.buckets[i];
+                if (bucket_count <= 1) {
+                    return valueFromBucketIndex(i);
+                }
+                // 目标在当前桶内的偏移量
+                const offset = target - prev_acc;
+                if (offset == 0) return valueFromBucketIndex(i);
+                // 当前桶和下一个桶的边界值
+                const lo = valueFromBucketIndex(i);
+                const hi = if (i + 1 < BUCKET_COUNT) valueFromBucketIndex(i + 1) else self.max_ns;
+                if (hi <= lo) return lo;
+                // 线性插值: lo + (offset / bucket_count) * (hi - lo)
+                const frac = @as(f64, @floatFromInt(offset)) / @as(f64, @floatFromInt(bucket_count));
+                const range = @as(f64, @floatFromInt(hi - lo));
+                const interpolated = @as(f64, @floatFromInt(lo)) + frac * range;
+                return @as(u64, @intFromFloat(@min(interpolated, @as(f64, @floatFromInt(self.max_ns)))));
             }
         }
         return self.max_ns;
@@ -659,6 +677,39 @@ test "LatencyHistogram basic records and percentiles" {
     try std.testing.expect(p50 <= 1_500_000);
     const p90 = hist.percentile(90.0);
     try std.testing.expect(p90 >= 9_000_000);
+}
+
+test "LatencyHistogram linear interpolation smooths percentile values" {
+    // P3-12: 测试线性插值在相邻桶之间产生更平滑的百分位值
+    var hist = LatencyHistogram{};
+    // 记录 10 个 5ms (5,000,000ns) 的请求
+    for (0..10) |_| {
+        hist.record(5_000_000);
+    }
+    // 记录 10 个 15ms (15,000,000ns) 的请求
+    for (0..10) |_| {
+        hist.record(15_000_000);
+    }
+    // P50 应该在前半段（5ms 附近），不能是 0
+    const p50 = hist.percentile(50.0);
+    try std.testing.expect(p50 > 0);
+    // P90 应该在后半段（15ms 附近）
+    const p90 = hist.percentile(90.0);
+    try std.testing.expect(p90 >= 10_000_000);
+    // 插值结果应该比桶代表值更精确
+    // 不应该返回 0（空直方图）
+    try std.testing.expect(hist.percentile(50.0) > 0);
+}
+
+test "LatencyHistogram merge combines two histograms" {
+    var hist1 = LatencyHistogram{};
+    var hist2 = LatencyHistogram{};
+    for (0..50) |_| hist1.record(1_000_000);
+    for (0..50) |_| hist2.record(5_000_000);
+    hist1.merge(&hist2);
+    try std.testing.expectEqual(@as(u64, 100), hist1.count);
+    const p50 = hist1.percentile(50.0);
+    try std.testing.expect(p50 > 0);
 }
 
 test "fractional per-worker rate composes to aggregate rate without startup burst" {

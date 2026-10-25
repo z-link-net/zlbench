@@ -185,6 +185,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                         config.interval_s orelse 5.0,
                         config.bind_ip,
                         m,
+                        config.url.is_tls,
                     );
                     try results_list.append(allocator, r);
                 }

@@ -20,10 +20,17 @@ const c = @cImport({
 pub const ChaosType = enum {
     kill,
     stall,
+    // P3-8: 更多混沌模式
+    flood, // 瞬时大量连接洪水冲击
+    partial, // 部分连接随机终止
+    slowloris, // 慢速发送保持连接占用
 
     pub fn parse(s: []const u8) ?ChaosType {
         if (std.ascii.eqlIgnoreCase(s, "kill")) return .kill;
         if (std.ascii.eqlIgnoreCase(s, "stall")) return .stall;
+        if (std.ascii.eqlIgnoreCase(s, "flood")) return .flood;
+        if (std.ascii.eqlIgnoreCase(s, "partial")) return .partial;
+        if (std.ascii.eqlIgnoreCase(s, "slowloris")) return .slowloris;
         return null;
     }
 };
@@ -275,6 +282,134 @@ pub fn runChaos(
             std.debug.print("    Burst P99:        {d:.2} ms\n", .{res.burst_p99_ms});
             std.debug.print("    Stall Verdict:    {s}\n\n", .{res.verdict});
         },
+        // P3-8: Flood — 瞬时大量连接洪水冲击
+        .flood => {
+            std.debug.print(">>> [Phase 2] Injecting Connection Flood (Simultaneous burst of {d} new connections)...\n", .{concurrency});
+            var flood_socks = try allocator.alloc(c_int, concurrency);
+            defer allocator.free(flood_socks);
+            var flood_established: usize = 0;
+            const flood_start = time.nanoTimestamp();
+            for (0..concurrency) |i| {
+                const s = c.socket(target_sa.sa.ss_family, c.SOCK_STREAM, 0);
+                if (s < 0) {
+                    flood_socks[i] = -1;
+                    continue;
+                }
+                _ = c.setsockopt(s, c.SOL_SOCKET, c.SO_RCVTIMEO, &tv, @sizeOf(c.struct_timeval));
+                _ = c.setsockopt(s, c.SOL_SOCKET, c.SO_SNDTIMEO, &tv, @sizeOf(c.struct_timeval));
+                if (bind_sa) |*bsa| _ = c.bind(s, @ptrCast(&bsa.sa), bsa.len);
+                if (c.connect(s, @ptrCast(&target_sa.sa), target_sa.len) == 0) {
+                    flood_socks[i] = s;
+                    flood_established += 1;
+                } else {
+                    _ = c.close(s);
+                    flood_socks[i] = -1;
+                }
+            }
+            const flood_elapsed_ms = @as(f64, @floatFromInt(time.nanoTimestamp() - flood_start)) / 1_000_000.0;
+            res.injected_events = flood_established;
+            std.debug.print("    [✓] Flood established {d}/{d} new connections in {d:.1}ms\n", .{ flood_established, concurrency, flood_elapsed_ms });
+
+            // 探测 SUT 是否仍然健康
+            std.debug.print(">>> [Phase 3] Probing SUT Health after flood...\n", .{});
+            const probe_start_ns = time.nanoTimestamp();
+            var recovered = false;
+            for (0..5) |_| {
+                if (probeHttp(allocator, target_url, target_ip, bind_ip_opt)) {
+                    recovered = true;
+                    break;
+                }
+                time.sleepNs(200 * 1_000_000);
+            }
+            res.recovery_time_ms = @as(f64, @floatFromInt(time.nanoTimestamp() - probe_start_ns)) / 1_000_000.0;
+            res.sut_survived = recovered;
+            res.success = recovered and (res.recovery_time_ms <= 2000.0);
+            res.verdict = if (res.success) "PASS" else "FAIL";
+
+            // 清理 flood 连接
+            for (flood_socks) |s| {
+                if (s >= 0) _ = c.close(s);
+            }
+            std.debug.print("    SUT Status:       {s}\n", .{if (recovered) "HEALTHY" else "UNRESPONSIVE"});
+            std.debug.print("    Recovery Time:    {d:.2} ms\n", .{res.recovery_time_ms});
+            std.debug.print("    Flood Verdict:     {s}\n\n", .{res.verdict});
+        },
+        // P3-8: Partial — 部分连接随机终止
+        .partial => {
+            const kill_count = (established * 30) / 100; // 终止 30% 的连接
+            std.debug.print(">>> [Phase 2] Injecting Partial Kill (Terminating {d} of {d} connections)...\n", .{ kill_count, established });
+            const linger_opt = c.struct_linger{ .l_onoff = 1, .l_linger = 0 };
+            var killed: usize = 0;
+            for (0..concurrency) |i| {
+                if (socks[i] >= 0 and killed < kill_count) {
+                    _ = c.setsockopt(socks[i], c.SOL_SOCKET, c.SO_LINGER, &linger_opt, @sizeOf(c.struct_linger));
+                    _ = c.close(socks[i]);
+                    socks[i] = -1;
+                    killed += 1;
+                }
+            }
+            res.injected_events = killed;
+            std.debug.print("    [✓] Terminated {d} connections.\n", .{killed});
+
+            // 验证剩余连接仍可工作
+            std.debug.print(">>> [Phase 3] Probing SUT Health with remaining connections...\n", .{});
+            const probe_start_ns = time.nanoTimestamp();
+            var recovered = false;
+            for (0..5) |_| {
+                if (probeHttp(allocator, target_url, target_ip, bind_ip_opt)) {
+                    recovered = true;
+                    break;
+                }
+                time.sleepNs(200 * 1_000_000);
+            }
+            res.recovery_time_ms = @as(f64, @floatFromInt(time.nanoTimestamp() - probe_start_ns)) / 1_000_000.0;
+            res.sut_survived = recovered;
+            res.success = recovered and (res.recovery_time_ms <= 2000.0);
+            res.verdict = if (res.success) "PASS" else "FAIL";
+
+            std.debug.print("    SUT Status:       {s}\n", .{if (recovered) "HEALTHY" else "UNRESPONSIVE"});
+            std.debug.print("    Recovery Time:    {d:.2} ms\n", .{res.recovery_time_ms});
+            std.debug.print("    Partial Verdict:  {s}\n\n", .{res.verdict});
+        },
+        // P3-8: Slowloris — 慢速发送保持连接占用
+        .slowloris => {
+            std.debug.print(">>> [Phase 2] Injecting Slowloris (Slow partial sends on {d} connections)...\n", .{established});
+            const slow_req = "GET / HTTP/1.1\r\nHost: x\r\n";
+            var slow_sent: usize = 0;
+            for (0..concurrency) |i| {
+                if (socks[i] >= 0) {
+                    // 只发送部分 HTTP 请求头，不完成请求
+                    _ = c.send(socks[i], slow_req.ptr, slow_req.len, 0);
+                    slow_sent += 1;
+                }
+            }
+            res.injected_events = slow_sent;
+            std.debug.print("    [✓] Sent partial headers on {d} connections.\n", .{slow_sent});
+
+            // 等待 3 秒，保持连接占用
+            std.debug.print(">>> [Phase 3] Holding slow connections for 3s...\n", .{});
+            time.sleepNs(3 * 1_000_000_000);
+
+            // 探测 SUT 是否仍可接受新连接
+            std.debug.print(">>> [Phase 4] Probing SUT Health with new connection...\n", .{});
+            const probe_start_ns = time.nanoTimestamp();
+            var recovered = false;
+            for (0..5) |_| {
+                if (probeHttp(allocator, target_url, target_ip, bind_ip_opt)) {
+                    recovered = true;
+                    break;
+                }
+                time.sleepNs(200 * 1_000_000);
+            }
+            res.recovery_time_ms = @as(f64, @floatFromInt(time.nanoTimestamp() - probe_start_ns)) / 1_000_000.0;
+            res.sut_survived = recovered;
+            res.success = recovered and (res.recovery_time_ms <= 2000.0);
+            res.verdict = if (res.success) "PASS" else "FAIL";
+
+            std.debug.print("    SUT Status:       {s}\n", .{if (recovered) "HEALTHY" else "UNRESPONSIVE"});
+            std.debug.print("    Recovery Time:    {d:.2} ms\n", .{res.recovery_time_ms});
+            std.debug.print("    Slowloris Verdict: {s}\n\n", .{res.verdict});
+        },
     }
 
     return res;
@@ -303,4 +438,18 @@ pub fn printChaosJson(res: ChaosResult) !void {
         if (res.success) "true" else "false",
         res.verdict,
     });
+}
+
+test "ChaosType.parse handles all chaos types" {
+    try std.testing.expectEqual(ChaosType.kill, ChaosType.parse("kill").?);
+    try std.testing.expectEqual(ChaosType.stall, ChaosType.parse("stall").?);
+    try std.testing.expectEqual(ChaosType.flood, ChaosType.parse("flood").?);
+    try std.testing.expectEqual(ChaosType.partial, ChaosType.parse("partial").?);
+    try std.testing.expectEqual(ChaosType.slowloris, ChaosType.parse("slowloris").?);
+    // Case insensitive
+    try std.testing.expectEqual(ChaosType.kill, ChaosType.parse("KILL").?);
+    try std.testing.expectEqual(ChaosType.flood, ChaosType.parse("FLOOD").?);
+    // Invalid
+    try std.testing.expectEqual(@as(?ChaosType, null), ChaosType.parse("unknown"));
+    try std.testing.expectEqual(@as(?ChaosType, null), ChaosType.parse(""));
 }
