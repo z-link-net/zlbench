@@ -3,6 +3,7 @@ pub const metrics = @import("../stats/metrics.zig");
 pub const cli = @import("../cli.zig");
 pub const time = @import("../stats/time.zig");
 pub const qpack = @import("../proto/qpack.zig");
+pub const qpack_dyn = @import("../proto/qpack_dyn.zig");
 pub const quic_tls = @import("../proto/quic_client_tls.zig");
 pub const address = @import("../proto/address.zig");
 const conn_fsm = @import("conn_fsm.zig");
@@ -104,6 +105,10 @@ pub const Http3Conn = struct {
     req_stream: []u8 = &.{},
     req_stream_len: usize = 0,
     data: ?[]const u8 = null,
+    // QPACK 动态表（响应方向解码用）和 encoder stream ID 追踪
+    qpack_dyn_table: qpack_dyn.DynTable = .{},
+    qpack_encoder_stream_id: i64 = -1,
+    qpack_encoder_stream_first_byte: bool = false,
 
     metrics: ?*metrics.WorkerMetrics = null,
     // 服务端握手飞行数据缓冲（EE+Cert+CV+Finished），动态增长防大证书链溢出

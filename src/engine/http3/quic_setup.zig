@@ -122,14 +122,42 @@ pub fn initNgtcp2Client(self: *Http3Conn, m: *metrics.WorkerMetrics) !void {
 }
 
 /// 开启 HTTP/3 控制流与 QPACK 单向流 (RFC 9114 §6.2)，三包合并为一次 sendmmsg
+///
+/// SETTINGS 帧宣告 QPACK 动态表能力：
+///   - SETTINGS_QPACK_MAX_TABLE_CAPACITY (0x01) = 4096 字节
+///   - SETTINGS_QPACK_BLOCKED_STREAMS (0x07) = 100
+/// 这让服务端知道客户端可以解码动态表引用，从而在响应中复用动态表条目，
+/// 减少 benchmark 高并发场景下的响应头字节开销。
 pub fn openControlStreams(self: *Http3Conn) void {
     if (self.control_streams_opened or self.conn == null) return;
     self.control_streams_opened = true;
 
+    // HTTP/3 SETTINGS 帧 (RFC 9114 §7.2.4)
+    // 帧 type=0x04, length=变长, payload=键值对
+    // 键值对格式: identifier(QUIC varint) + value(QUIC varint)
+    // QUIC varint (RFC 9000 §16): 2-bit length prefix + N-bit value
+    //   < 64      → 1 byte (00xxxxxx)
+    //   < 16384   → 2 bytes (01xxxxxx xxxxxxxx)
+    //   < 2^30    → 4 bytes (10xxxxxx ...)
+    //
+    //   0x01 = SETTINGS_QPACK_MAX_TABLE_CAPACITY = 4096 → 0x50, 0x00
+    //   0x07 = SETTINGS_QPACK_BLOCKED_STREAMS = 100     → 0x40, 0x64
+    //   0x06 = SETTINGS_MAX_FIELD_SECTION_SIZE = 16384  → 0x80, 0x00, 0x40, 0x00
+    const settings_payload = [_]u8{
+        0x01, // identifier: QPACK_MAX_TABLE_CAPACITY (1-byte varint)
+        0x50, 0x00, // value: 4096 (2-byte QUIC varint)
+        0x07, // identifier: QPACK_BLOCKED_STREAMS (1-byte varint)
+        0x40, 0x64, // value: 100 (2-byte QUIC varint)
+        0x06, // identifier: MAX_FIELD_SECTION_SIZE (1-byte varint)
+        0x80, 0x00, 0x40, 0x00, // value: 16384 (4-byte QUIC varint)
+    };
+    // SETTINGS 帧 payload 长度 = 12 字节 → 1-byte varint: 0x0c
+    const control_stream_payload = [_]u8{ 0x00, 0x04, 0x0c } ++ settings_payload;
+
     const payloads = [_][]const u8{
-        &[_]u8{ 0x00, 0x04, 0x00 }, // Control Stream + SETTINGS(len 0)
-        &[_]u8{0x02}, // QPACK Encoder
-        &[_]u8{0x03}, // QPACK Decoder
+        &control_stream_payload, // Control Stream + SETTINGS(含 QPACK 配置)
+        &[_]u8{0x02}, // QPACK Encoder stream type
+        &[_]u8{0x03}, // QPACK Decoder stream type
     };
 
     var pkt_bufs: [3][1500]u8 = undefined;

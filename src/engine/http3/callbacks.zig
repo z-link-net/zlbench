@@ -152,6 +152,28 @@ pub fn recvStreamDataCallback(
         }
     }
 
+    // 单向流（奇数 stream_id）：可能是 QPACK encoder/decoder stream 或控制流
+    // QPACK encoder stream（type=0x02）携带服务端发来的动态表插入指令
+    if ((stream_id & 0x02) != 0 and datalen > 0 and data != null) {
+        const slice = data[0..datalen];
+        var pos: usize = 0;
+        // 首字节是 stream type，后续是 QPACK 指令
+        if (offset == 0 and slice.len > 0) {
+            // 记录 QPACK encoder stream ID 并跳过 type 字节
+            if (slice[0] == 0x02) {
+                self.qpack_encoder_stream_id = stream_id;
+                self.qpack_encoder_stream_first_byte = true;
+            }
+            pos = 1;
+        }
+        if (self.qpack_encoder_stream_id == stream_id and pos < slice.len) {
+            // 喂给 DynTable 处理动态表插入指令
+            _ = self.qpack_dyn_table.feedEncoderStream(slice[pos..], self.allocator) catch {};
+        }
+        // 单向流不走请求/响应路径，直接返回
+        return 0;
+    }
+
     // 检查 FIN 标志位
     if ((flags & c.NGTCP2_STREAM_DATA_FLAG_FIN) != 0) {
         const slice = if (data != null and datalen > 0) data[0..datalen] else &.{};
@@ -162,7 +184,7 @@ pub fn recvStreamDataCallback(
                 return 0;
             }
             slot.recv_offset += datalen;
-            const status = slot.response.feed(slice, true, self.allocator) catch {
+            const status = slot.response.feedWithDyn(slice, true, self.allocator, &self.qpack_dyn_table) catch {
                 self.completeStream(stream_id, 0, m);
                 return 0;
             };
@@ -175,7 +197,7 @@ pub fn recvStreamDataCallback(
             return 0;
         }
         slot.recv_offset += datalen;
-        _ = slot.response.feed(data[0..datalen], false, self.allocator) catch {
+        _ = slot.response.feedWithDyn(data[0..datalen], false, self.allocator, &self.qpack_dyn_table) catch {
             if (self.metrics) |m| self.completeStream(stream_id, 0, m);
             return 0;
         };

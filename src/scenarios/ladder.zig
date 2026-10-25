@@ -114,9 +114,9 @@ pub fn runLadder(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli_c
     }
 
     if (base_cli_cfg.json_output) {
-        std.debug.print("{{\n  \"scenario\": \"ladder\",\n  \"overall_sla\": \"{s}\",\n  \"steps\": [\n", .{if (all_passed) "PASS" else "FAIL"});
+        metrics.printStdout("{{\n  \"scenario\": \"ladder\",\n  \"overall_sla\": \"{s}\",\n  \"steps\": [\n", .{if (all_passed) "PASS" else "FAIL"});
         for (results.items, 0..) |res, idx| {
-            std.debug.print(
+            metrics.printStdout(
                 \\    {{
                 \\      "concurrency": {d},
                 \\      "qps": {d:.2},
@@ -140,7 +140,7 @@ pub fn runLadder(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli_c
                 if (idx + 1 < results.items.len) "," else "",
             });
         }
-        std.debug.print("  ]\n}}\n", .{});
+        metrics.printStdout("  ]\n}}\n", .{});
     } else {
         std.debug.print("====================================================================================\n", .{});
         std.debug.print("ZLBench Full Ladder Stepped Report\n", .{});

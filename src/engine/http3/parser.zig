@@ -4,6 +4,7 @@
 //! 只依赖 std 与 qpack，是三条 HTTP 数据通路里最容易独立的一块。
 const std = @import("std");
 pub const qpack = @import("../../proto/qpack.zig");
+pub const qpack_dyn = @import("../../proto/qpack_dyn.zig");
 
 pub const H3ResponseParser = struct {
     const State = enum { frame_type, frame_length, payload };
@@ -25,6 +26,10 @@ pub const H3ResponseParser = struct {
     data_bytes: u64 = 0,
 
     pub fn feed(self: *H3ResponseParser, bytes: []const u8, fin: bool, allocator: std.mem.Allocator) !?u16 {
+        return self.feedWithDyn(bytes, fin, allocator, null);
+    }
+
+    pub fn feedWithDyn(self: *H3ResponseParser, bytes: []const u8, fin: bool, allocator: std.mem.Allocator, dyn_table: ?*qpack_dyn.DynTable) !?u16 {
         for (bytes) |byte| {
             switch (self.state) {
                 .frame_type, .frame_length => {
@@ -48,7 +53,7 @@ pub const H3ResponseParser = struct {
                             self.header_len = 0;
                             if (self.isForbiddenRequestStreamFrame()) return error.ForbiddenHttp3ControlFrame;
                             if (value == 0) {
-                                try self.finishFrame(allocator);
+                                try self.finishFrame(allocator, dyn_table);
                                 self.state = .frame_type;
                             } else {
                                 self.state = .payload;
@@ -62,7 +67,7 @@ pub const H3ResponseParser = struct {
                     }
                     self.frame_remaining -= 1;
                     if (self.frame_remaining == 0) {
-                        try self.finishFrame(allocator);
+                        try self.finishFrame(allocator, dyn_table);
                         self.state = .frame_type;
                     }
                 },
@@ -76,11 +81,11 @@ pub const H3ResponseParser = struct {
         return self.final_status;
     }
 
-    fn finishFrame(self: *H3ResponseParser, allocator: std.mem.Allocator) !void {
+    fn finishFrame(self: *H3ResponseParser, allocator: std.mem.Allocator, dyn_table: ?*qpack_dyn.DynTable) !void {
         if (self.frame_type == 0x00) return;
         if (self.frame_type != 0x01) return;
         if (self.seen_trailers) return error.InvalidHttp3HeadersOrder;
-        const decoded = try qpack.Qpack.decodeResponseHeaders(self.headerSlice(), allocator);
+        const decoded = try qpack.Qpack.decodeResponseHeadersWithDyn(self.headerSlice(), allocator, dyn_table);
         const status = decoded.status orelse {
             if (self.final_status != 0 and decoded.content_length == null) {
                 self.seen_trailers = true;

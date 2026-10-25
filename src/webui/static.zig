@@ -246,11 +246,12 @@ pub const INDEX_HTML =
     \\<div class="header">
     \\  <div class="logo-title">
     \\    <span>🚀 ZLBench Platform</span>
-    \\    <span style="font-size: 0.9rem; font-weight: 500; color: var(--text-muted);">| Enterprise Performance & CI/CD Gate</span>
+    \\    <span style="font-size: 0.9rem; font-weight: 500; color: var(--text-muted);" data-i18n="header_subtitle">| Enterprise Performance & CI/CD Gate</span>
     \\  </div>
     \\  <div style="display: flex; gap: 0.75rem; align-items: center;">
     \\    <span class="node-badge" id="cluster-badge">1 Controller • 2 Generators (6 IPs)</span>
-    \\    <span class="status-pill status-idle" id="global-status">⚪ READY</span>
+    \\    <span class="status-pill status-idle" id="global-status" data-i18n="status_ready">⚪ READY</span>
+    \\    <button id="lang-toggle" onclick="toggleLang()" style="background:rgba(255,255,255,0.08);border:1px solid var(--border);color:var(--text);padding:0.3rem 0.75rem;border-radius:0.4rem;font-size:0.78rem;font-weight:700;cursor:pointer;transition:all 0.2s;">🇨🇳 中文</button>
     \\  </div>
     \\</div>
     \\
@@ -258,23 +259,23 @@ pub const INDEX_HTML =
     \\  <!-- 控制面板卡片 -->
     \\  <div class="card">
     \\    <div class="card-title">
-    \\      <span>⚙️ Scenario Orchestrator</span>
+    \\      <span data-i18n="card_orchestrator">⚙️ Scenario Orchestrator</span>
     \\    </div>
     \\
     \\    <div class="tabs">
-    \\      <button class="tab-btn active" onclick="switchScenario('blast', this)">⚡ Blast</button>
-    \\      <button class="tab-btn" onclick="switchScenario('adaptive', this)">🎯 Adaptive</button>
-    \\      <button class="tab-btn" onclick="switchScenario('ladder', this)">🪜 Ladder</button>
+    \\      <button class="tab-btn active" onclick="switchScenario('blast', this)" data-i18n="tab_blast">⚡ Blast</button>
+    \\      <button class="tab-btn" onclick="switchScenario('adaptive', this)" data-i18n="tab_adaptive">🎯 Adaptive</button>
+    \\      <button class="tab-btn" onclick="switchScenario('ladder', this)" data-i18n="tab_ladder">🪜 Ladder</button>
     \\    </div>
     \\
     \\    <div class="form-group">
-    \\      <label>Target Service URL</label>
+    \\      <label data-i18n="label_target_url">Target Service URL</label>
     \\      <input type="text" class="form-control" id="target-url" value="http://192.168.2.148:8080/">
     \\    </div>
     \\
     \\    <div class="form-row">
     \\      <div class="form-group">
-    \\        <label>Protocol</label>
+    \\        <label data-i18n="label_protocol">Protocol</label>
     \\        <select class="form-control" id="proto">
     \\          <option value="h1" selected>HTTP/1.1</option>
     \\          <option value="h2">HTTP/2 (h2c/TLS)</option>
@@ -282,69 +283,69 @@ pub const INDEX_HTML =
     \\        </select>
     \\      </div>
     \\      <div class="form-group">
-    \\        <label>Duration (s)</label>
+    \\        <label data-i18n="label_duration">Duration (s)</label>
     \\        <input type="number" class="form-control" id="duration" value="10">
     \\      </div>
     \\    </div>
     \\
     \\    <div class="form-row">
     \\      <div class="form-group">
-    \\        <label>Concurrency</label>
+    \\        <label data-i18n="label_concurrency">Concurrency</label>
     \\        <input type="number" class="form-control" id="concurrency" value="1000">
     \\      </div>
     \\      <div class="form-group">
-    \\        <label>SLA P99 Gate (ms)</label>
+    \\        <label data-i18n="label_sla_p99">SLA P99 Gate (ms)</label>
     \\        <input type="number" class="form-control" id="sla-p99" value="20">
     \\      </div>
     \\    </div>
     \\
     \\    <div class="form-group" style="margin-top: 0.5rem;">
     \\      <label style="display: flex; justify-content: space-between;">
-    \\        <span>Distributed 6-IP Mode</span>
+    \\        <span data-i18n="label_distributed">Distributed 6-IP Mode</span>
     \\        <input type="checkbox" id="distributed" checked>
     \\      </label>
     \\    </div>
     \\
     \\    <div class="btn-row">
     \\      <button class="btn btn-start" id="btn-start" onclick="startBenchmark()">
-    \\        <span>▶ Start Test</span>
+    \\        <span data-i18n="btn_start">▶ Start Test</span>
     \\      </button>
     \\      <button class="btn btn-stop" id="btn-stop" onclick="stopBenchmark()" disabled>
-    \\        <span>⏹ Stop</span>
+    \\        <span data-i18n="btn_stop">⏹ Stop</span>
     \\      </button>
     \\    </div>
     \\
     \\    <div style="display: flex; gap: 0.5rem; margin-top: 1rem;">
-    \\      <button class="btn" style="background: rgba(255,255,255,0.06); font-size: 0.75rem;" onclick="exportReport('html')">Export HTML</button>
-    \\      <button class="btn" style="background: rgba(255,255,255,0.06); font-size: 0.75rem;" onclick="exportReport('prom')">Prometheus</button>
+    \\      <button class="btn" style="background: rgba(255,255,255,0.06); font-size: 0.75rem;" onclick="exportReport('html')" data-i18n="btn_export_html">Export HTML</button>
+    \\      <button class="btn" style="background: rgba(255,255,255,0.06); font-size: 0.75rem;" onclick="exportReport('prom')" data-i18n="btn_export_prom">Prometheus</button>
     \\    </div>
     \\  </div>
     \\
     \\  <!-- 实时监控中心 -->
     \\  <div class="card">
     \\    <div class="card-title">
-    \\      <span>📈 Real-time Throughput & Latency Dynamics</span>
-    \\      <span style="font-size: 0.8rem; color: var(--text-muted);" id="progress-text">Elapsed: 0.0s / 0.0s</span>
+    \\      <span data-i18n="card_monitor">📈 Real-time Throughput & Latency Dynamics</span>
+    \\      <span style="font-size: 0.8rem; color: var(--text-muted);" id="progress-text" data-i18n="progress_text">Elapsed: 0.0s / 0.0s</span>
     \\    </div>
     \\
     \\    <div class="kpi-deck">
     \\      <div class="kpi-tile">
-    \\        <span class="kpi-label">Throughput QPS</span>
+    \\        <span class="kpi-label" data-i18n="kpi_qps">Throughput QPS</span>
     \\        <span class="kpi-num val-cyan" id="kpi-qps">0.0</span>
     \\        <span class="kpi-meta" id="kpi-bandwidth">0.00 MB/s</span>
     \\      </div>
     \\      <div class="kpi-tile">
-    \\        <span class="kpi-label">P99 Latency</span>
+    \\        <span class="kpi-label" data-i18n="kpi_p99">P99 Latency</span>
     \\        <span class="kpi-num val-indigo" id="kpi-p99">0.00 ms</span>
     \\        <span class="kpi-meta" id="kpi-p50">P50: 0.00 ms</span>
     \\      </div>
     \\      <div class="kpi-tile">
-    \\        <span class="kpi-label">Active Connections</span>
+    \\        <span class="kpi-label" data-i18n="kpi_conns">Active Connections</span>
     \\        <span class="kpi-num val-emerald" id="kpi-conns">0</span>
-    \\        <span class="kpi-meta" id="kpi-knee">Optimal Knee: -</span>
+    \\        <span class="kpi-meta" id="kpi-knee" data-i18n="kpi_knee">Optimal Knee: -</span>
     \\      </div>
     \\      <div class="kpi-tile">
-    \\        <span class="kpi-label">Error Rate</span>
+    \\        <span class="kpi-label" data-i18n="kpi_errors">Error Rate</span>
     \\        <span class="kpi-num val-rose" id="kpi-errors">0.00%</span>
     \\        <span class="kpi-meta" id="kpi-fails">0 failed reqs</span>
     \\      </div>
@@ -359,29 +360,29 @@ pub const INDEX_HTML =
     \\<!-- 外部项目 CI/CD 自动化集成控制中心 -->
     \\<div class="card" style="margin-bottom: 1.5rem;">
     \\  <div class="card-title">
-    \\    <span>🔄 External Project CI/CD Gate & REST API Orchestrator</span>
-    \\    <span style="font-size: 0.8rem; color: var(--text-muted);">Sync Fail-Closed Gate & Async Jobs</span>
+    \\    <span data-i18n="card_cicd">🔄 External Project CI/CD Gate & REST API Orchestrator</span>
+    \\    <span style="font-size: 0.8rem; color: var(--text-muted);" data-i18n="card_cicd_sub">Sync Fail-Closed Gate & Async Jobs</span>
     \\  </div>
     \\
     \\  <div class="tabs">
-    \\    <button class="tab-btn active" onclick="switchCiTab('generator', this)">⚡ Pipeline & cURL Generator</button>
-    \\    <button class="tab-btn" onclick="switchCiTab('history', this)">📜 Project Job History (<span id="job-count-badge">0</span>)</button>
-    \\    <button class="tab-btn" onclick="switchCiTab('apidoc', this)">📖 REST API Schema</button>
+    \\    <button class="tab-btn active" onclick="switchCiTab('generator', this)" data-i18n="tab_generator">⚡ Pipeline & cURL Generator</button>
+    \\    <button class="tab-btn" onclick="switchCiTab('history', this)" data-i18n="tab_history">📜 Project Job History (<span id="job-count-badge">0</span>)</button>
+    \\    <button class="tab-btn" onclick="switchCiTab('apidoc', this)" data-i18n="tab_apidoc">📖 REST API Schema</button>
     \\  </div>
     \\
     \\  <!-- TAB 1: 交互式流水线与 cURL 代码生成器 -->
     \\  <div id="ci-tab-generator">
     \\    <div class="form-row-3">
     \\      <div class="form-group">
-    \\        <label>External Project Name</label>
+    \\        <label data-i18n="label_ci_project">External Project Name</label>
     \\        <input type="text" class="form-control" id="ci-project" value="user-auth-service" oninput="updateCiSnippets()">
     \\      </div>
     \\      <div class="form-group">
-    \\        <label>Service Endpoint URL</label>
+    \\        <label data-i18n="label_ci_url">Service Endpoint URL</label>
     \\        <input type="text" class="form-control" id="ci-url" value="http://192.168.2.148:8080/health" oninput="updateCiSnippets()">
     \\      </div>
     \\      <div class="form-group">
-    \\        <label>CI Flow Preset</label>
+    \\        <label data-i18n="label_ci_type">CI Flow Preset</label>
     \\        <select class="form-control" id="ci-type" onchange="updateCiSnippets()">
     \\          <option value="curl" selected>cURL (One-Line Fail-Closed Shell)</option>
     \\          <option value="github">GitHub Actions (.github/workflows/perf-gate.yml)</option>
@@ -392,29 +393,29 @@ pub const INDEX_HTML =
     \\
     \\    <div class="form-row-3">
     \\      <div class="form-group">
-    \\        <label>Concurrency (Connections)</label>
+    \\        <label data-i18n="label_ci_conns">Concurrency (Connections)</label>
     \\        <input type="number" class="form-control" id="ci-conns" value="2000" oninput="updateCiSnippets()">
     \\      </div>
     \\      <div class="form-group">
-    \\        <label>Duration (Seconds)</label>
+    \\        <label data-i18n="label_ci_dur">Duration (Seconds)</label>
     \\        <input type="number" class="form-control" id="ci-dur" value="10" oninput="updateCiSnippets()">
     \\      </div>
     \\      <div class="form-group">
-    \\        <label>SLA P99 Latency Limit (ms)</label>
+    \\        <label data-i18n="label_ci_p99">SLA P99 Latency Limit (ms)</label>
     \\        <input type="number" class="form-control" id="ci-p99" value="20" oninput="updateCiSnippets()">
     \\      </div>
     \\    </div>
     \\
     \\    <div class="code-container">
-    \\      <button class="copy-btn" onclick="copyCiSnippet()">📋 Copy Code</button>
+    \\      <button class="copy-btn" onclick="copyCiSnippet()" data-i18n="btn_copy">📋 Copy Code</button>
     \\      <pre id="ci-snippet-code" style="margin: 0; white-space: pre-wrap; word-break: break-all;"></pre>
     \\    </div>
     \\
     \\    <div style="display: flex; gap: 0.75rem; margin-top: 1rem;">
     \\      <button class="btn btn-start" style="max-width: 260px;" onclick="triggerCiTestNow()">
-    \\        <span>🚀 Trigger Test via API Now</span>
+    \\        <span data-i18n="btn_trigger">🚀 Trigger Test via API Now</span>
     \\      </button>
-    \\      <span style="align-self: center; font-size: 0.8rem; color: var(--text-muted);">
+    \\      <span style="align-self: center; font-size: 0.8rem; color: var(--text-muted);" data-i18n="ci_note">
     \\        * In CI/CD mode, ZLBench returns HTTP 200 on SLA PASS and HTTP 412 on regression, failing the build automatically.
     \\      </span>
     \\    </div>
@@ -425,19 +426,19 @@ pub const INDEX_HTML =
     \\    <table class="jobs-table">
     \\      <thead>
     \\        <tr>
-    \\          <th>Job ID</th>
-    \\          <th>Project</th>
-    \\          <th>Target URL</th>
-    \\          <th>Conns</th>
+    \\          <th data-i18n="th_job_id">Job ID</th>
+    \\          <th data-i18n="th_project">Project</th>
+    \\          <th data-i18n="th_target_url">Target URL</th>
+    \\          <th data-i18n="th_conns">Conns</th>
     \\          <th>QPS</th>
     \\          <th>P99</th>
-    \\          <th>Errors</th>
-    \\          <th>SLA Result</th>
-    \\          <th>Artifacts & Reports</th>
+    \\          <th data-i18n="th_errors">Errors</th>
+    \\          <th data-i18n="th_sla_result">SLA Result</th>
+    \\          <th data-i18n="th_artifacts">Artifacts & Reports</th>
     \\        </tr>
     \\      </thead>
     \\      <tbody id="jobs-table-body">
-    \\        <tr><td colspan="9" style="text-align: center; color: var(--text-muted); padding: 1.5rem;">No CI/CD jobs recorded yet. Trigger one via curl or GitHub Actions!</td></tr>
+    \\        <tr><td colspan="9" style="text-align: center; color: var(--text-muted); padding: 1.5rem;" data-i18n="empty_jobs">No CI/CD jobs recorded yet. Trigger one via curl or GitHub Actions!</td></tr>
     \\      </tbody>
     \\    </table>
     \\  </div>
@@ -445,7 +446,7 @@ pub const INDEX_HTML =
     \\  <!-- TAB 3: REST API 规范文档 -->
     \\  <div id="ci-tab-apidoc" style="display: none;">
     \\    <div style="font-size: 0.85rem; line-height: 1.6; color: #cbd5e1;">
-    \\      <p>ZLBench provides two primary CI/CD REST API paradigms:</p>
+    \\      <p data-i18n="apidoc_intro">ZLBench provides two primary CI/CD REST API paradigms:</p>
     \\      <ul style="margin-left: 1.5rem; margin-top: 0.5rem; margin-bottom: 1rem;">
     \\        <li><strong style="color: var(--cyan);">POST /api/v1/benchmark</strong>: <em>Synchronous Fail-Closed Mode</em>. The HTTP connection remains open until the load test completes. Returns <code>200 OK</code> with JSON metrics if SLA passes, or <code>412 Precondition Failed</code> if SLA is violated (causing <code>curl -f</code> to exit with code 22).</li>
     \\        <li><strong style="color: var(--cyan);">POST /api/v1/jobs</strong>: <em>Asynchronous Polling Mode</em>. Submits a test job and immediately returns <code>201 Created</code> with <code>job_id</code>, polling link, and report URLs.</li>
@@ -460,8 +461,8 @@ pub const INDEX_HTML =
     \\<!-- 底部实时运行日志 -->
     \\<div class="card">
     \\  <div class="card-title">
-    \\    <span>📋 Execution Trace & SLA Verification Logs</span>
-    \\    <button style="background:none; border:none; color:var(--text-muted); cursor:pointer; font-size:0.75rem;" onclick="clearLogs()">Clear</button>
+    \\    <span data-i18n="card_logs">📋 Execution Trace & SLA Verification Logs</span>
+    \\    <button style="background:none; border:none; color:var(--text-muted); cursor:pointer; font-size:0.75rem;" onclick="clearLogs()" data-i18n="btn_clear">Clear</button>
     \\  </div>
     \\  <div class="log-console" id="log-box">
     \\    <div class="log-line"><span class="log-time">[14:00:00]</span><span class="log-info">[INIT]</span> ZLBench Enterprise Web Console initialized on port 8091.</div>
@@ -470,7 +471,7 @@ pub const INDEX_HTML =
     \\</div>
     \\
     \\<footer>
-    \\  <p>ZLBench™ Enterprise Protocol Benchmark & Autonomous Load Shaping Engine • Zero-Overhead Native Zig Architecture</p>
+    \\  <p data-i18n="footer_text">ZLBench™ Enterprise Protocol Benchmark & Autonomous Load Shaping Engine • Zero-Overhead Native Zig Architecture</p>
     \\</footer>
     \\
     \\<script>
@@ -480,13 +481,159 @@ pub const INDEX_HTML =
     \\  let p99History = [];
     \\  const maxPoints = 50;
     \\
+    \\  // --- i18n 多语言框架 ---
+    \\  const i18n = {
+    \\    en: {
+    \\      header_subtitle: "| Enterprise Performance & CI/CD Gate",
+    \\      status_ready: "⚪ READY",
+    \\      status_running: "🟢 RUNNING",
+    \\      card_orchestrator: "⚙️ Scenario Orchestrator",
+    \\      tab_blast: "⚡ Blast",
+    \\      tab_adaptive: "🎯 Adaptive",
+    \\      tab_ladder: "🪜 Ladder",
+    \\      label_target_url: "Target Service URL",
+    \\      label_protocol: "Protocol",
+    \\      label_duration: "Duration (s)",
+    \\      label_concurrency: "Concurrency",
+    \\      label_sla_p99: "SLA P99 Gate (ms)",
+    \\      label_distributed: "Distributed 6-IP Mode",
+    \\      btn_start: "▶ Start Test",
+    \\      btn_stop: "⏹ Stop",
+    \\      btn_export_html: "Export HTML",
+    \\      btn_export_prom: "Prometheus",
+    \\      card_monitor: "📈 Real-time Throughput & Latency Dynamics",
+    \\      progress_text: "Elapsed: 0.0s / 0.0s",
+    \\      kpi_qps: "Throughput QPS",
+    \\      kpi_p99: "P99 Latency",
+    \\      kpi_conns: "Active Connections",
+    \\      kpi_knee: "Optimal Knee: -",
+    \\      kpi_errors: "Error Rate",
+    \\      card_cicd: "🔄 External Project CI/CD Gate & REST API Orchestrator",
+    \\      card_cicd_sub: "Sync Fail-Closed Gate & Async Jobs",
+    \\      tab_generator: "⚡ Pipeline & cURL Generator",
+    \\      tab_history: "📜 Project Job History",
+    \\      tab_apidoc: "📖 REST API Schema",
+    \\      label_ci_project: "External Project Name",
+    \\      label_ci_url: "Service Endpoint URL",
+    \\      label_ci_type: "CI Flow Preset",
+    \\      label_ci_conns: "Concurrency (Connections)",
+    \\      label_ci_dur: "Duration (Seconds)",
+    \\      label_ci_p99: "SLA P99 Latency Limit (ms)",
+    \\      btn_copy: "📋 Copy Code",
+    \\      btn_trigger: "🚀 Trigger Test via API Now",
+    \\      ci_note: "* In CI/CD mode, ZLBench returns HTTP 200 on SLA PASS and HTTP 412 on regression, failing the build automatically.",
+    \\      th_job_id: "Job ID",
+    \\      th_project: "Project",
+    \\      th_target_url: "Target URL",
+    \\      th_conns: "Conns",
+    \\      th_errors: "Errors",
+    \\      th_sla_result: "SLA Result",
+    \\      th_artifacts: "Artifacts & Reports",
+    \\      empty_jobs: "No CI/CD jobs recorded yet. Trigger one via curl or GitHub Actions!",
+    \\      apidoc_intro: "ZLBench provides two primary CI/CD REST API paradigms:",
+    \\      card_logs: "📋 Execution Trace & SLA Verification Logs",
+    \\      btn_clear: "Clear",
+    \\      footer_text: "ZLBench™ Enterprise Protocol Benchmark & Autonomous Load Shaping Engine • Zero-Overhead Native Zig Architecture",
+    \\      msg_dispatched: "Benchmark dispatched: {conn} conns to {url}",
+    \\      msg_stop: "Stop signal requested by operator.",
+    \\      msg_failed: "Failed to dispatch: {err}",
+    \\      msg_job_queued: "CI Job queued successfully: Job ID {id}",
+    \\      msg_job_failed: "Failed to trigger CI job: {err}",
+    \\      msg_copied: "✅ Copied!",
+    \\      msg_mode_switched: "Switched mode to {mode}",
+    \\    },
+    \\    zh: {
+    \\      header_subtitle: "| 企业级性能压测 & CI/CD 质量门",
+    \\      status_ready: "⚪ 就绪",
+    \\      status_running: "🟢 运行中",
+    \\      card_orchestrator: "⚙️ 压测场景编排器",
+    \\      tab_blast: "⚡ 瞬时压测",
+    \\      tab_adaptive: "🎯 自适应压测",
+    \\      tab_ladder: "🪜 阶梯压测",
+    \\      label_target_url: "目标服务地址",
+    \\      label_protocol: "协议",
+    \\      label_duration: "持续时间（秒）",
+    \\      label_concurrency: "并发数",
+    \\      label_sla_p99: "SLA P99 门槛（毫秒）",
+    \\      label_distributed: "分布式 6-IP 模式",
+    \\      btn_start: "▶ 开始测试",
+    \\      btn_stop: "⏹ 停止",
+    \\      btn_export_html: "导出 HTML",
+    \\      btn_export_prom: "Prometheus 指标",
+    \\      card_monitor: "📈 实时吞吐量与延迟动态",
+    \\      progress_text: "已运行: 0.0s / 0.0s",
+    \\      kpi_qps: "吞吐量 QPS",
+    \\      kpi_p99: "P99 延迟",
+    \\      kpi_conns: "活跃连接数",
+    \\      kpi_knee: "最优拐点: -",
+    \\      kpi_errors: "错误率",
+    \\      card_cicd: "🔄 外部项目 CI/CD 质量门 & REST API 编排器",
+    \\      card_cicd_sub: "同步阻断式质量门 & 异步作业",
+    \\      tab_generator: "⚡ 流水线 & cURL 生成器",
+    \\      tab_history: "📜 项目作业历史",
+    \\      tab_apidoc: "📖 REST API 文档",
+    \\      label_ci_project: "外部项目名称",
+    \\      label_ci_url: "服务端点地址",
+    \\      label_ci_type: "CI 流水线预设",
+    \\      label_ci_conns: "并发数（连接数）",
+    \\      label_ci_dur: "持续时间（秒）",
+    \\      label_ci_p99: "SLA P99 延迟上限（毫秒）",
+    \\      btn_copy: "📋 复制代码",
+    \\      btn_trigger: "🚀 立即通过 API 触发测试",
+    \\      ci_note: "* 在 CI/CD 模式下，ZLBench 在 SLA 通过时返回 HTTP 200，SLA 回归时返回 HTTP 412，自动阻断流水线。",
+    \\      th_job_id: "作业 ID",
+    \\      th_project: "项目",
+    \\      th_target_url: "目标地址",
+    \\      th_conns: "连接数",
+    \\      th_errors: "错误数",
+    \\      th_sla_result: "SLA 结果",
+    \\      th_artifacts: "产物 & 报告",
+    \\      empty_jobs: "暂无 CI/CD 作业记录。通过 curl 或 GitHub Actions 触发一个吧！",
+    \\      apidoc_intro: "ZLBench 提供两种主要 CI/CD REST API 范式：",
+    \\      card_logs: "📋 执行追踪 & SLA 验证日志",
+    \\      btn_clear: "清空",
+    \\      footer_text: "ZLBench™ 企业级协议基准 & 自主负载整形引擎 • 零开销原生 Zig 架构",
+    \\      msg_dispatched: "压测已派发: {conn} 连接 → {url}",
+    \\      msg_stop: "操作员请求停止信号。",
+    \\      msg_failed: "派发失败: {err}",
+    \\      msg_job_queued: "CI 作业已排队: 作业 ID {id}",
+    \\      msg_job_failed: "触发 CI 作业失败: {err}",
+    \\      msg_copied: "✅ 已复制！",
+    \\      msg_mode_switched: "已切换至 {mode} 模式",
+    \\    }
+    \\  };
+    \\
+    \\  let currentLang = localStorage.getItem('zlbench-lang') || 'en';
+    \\
+    \\  function t(key, vars) {
+    \\    let s = (i18n[currentLang] && i18n[currentLang][key]) || (i18n.en[key]) || key;
+    \\    if (vars) for (const k in vars) s = s.replace('{' + k + '}', vars[k]);
+    \\    return s;
+    \\  }
+    \\
+    \\  function setLang(lang) {
+    \\    currentLang = lang;
+    \\    localStorage.setItem('zlbench-lang', lang);
+    \\    document.documentElement.lang = lang;
+    \\    document.querySelectorAll('[data-i18n]').forEach(el => {
+    \\      const key = el.getAttribute('data-i18n');
+    \\      el.textContent = t(key);
+    \\    });
+    \\    const toggle = document.getElementById('lang-toggle');
+    \\    if (toggle) toggle.textContent = lang === 'zh' ? '🇬🇧 English' : '🇨🇳 中文';
+    \\  }
+    \\
+    \\  function toggleLang() {
+    \\    setLang(currentLang === 'en' ? 'zh' : 'en');
+    \\  }
+    \\
     \\  function switchScenario(sc, btn) {
     \\    activeScenario = sc;
     \\    document.querySelectorAll('.tabs .tab-btn').forEach(b => {
     \\      if (b.parentElement === btn.parentElement) b.classList.remove('active');
     \\    });
     \\    btn.classList.add('active');
-    \\    addLog('info', 'Switched mode to ' + sc.toUpperCase());
+    \\    addLog('info', t('msg_mode_switched', {mode: sc.toUpperCase()}));
     \\  }
     \\
     \\  function switchCiTab(tab, btn) {
@@ -547,8 +694,8 @@ pub const INDEX_HTML =
     \\    const text = document.getElementById('ci-snippet-code').textContent;
     \\    navigator.clipboard.writeText(text).then(() => {
     \\      const btn = document.querySelector('.copy-btn');
-    \\      btn.textContent = '✅ Copied!';
-    \\      setTimeout(() => btn.textContent = '📋 Copy Code', 2000);
+    \\      btn.textContent = t('msg_copied');
+    \\      setTimeout(() => btn.textContent = t('btn_copy'), 2000);
     \\    });
     \\  }
     \\
@@ -570,10 +717,10 @@ pub const INDEX_HTML =
     \\        body: JSON.stringify(payload)
     \\      });
     \\      const data = await resp.json();
-    \\      addLog('pass', `CI Job queued successfully: Job ID ${data.job_id}`);
+    \\      addLog('pass', t('msg_job_queued', {id: data.job_id}));
     \\      fetchJobs();
     \\    } catch (e) {
-    \\      addLog('err', 'Failed to trigger CI job: ' + e.message);
+    \\      addLog('err', t('msg_job_failed', {err: e.message}));
     \\    }
     \\  }
     \\
@@ -584,7 +731,7 @@ pub const INDEX_HTML =
     \\      document.getElementById('job-count-badge').textContent = jobs.length;
     \\      const tbody = document.getElementById('jobs-table-body');
     \\      if (jobs.length === 0) {
-    \\        tbody.innerHTML = '<tr><td colspan="9" style="text-align: center; color: var(--text-muted); padding: 1.5rem;">No CI/CD jobs recorded yet.</td></tr>';
+    \\        tbody.innerHTML = '<tr><td colspan="9" style="text-align: center; color: var(--text-muted); padding: 1.5rem;">' + t('empty_jobs') + '</td></tr>';
     \\        return;
     \\      }
     \\      tbody.innerHTML = jobs.map(j => {
@@ -702,19 +849,19 @@ pub const INDEX_HTML =
     \\        document.getElementById('btn-start').disabled = true;
     \\        document.getElementById('btn-stop').disabled = false;
     \\        document.getElementById('global-status').className = 'status-pill status-running';
-    \\        document.getElementById('global-status').textContent = '🟢 RUNNING';
-    \\        addLog('pass', `Benchmark dispatched: ${payload.connections} conns to ${payload.url}`);
+    \\        document.getElementById('global-status').textContent = t('status_running');
+    \\        addLog('pass', t('msg_dispatched', {conn: payload.connections, url: payload.url}));
     \\        fetchJobs();
     \\      }
     \\    } catch (e) {
-    \\      addLog('err', 'Failed to dispatch: ' + e.message);
+    \\      addLog('err', t('msg_failed', {err: e.message}));
     \\    }
     \\  }
     \\
     \\  async function stopBenchmark() {
     \\    try {
     \\      await fetch('/api/stop', { method: 'POST' });
-    \\      addLog('warn', 'Stop signal requested by operator.');
+    \\      addLog('warn', t('msg_stop'));
     \\    } catch (e) {}
     \\  }
     \\
@@ -728,10 +875,10 @@ pub const INDEX_HTML =
     \\      document.getElementById('btn-stop').disabled = !isRunning;
     \\      if (isRunning) {
     \\        document.getElementById('global-status').className = 'status-pill status-running';
-    \\        document.getElementById('global-status').textContent = '🟢 RUNNING';
+    \\        document.getElementById('global-status').textContent = t('status_running');
     \\      } else {
     \\        document.getElementById('global-status').className = 'status-pill status-idle';
-    \\        document.getElementById('global-status').textContent = '⚪ READY';
+    \\        document.getElementById('global-status').textContent = t('status_ready');
     \\      }
     \\
     \\      document.getElementById('kpi-qps').textContent = d.qps.toFixed(1);
@@ -762,6 +909,7 @@ pub const INDEX_HTML =
     \\  // 初始化生成器代码
     \\  updateCiSnippets();
     \\  fetchJobs();
+    \\  setLang(currentLang);
     \\</script>
     \\</body>
     \\</html>

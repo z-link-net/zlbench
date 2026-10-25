@@ -319,21 +319,21 @@ pub fn printCapacityReport(results: []const CapacityResult) void {
 
 /// 输出 JSON 格式报告
 pub fn printCapacityJson(results: []const CapacityResult) !void {
-    std.debug.print("{{\n  \"scenarios\": [\n", .{});
+    metrics.printStdout("{{\n  \"scenarios\": [\n", .{});
     for (results, 0..) |r, idx| {
-        std.debug.print("    {{\n", .{});
-        std.debug.print("      \"scenario\": \"{s}\",\n", .{r.scenario_name});
-        std.debug.print("      \"target_connections\": {d},\n", .{r.target_conns});
-        std.debug.print("      \"established_connections\": {d},\n", .{r.established_conns});
-        std.debug.print("      \"dropped_connections\": {d},\n", .{r.dropped_conns});
-        std.debug.print("      \"connect_rate\": {d:.2},\n", .{r.connect_rate});
-        std.debug.print("      \"p99_ms\": {d:.2},\n", .{r.p99_ms});
-        std.debug.print("      \"qps\": {d:.2},\n", .{r.qps});
-        std.debug.print("      \"success\": {s},\n", .{if (r.success) "true" else "false"});
-        std.debug.print("      \"sla\": \"{s}\"\n", .{r.sla_verdict});
-        std.debug.print("    }}{s}\n", .{if (idx + 1 < results.len) "," else ""});
+        metrics.printStdout("    {{\n", .{});
+        metrics.printStdout("      \"scenario\": \"{s}\",\n", .{r.scenario_name});
+        metrics.printStdout("      \"target_connections\": {d},\n", .{r.target_conns});
+        metrics.printStdout("      \"established_connections\": {d},\n", .{r.established_conns});
+        metrics.printStdout("      \"dropped_connections\": {d},\n", .{r.dropped_conns});
+        metrics.printStdout("      \"connect_rate\": {d:.2},\n", .{r.connect_rate});
+        metrics.printStdout("      \"p99_ms\": {d:.2},\n", .{r.p99_ms});
+        metrics.printStdout("      \"qps\": {d:.2},\n", .{r.qps});
+        metrics.printStdout("      \"success\": {s},\n", .{if (r.success) "true" else "false"});
+        metrics.printStdout("      \"sla\": \"{s}\"\n", .{r.sla_verdict});
+        metrics.printStdout("    }}{s}\n", .{if (idx + 1 < results.len) "," else ""});
     }
-    std.debug.print("  ]\n}}\n", .{});
+    metrics.printStdout("  ]\n}}\n", .{});
 }
 
 /// 分布式容量压测 Worker 上下文

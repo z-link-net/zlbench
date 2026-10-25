@@ -281,7 +281,7 @@ pub fn runChaos(
 }
 
 pub fn printChaosJson(res: ChaosResult) !void {
-    std.debug.print(
+    metrics.printStdout(
         \\{{
         \\  "chaos_type": "{s}",
         \\  "concurrency": {d},

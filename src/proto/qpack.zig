@@ -6,6 +6,7 @@ threadlocal var resp_backing: [32768]u8 = undefined;
 pub const zlquic = @import("zlquic");
 const qpack_decoder = zlquic.http3.qpack;
 const qpack_huffman = zlquic.http3.huffman;
+pub const qpack_dyn = @import("qpack_dyn.zig");
 
 pub const DecodedResponseHeaders = struct {
     status: ?u16 = null,
@@ -142,15 +143,38 @@ pub const Qpack = struct {
 
     /// 从响应头数据中快速探测 HTTP 状态码
     /// Decode a bounded response field section. Dynamic-table encodings are
-    /// rejected because this benchmark client does not maintain a QPACK table.
+    /// supported when a DynTable is provided; otherwise rejected.
     pub fn decodeStatus(data: []const u8, allocator: std.mem.Allocator) !u16 {
         const decoded = try decodeResponseHeaders(data, allocator);
         return decoded.status orelse error.MissingStatus;
     }
 
     pub fn decodeResponseHeaders(data: []const u8, allocator: std.mem.Allocator) !DecodedResponseHeaders {
-        if (data.len < 2 or data[0] != 0 or data[1] != 0) return error.UnsupportedDynamicQpack;
-        var pos: usize = 2;
+        return decodeResponseHeadersWithDyn(data, allocator, null);
+    }
+
+    /// 解码响应头块，可选地使用 QPACK 动态表。
+    /// 当 dyn_table 为 null 时，遇到动态表索引返回 error.UnsupportedDynamicQpack（保持向后兼容）。
+    /// 当 dyn_table 非 null 时，处理动态表索引引用和带动态名称引用的字面编码。
+    pub fn decodeResponseHeadersWithDyn(
+        data: []const u8,
+        allocator: std.mem.Allocator,
+        dyn_table: ?*qpack_dyn.DynTable,
+    ) !DecodedResponseHeaders {
+        if (data.len < 2) return error.IncompleteHeaderBlock;
+        // 解码 Required Insert Count (RFC 9204 §4.5.1)
+        const ric_res = try qpack_dyn.DynTable.decodeRequiredInsertCount(data);
+        // 跳过 Delta Base（第2字节区段，可能带 varint 续接）
+        const delta_base_res = try decodePrefixedInteger(data, ric_res.next, 7);
+        var pos: usize = delta_base_res.next;
+
+        // 若 RIC > 0 但无 DynTable，拒绝（保持向后兼容）
+        if (ric_res.ric > 0 and dyn_table == null) return error.UnsupportedDynamicQpack;
+        // 若有 DynTable 但 KIC < RIC，表示头块被阻塞，需等待 encoder stream 追上
+        if (dyn_table) |dt| {
+            if (!dt.canDecode(ric_res.ric)) return error.QpackBlocked;
+        }
+
         var fixed = std.heap.FixedBufferAllocator.init(&resp_backing);
         const a = fixed.allocator();
         var headers: std.ArrayListUnmanaged(qpack_decoder.Header) = .empty;
@@ -163,12 +187,14 @@ pub const Qpack = struct {
         while (pos < data.len) {
             const b = data[pos];
             if ((b & 0xc0) == 0xc0) {
+                // Indexed Field Line - Static (11Txxxxx, T=1)
                 const integer = try decodePrefixedInteger(data, pos, 6);
                 pos = integer.next;
                 if (integer.value >= qpack_decoder.STATIC_TABLE.len) return error.InvalidStaticIndex;
                 const entry = qpack_decoder.STATIC_TABLE[integer.value];
                 try headers.append(a, .{ .name = entry.name, .value = entry.value });
             } else if ((b & 0xd0) == 0x50) {
+                // Literal Field Line with Name Reference - Static (0101xxxx)
                 const integer = try decodePrefixedInteger(data, pos, 4);
                 pos = integer.next;
                 if (integer.value >= qpack_decoder.STATIC_TABLE.len) return error.InvalidStaticIndex;
@@ -176,11 +202,28 @@ pub const Qpack = struct {
                 pos = value.next;
                 try headers.append(a, .{ .name = qpack_decoder.STATIC_TABLE[integer.value].name, .value = value.bytes });
             } else if ((b & 0xe0) == 0x20) {
+                // Literal Field Line without Name Reference (001xxxxx)
                 const name = try decodeString(data, pos, 3, 0x08, a, &owned);
                 pos = name.next;
                 const value = try decodeString(data, pos, 7, 0x80, a, &owned);
                 pos = value.next;
                 try headers.append(a, .{ .name = name.bytes, .value = value.bytes });
+            } else if ((b & 0xc0) == 0x80) {
+                // Indexed Field Line - Dynamic (10xxxxxx) — 需要动态表
+                if (dyn_table == null) return error.UnsupportedDynamicQpack;
+                const integer = try decodePrefixedInteger(data, pos, 6);
+                pos = integer.next;
+                const entry = dyn_table.?.lookup(integer.value) orelse return error.InvalidDynamicIndex;
+                try headers.append(a, .{ .name = entry.name, .value = entry.value });
+            } else if ((b & 0xf0) == 0x40) {
+                // Literal Field Line with Name Reference - Dynamic (0100xxxx)
+                if (dyn_table == null) return error.UnsupportedDynamicQpack;
+                const integer = try decodePrefixedInteger(data, pos, 4);
+                pos = integer.next;
+                const entry = dyn_table.?.lookup(integer.value) orelse return error.InvalidDynamicIndex;
+                const value = try decodeString(data, pos, 7, 0x80, a, &owned);
+                pos = value.next;
+                try headers.append(a, .{ .name = entry.name, .value = value.bytes });
             } else {
                 return error.UnsupportedDynamicQpack;
             }
@@ -263,7 +306,8 @@ test "Qpack GET encoding" {
     try std.testing.expectEqual(@as(u16, 200), try Qpack.decodeStatus(&[_]u8{ 0, 0, 0xd9 }, std.testing.allocator));
     try std.testing.expectEqual(@as(u16, 503), try Qpack.decodeStatus(&[_]u8{ 0, 0, 0xdc }, std.testing.allocator));
     try std.testing.expectError(error.InvalidPseudoHeader, Qpack.decodeStatus(&[_]u8{ 0, 0, 0xc1 }, std.testing.allocator));
-    try std.testing.expectError(error.UnsupportedDynamicQpack, Qpack.decodeStatus(&[_]u8{ 0, 1, 0xd9 }, std.testing.allocator));
+    // 动态表索引 (10xxxxxx) 在无 DynTable 时被拒绝
+    try std.testing.expectError(error.UnsupportedDynamicQpack, Qpack.decodeStatus(&[_]u8{ 0, 0, 0x80 }, std.testing.allocator));
 }
 
 test "QPACK literal custom name uses three-bit name length and Huffman value" {

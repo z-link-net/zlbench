@@ -1,6 +1,25 @@
 const std = @import("std");
 const time = @import("time.zig");
 
+/// 向 stdout (fd=1) 写入完整字节串。
+/// 所有 `--json` 机器可读输出必须走此函数而非 `std.debug.print`（后者写 stderr），
+/// 否则 CI/CD 管道用 `2>/dev/null` 或 `>` 重定向时 JSON 会丢失。
+pub fn writeStdout(bytes: []const u8) void {
+    var written: usize = 0;
+    while (written < bytes.len) {
+        const n = std.c.write(1, bytes[written..].ptr, bytes.len - written);
+        if (n <= 0) break;
+        written += @intCast(n);
+    }
+}
+
+/// 格式化并写入 stdout（bufPrint 级别，适合已知上限的小 JSON 片段）
+pub fn printStdout(comptime fmt: []const u8, args: anytype) void {
+    var buf: [16384]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, fmt, args) catch return;
+    writeStdout(s);
+}
+
 /// 纳秒级高精度延迟直方图与基准指标统计器
 /// 采用对数分级桶，范围覆盖 1μs 至 60s，内存占用固定，热路径无锁零堆分配。
 pub const LatencyHistogram = struct {

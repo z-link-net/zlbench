@@ -575,4 +575,5 @@ test {
     _ = @import("scenarios/chaos.zig");
     _ = @import("scenarios/adaptive.zig");
     _ = @import("webui/webui.zig");
+    _ = @import("tests/integration_test.zig");
 }

@@ -112,7 +112,7 @@ pub fn runSoak(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli_cfg
     if (overall_error_rate > zl_cfg.sla.max_error_rate) all_passed = false;
 
     if (base_cli_cfg.json_output) {
-        std.debug.print("{{\n  \"scenario\": \"soak\",\n  \"duration_s\": {d:.1},\n  \"overall_sla\": \"{s}\",\n  \"cumulative_requests\": {d},\n  \"cumulative_errors\": {d},\n  \"overall_error_rate_pct\": {d:.2},\n  \"samples\": [\n", .{
+        metrics.printStdout("{{\n  \"scenario\": \"soak\",\n  \"duration_s\": {d:.1},\n  \"overall_sla\": \"{s}\",\n  \"cumulative_requests\": {d},\n  \"cumulative_errors\": {d},\n  \"overall_error_rate_pct\": {d:.2},\n  \"samples\": [\n", .{
             duration_s,
             if (all_passed) "PASS" else "FAIL",
             cumulative_requests,
@@ -120,7 +120,7 @@ pub fn runSoak(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli_cfg
             overall_error_rate,
         });
         for (samples.items, 0..) |s, idx| {
-            std.debug.print(
+            metrics.printStdout(
                 \\    {{
                 \\      "sample": {d},
                 \\      "elapsed_s": {d:.1},
@@ -140,7 +140,7 @@ pub fn runSoak(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli_cfg
                 if (idx + 1 < samples.items.len) "," else "",
             });
         }
-        std.debug.print("  ]\n}}\n", .{});
+        metrics.printStdout("  ]\n}}\n", .{});
     } else {
         std.debug.print("\n====================================================================================\n", .{});
         std.debug.print("ZLBench Soak Stability Summary\n", .{});

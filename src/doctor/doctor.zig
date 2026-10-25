@@ -2,6 +2,7 @@ const std = @import("std");
 pub const config_mod = @import("../config/config.zig");
 pub const ZlbenchConfig = config_mod.ZlbenchConfig;
 pub const cluster = @import("../orchestrator/cluster.zig");
+pub const metrics = @import("../stats/metrics.zig");
 
 const c = @cImport({
     @cInclude("fcntl.h");
@@ -291,21 +292,21 @@ pub fn printDoctorReport(host_name: []const u8, items: []const CheckItem) void {
 /// 输出 JSON 格式
 pub fn printDoctorJson(allocator: std.mem.Allocator, host_name: []const u8, items: []const CheckItem) !void {
     _ = allocator;
-    std.debug.print("{{\n  \"host\": \"{s}\",\n  \"checks\": [\n", .{host_name});
+    metrics.printStdout("{{\n  \"host\": \"{s}\",\n  \"checks\": [\n", .{host_name});
     for (items, 0..) |it, idx| {
-        std.debug.print("    {{\n", .{});
-        std.debug.print("      \"category\": \"{s}\",\n", .{it.category});
-        std.debug.print("      \"name\": \"{s}\",\n", .{it.name});
-        std.debug.print("      \"value\": \"{s}\",\n", .{it.value});
-        std.debug.print("      \"status\": \"{s}\"", .{it.status.toStr()});
+        metrics.printStdout("    {{\n", .{});
+        metrics.printStdout("      \"category\": \"{s}\",\n", .{it.category});
+        metrics.printStdout("      \"name\": \"{s}\",\n", .{it.name});
+        metrics.printStdout("      \"value\": \"{s}\",\n", .{it.value});
+        metrics.printStdout("      \"status\": \"{s}\"", .{it.status.toStr()});
         if (it.recommendation) |r| {
-            std.debug.print(",\n      \"recommendation\": \"{s}\"\n", .{r});
+            metrics.printStdout(",\n      \"recommendation\": \"{s}\"\n", .{r});
         } else {
-            std.debug.print("\n", .{});
+            metrics.printStdout("\n", .{});
         }
-        std.debug.print("    }}{s}\n", .{if (idx + 1 < items.len) "," else ""});
+        metrics.printStdout("    }}{s}\n", .{if (idx + 1 < items.len) "," else ""});
     }
-    std.debug.print("  ]\n}}\n", .{});
+    metrics.printStdout("  ]\n}}\n", .{});
 }
 
 /// 总入口：支持本地诊断与分布式全集群跨节点健康诊断
