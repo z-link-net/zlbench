@@ -198,6 +198,11 @@ pub const Config = struct {
     // 分布式编排标记
     distributed: bool = false,
 
+    // 分布式节点筛选：命令行 --nodes 指定的逗号分隔 IP 列表。
+    // 为 null 时使用配置文件中的全部节点；非空时只使用匹配的 ssh_host 节点。
+    selected_nodes: ?[]const []const u8 = null,
+    owned_selected_nodes: ?[][]const u8 = null,
+
     // 差异化场景参数 (Phase 4: capacity / doctor / chaos)
     scenario_mode: []const u8 = "all",
     chaos_type_str: []const u8 = "kill",
@@ -247,6 +252,11 @@ pub const Config = struct {
         if (self.target_ip_owned) |ip| {
             allocator.free(ip);
             self.target_ip_owned = null;
+        }
+        if (self.owned_selected_nodes) |nodes| {
+            allocator.free(nodes);
+            self.owned_selected_nodes = null;
+            self.selected_nodes = null;
         }
     }
 
@@ -433,6 +443,24 @@ pub const Config = struct {
                 i += 1;
                 if (i >= args.len) return error.MissingArgumentValue;
                 config.rate_limit = try std.fmt.parseInt(u32, args[i], 10);
+            } else if (std.mem.eql(u8, arg, "--nodes")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                // 解析逗号分隔的节点 IP 列表
+                const nodes_str = args[i];
+                var node_list: std.ArrayListUnmanaged([]const u8) = .empty;
+                defer node_list.deinit(allocator);
+                var it = std.mem.tokenizeScalar(u8, nodes_str, ',');
+                while (it.next()) |node| {
+                    const trimmed = std.mem.trim(u8, node, " \t");
+                    if (trimmed.len > 0) try node_list.append(allocator, trimmed);
+                }
+                if (node_list.items.len > 0) {
+                    const owned = try allocator.alloc([]const u8, node_list.items.len);
+                    for (node_list.items, 0..) |n, idx| owned[idx] = n;
+                    config.owned_selected_nodes = owned;
+                    config.selected_nodes = owned;
+                }
             } else if (std.mem.eql(u8, arg, "--latency")) {
                 config.show_latency = true;
             } else if (std.mem.eql(u8, arg, "--tolerate-errors")) {
@@ -682,6 +710,7 @@ pub const Config = struct {
             \\
             \\Common Options:
             \\  -D, --distributed          Orchestrate load run across all cluster nodes & VIPs
+            \\      --nodes <ip1,ip2,...>  Filter cluster nodes by ssh_host IP (comma-separated)
             \\  -C, --config <file>        Load TOML configuration file (default: zlbench.toml)
             \\  -c, --connections <int>    Total concurrent connections (default: 100)
             \\  -s, --streams <int>        Concurrent streams per connection (H2 & H3, default: 1)

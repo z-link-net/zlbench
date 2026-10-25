@@ -298,8 +298,21 @@
     <div class="form-group" style="margin-top: 0.5rem;">
       <label style="display: flex; justify-content: space-between;">
         <span data-i18n="label_distributed">Distributed 6-IP Mode</span>
-        <input type="checkbox" id="distributed" checked>
+        <input type="checkbox" id="distributed" checked onchange="onDistributedToggle()">
       </label>
+    </div>
+
+    <div id="node-selector" class="form-group" style="margin-top: 0.5rem; display: block;">
+      <label style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.35rem;">
+        <span data-i18n="label_nodes">Cluster Nodes (Select to Participate)</span>
+        <span style="display: flex; gap: 0.4rem;">
+          <button class="btn" style="background: rgba(255,255,255,0.06); font-size: 0.65rem; padding: 0.2rem 0.5rem;" onclick="selectAllNodes(true)" data-i18n="btn_select_all">Select All</button>
+          <button class="btn" style="background: rgba(255,255,255,0.06); font-size: 0.65rem; padding: 0.2rem 0.5rem;" onclick="selectAllNodes(false)" data-i18n="btn_deselect_all">Deselect All</button>
+        </span>
+      </label>
+      <div id="node-list" style="max-height: 160px; overflow-y: auto; border: 1px solid var(--border); border-radius: 0.5rem; padding: 0.4rem; background: rgba(0,0,0,0.2);">
+        <span style="color: var(--text-muted); font-size: 0.75rem;" data-i18n="loading_nodes">Loading cluster nodes...</span>
+      </div>
     </div>
 
     <div class="btn-row">
@@ -493,6 +506,10 @@
       label_concurrency: "Concurrency",
       label_sla_p99: "SLA P99 Gate (ms)",
       label_distributed: "Distributed 6-IP Mode",
+      label_nodes: "Cluster Nodes (Select to Participate)",
+      btn_select_all: "Select All",
+      btn_deselect_all: "Deselect All",
+      loading_nodes: "Loading cluster nodes...",
       btn_start: "▶ Start Test",
       btn_stop: "⏹ Stop",
       btn_export_html: "Export HTML",
@@ -552,6 +569,10 @@
       label_concurrency: "并发数",
       label_sla_p99: "SLA P99 门槛（毫秒）",
       label_distributed: "分布式 6-IP 模式",
+      label_nodes: "集群节点（勾选参与测试）",
+      btn_select_all: "全选",
+      btn_deselect_all: "取消全选",
+      loading_nodes: "正在加载集群节点...",
       btn_start: "▶ 开始测试",
       btn_stop: "⏹ 停止",
       btn_export_html: "导出 HTML",
@@ -822,7 +843,63 @@
     ctx.stroke();
   }
 
+  // --- 集群节点选择 ---
+  let clusterNodes = [];
+
+  async function fetchClusterNodes() {
+    try {
+      const resp = await fetch('/api/cluster/nodes');
+      const data = await resp.json();
+      clusterNodes = data.nodes || [];
+      renderNodeList();
+    } catch (e) {
+      document.getElementById('node-list').innerHTML = '<span style="color: var(--rose); font-size: 0.75rem;">Failed to load nodes</span>';
+    }
+  }
+
+  function renderNodeList() {
+    const container = document.getElementById('node-list');
+    if (clusterNodes.length === 0) {
+      container.innerHTML = '<span style="color: var(--text-muted); font-size: 0.75rem;">No cluster nodes configured</span>';
+      return;
+    }
+    // 按 ssh_host 去重显示（一个物理机可能有多个 VIP）
+    const seen = new Set();
+    const uniqueHosts = [];
+    for (const node of clusterNodes) {
+      if (!seen.has(node.ssh_host)) {
+        seen.add(node.ssh_host);
+        uniqueHosts.push(node);
+      }
+    }
+    container.innerHTML = uniqueHosts.map((node, idx) => {
+      const id = `node-cb-${idx}`;
+      return `<label style="display: flex; align-items: center; gap: 0.4rem; padding: 0.25rem 0; cursor: pointer; border-bottom: 1px solid rgba(255,255,255,0.04);">
+        <input type="checkbox" id="${id}" value="${node.ssh_host}" checked style="accent-color: var(--cyan);">
+        <span style="font-family: monospace; font-size: 0.78rem; color: var(--cyan);">${node.ssh_host}</span>
+        <span style="font-size: 0.65rem; color: var(--text-muted);">(${node.bind_ip})</span>
+      </label>`;
+    }).join('');
+  }
+
+  function onDistributedToggle() {
+    const isDistributed = document.getElementById('distributed').checked;
+    document.getElementById('node-selector').style.display = isDistributed ? 'block' : 'none';
+  }
+
+  function selectAllNodes(checked) {
+    const checkboxes = document.querySelectorAll('#node-list input[type="checkbox"]');
+    checkboxes.forEach(cb => { cb.checked = checked; });
+  }
+
+  function getSelectedNodes() {
+    const checkboxes = document.querySelectorAll('#node-list input[type="checkbox"]:checked');
+    return Array.from(checkboxes).map(cb => cb.value);
+  }
+
   async function startBenchmark() {
+    const isDistributed = document.getElementById('distributed').checked;
+    const selectedNodes = getSelectedNodes();
     const payload = {
       scenario: activeScenario,
       url: document.getElementById('target-url').value,
@@ -830,7 +907,8 @@
       duration_s: parseFloat(document.getElementById('duration').value),
       connections: parseInt(document.getElementById('concurrency').value),
       sla_p99_ms: parseFloat(document.getElementById('sla-p99').value),
-      distributed: document.getElementById('distributed').checked
+      distributed: isDistributed,
+      nodes: isDistributed ? selectedNodes : []
     };
 
     try {
@@ -846,7 +924,8 @@
         document.getElementById('btn-stop').disabled = false;
         document.getElementById('global-status').className = 'status-pill status-running';
         document.getElementById('global-status').textContent = t('status_running');
-        addLog('pass', t('msg_dispatched', {conn: payload.connections, url: payload.url}));
+        const nodeInfo = isDistributed && selectedNodes.length > 0 ? ` via ${selectedNodes.length} nodes` : '';
+        addLog('pass', t('msg_dispatched', {conn: payload.connections, url: payload.url}) + nodeInfo);
         fetchJobs();
       }
     } catch (e) {
@@ -905,6 +984,7 @@
   // 初始化生成器代码
   updateCiSnippets();
   fetchJobs();
+  fetchClusterNodes();
   setLang(currentLang);
 </script>
 </body>

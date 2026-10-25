@@ -3,6 +3,7 @@ pub const static = @import("static.zig");
 pub const cli = @import("../cli.zig");
 pub const config_mod = @import("../config/config.zig");
 pub const runner = @import("../scenarios/runner.zig");
+pub const cluster = @import("../orchestrator/cluster.zig");
 pub const adaptive = @import("../scenarios/adaptive.zig");
 pub const report_mod = @import("../report/report.zig");
 pub const metrics_mod = @import("../stats/metrics.zig");
@@ -159,6 +160,10 @@ pub const WebUiState = struct {
 
 pub var global_ui_state = WebUiState{};
 
+/// 全局 ZlbenchConfig 引用：WebUI 启动时从 main.zig 传入，用于获取集群节点列表。
+/// 生命周期与进程一致，不需要释放。
+var g_zl_cfg: ?*const config_mod.ZlbenchConfig = null;
+
 /// CI/CD API 鉴权令牌（来自环境变量 ZLBENCH_API_TOKEN）。
 /// 为空表示未启用鉴权 —— 启动时会显著告警，REST API 完全开放，仅限可信内网/本地开发。
 var g_api_token: []const u8 = "";
@@ -268,7 +273,7 @@ fn authorized(req: []const u8) bool {
 }
 
 pub fn startServer(allocator: std.mem.Allocator, host: []const u8, port: u16, zl_cfg: config_mod.ZlbenchConfig) !void {
-    _ = zl_cfg;
+    g_zl_cfg = &zl_cfg;
     // 初始化 WebUI 静态资源目录（环境变量 ZLBENCH_WEBUI_DIR 可覆盖默认路径）
     if (c.getenv("ZLBENCH_WEBUI_DIR")) |env_dir| {
         const dir = std.mem.span(env_dir);
@@ -415,6 +420,9 @@ fn handleClient(allocator: std.mem.Allocator, fd: c_int) !void {
         } else if (std.mem.startsWith(u8, raw_path, "/api/status")) {
             try sendStatusJson(allocator, fd);
             return;
+        } else if (std.mem.eql(u8, raw_path, "/api/cluster/nodes") or std.mem.eql(u8, raw_path, "/api/cluster")) {
+            try sendClusterNodesJson(allocator, fd);
+            return;
         } else if (std.mem.eql(u8, raw_path, "/api/v1/jobs") or std.mem.eql(u8, raw_path, "/api/jobs")) {
             // 序列化失败（如 OOM）必须回显式 500，禁止静默回 0 字节。
             sendJobListJson(allocator, fd) catch |err| {
@@ -506,6 +514,28 @@ fn sendJsonResponse(fd: c_int, status_code: u16, json_content: []const u8) !void
 fn sendNotFound(fd: c_int) !void {
     const not_found = "HTTP/1.1 404 Not Found\r\nContent-Length: 13\r\nConnection: close\r\n\r\n404 Not Found";
     _ = c.send(fd, not_found.ptr, not_found.len, 0);
+}
+
+/// 返回配置的集群节点列表 JSON，供前端渲染节点选择复选框
+fn sendClusterNodesJson(allocator: std.mem.Allocator, fd: c_int) !void {
+    const zl_cfg = g_zl_cfg orelse {
+        try sendJsonResponse(fd, 200, "{\"nodes\":[]}");
+        return;
+    };
+    const endpoints = try zl_cfg.cluster.getEndpoints(allocator);
+    defer allocator.free(endpoints);
+
+    var list: std.ArrayListUnmanaged(u8) = .empty;
+    defer list.deinit(allocator);
+    try list.appendSlice(allocator, "{\"nodes\":[");
+    for (endpoints, 0..) |ep, idx| {
+        if (idx > 0) try list.appendSlice(allocator, ",");
+        var item_buf: [256]u8 = undefined;
+        const item = try std.fmt.bufPrint(&item_buf, "{{\"ssh_host\":\"{s}\",\"bind_ip\":\"{s}\"}}", .{ ep.ssh_host, ep.bind_ip });
+        try list.appendSlice(allocator, item);
+    }
+    try list.appendSlice(allocator, "]}");
+    try sendJsonResponse(fd, 200, list.items);
 }
 
 fn sendStatusJson(allocator: std.mem.Allocator, fd: c_int) !void {
@@ -1015,8 +1045,33 @@ fn handleAsyncJobSubmit(allocator: std.mem.Allocator, fd: c_int, req: []const u8
         return error.OutOfMemory;
     };
 
-    _ = std.Thread.spawn(.{}, runAsyncJobWorker, .{ allocator, slot, url_owned, job_spec.concurrency, job_spec.duration_s, job_spec.max_p99_ms, job_spec.min_qps, job_spec.max_error_rate }) catch {
+    // 将 nodes 数组也复制到长生命周期堆（线程需要异步读取）
+    var nodes_owned: ?[][]const u8 = null;
+    if (job_spec.distributed and job_spec.nodes.len > 0) {
+        nodes_owned = allocator.alloc([]const u8, job_spec.nodes.len) catch null;
+        if (nodes_owned) |owned| {
+            var dup_ok = true;
+            for (job_spec.nodes, 0..) |n, idx| {
+                owned[idx] = allocator.dupe(u8, n) catch {
+                    // 释放已 dup 的
+                    for (0..idx) |k| allocator.free(owned[k]);
+                    dup_ok = false;
+                    break;
+                };
+            }
+            if (!dup_ok) {
+                allocator.free(owned);
+                nodes_owned = null;
+            }
+        }
+    }
+
+    _ = std.Thread.spawn(.{}, runAsyncJobWorker, .{ allocator, slot, url_owned, job_spec.concurrency, job_spec.duration_s, job_spec.max_p99_ms, job_spec.min_qps, job_spec.max_error_rate, job_spec.distributed, nodes_owned }) catch {
         allocator.free(url_owned);
+        if (nodes_owned) |owned| {
+            for (owned) |n| allocator.free(n);
+            allocator.free(owned);
+        }
         global_ui_state.lock.lock();
         global_ui_state.running = false;
         global_ui_state.jobs[slot].status = .FAILED;
@@ -1039,9 +1094,15 @@ fn handleAsyncJobSubmit(allocator: std.mem.Allocator, fd: c_int, req: []const u8
     try sendJsonResponse(fd, 201, resp_json);
 }
 
-fn runAsyncJobWorker(allocator: std.mem.Allocator, slot: usize, url: []const u8, conns: usize, dur: f64, max_p99: f64, min_qps: f64, max_err: f64) void {
+fn runAsyncJobWorker(allocator: std.mem.Allocator, slot: usize, url: []const u8, conns: usize, dur: f64, max_p99: f64, min_qps: f64, max_err: f64, distributed: bool, nodes: ?[][]const u8) void {
     // url 是 handleAsyncJobSubmit 为本线程专门 dupe 的堆拷贝，线程负责释放
     defer allocator.free(url);
+    // nodes 同理：如非空则由线程负责逐个释放后释放数组
+    defer if (nodes) |owned| {
+        for (owned) |n| allocator.free(n);
+        allocator.free(owned);
+    };
+
     var raw_cfg = prepareConfigForUrl(allocator, url, conns, dur) catch {
         global_ui_state.lock.lock();
         global_ui_state.running = false;
@@ -1051,7 +1112,32 @@ fn runAsyncJobWorker(allocator: std.mem.Allocator, slot: usize, url: []const u8,
     };
     defer raw_cfg.deinit(allocator);
 
-    const agg = runner.runEngine(allocator, raw_cfg, true) catch {
+    // 分布式模式：通过 SSH 远程发压机执行；非分布式：本地引擎直打
+    const agg = if (distributed) blk: {
+        var zl_cfg = config_mod.ZlbenchConfig.loadDefaultOrFile(allocator, null) catch {
+            global_ui_state.lock.lock();
+            global_ui_state.running = false;
+            global_ui_state.jobs[slot].status = .FAILED;
+            global_ui_state.lock.unlock();
+            return;
+        };
+        defer zl_cfg.deinit();
+
+        // 设置 CLI 级别的节点过滤
+        raw_cfg.distributed = true;
+        if (nodes) |owned| {
+            if (owned.len > 0) {
+                raw_cfg.selected_nodes = owned;
+            }
+        }
+        break :blk cluster.runDistributed(allocator, zl_cfg, raw_cfg, true) catch {
+            global_ui_state.lock.lock();
+            global_ui_state.running = false;
+            global_ui_state.jobs[slot].status = .FAILED;
+            global_ui_state.lock.unlock();
+            return;
+        };
+    } else runner.runEngine(allocator, raw_cfg, true) catch {
         global_ui_state.lock.lock();
         global_ui_state.running = false;
         global_ui_state.jobs[slot].status = .FAILED;
@@ -1098,6 +1184,8 @@ const ParsedJobSpec = struct {
     max_p99_ms: f64 = 25.0,
     min_qps: f64 = 100.0,
     max_error_rate: f64 = 0.5,
+    distributed: bool = false,
+    nodes: []const []const u8 = &.{}, // 选中的节点 ssh_host IP 列表
 };
 
 /// 从 HTTP body 提取 JSON 对象文本（容忍前后 header/换行），用于 std.json 解析
@@ -1150,6 +1238,31 @@ fn parseJobSpecFromHttp(allocator: std.mem.Allocator, req: []const u8) ParsedJob
     spec.max_p99_ms = jsonNum(obj, "max_p99_ms", spec.max_p99_ms);
     spec.min_qps = jsonNum(obj, "min_qps", spec.min_qps);
     spec.max_error_rate = jsonNum(obj, "max_error_rate", spec.max_error_rate);
+
+    // 解析 distributed 标志
+    if (obj.get("distributed")) |v| {
+        if (v == .bool) spec.distributed = v.bool;
+    }
+
+    // 解析 nodes 数组（节点 ssh_host IP 列表）
+    if (obj.get("nodes")) |v| {
+        if (v == .array) {
+            var node_list: std.ArrayListUnmanaged([]const u8) = .empty;
+            for (v.array.items) |item| {
+                if (item == .string and item.string.len > 0) {
+                    const dup = allocator.dupe(u8, item.string) catch continue;
+                    node_list.append(allocator, dup) catch {
+                        allocator.free(dup);
+                        break;
+                    };
+                }
+            }
+            if (node_list.items.len > 0) {
+                spec.nodes = node_list.toOwnedSlice(allocator) catch &.{};
+            }
+        }
+    }
+
     return spec;
 }
 

@@ -421,7 +421,7 @@ pub fn runDistributed(
     base_cli_cfg: cli.Config,
     quiet: bool,
 ) !metrics.AggregatedMetrics {
-    const endpoints = try zl_cfg.cluster.getEndpoints(allocator);
+    const endpoints = try zl_cfg.cluster.getEndpointsFiltered(allocator, base_cli_cfg.selected_nodes);
     defer allocator.free(endpoints);
 
     if (endpoints.len == 0) {

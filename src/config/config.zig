@@ -66,6 +66,27 @@ pub const ClusterConfig = struct {
 
         return list.toOwnedSlice(allocator);
     }
+
+    /// 获取过滤后的端点列表：当 selected_nodes 非空时，只返回 ssh_host 在列表中的端点。
+    /// selected_nodes 为 null 或空时返回全部端点（等同于 getEndpoints）。
+    pub fn getEndpointsFiltered(self: *const ClusterConfig, allocator: std.mem.Allocator, selected_nodes: ?[]const []const u8) ![]Endpoint {
+        const all = try self.getEndpoints(allocator);
+        if (selected_nodes == null or selected_nodes.?.len == 0) return all;
+        const filter = selected_nodes.?;
+
+        var filtered: std.ArrayListUnmanaged(Endpoint) = .empty;
+        errdefer filtered.deinit(allocator);
+        for (all) |ep| {
+            for (filter) |node_ip| {
+                if (std.mem.eql(u8, ep.ssh_host, node_ip)) {
+                    try filtered.append(allocator, ep);
+                    break;
+                }
+            }
+        }
+        allocator.free(all);
+        return filtered.toOwnedSlice(allocator);
+    }
 };
 
 pub const LadderConfig = struct {
