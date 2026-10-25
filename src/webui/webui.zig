@@ -169,6 +169,79 @@ fn loadApiToken() []const u8 {
     return std.mem.span(raw);
 }
 
+/// WebUI 静态资源目录路径（环境变量 ZLBENCH_WEBUI_DIR 可覆盖）。
+/// 优先从该目录读取 index.html 及其他静态文件；
+/// 读取失败时回退到编译时嵌入版本（static.INDEX_HTML）。
+/// 这样修改前端页面后无需重新编译，直接替换文件即可生效。
+const DEFAULT_WEBUI_DIR = "src/webui/assets";
+
+var g_webui_dir: []const u8 = DEFAULT_WEBUI_DIR;
+
+/// 尝试从文件系统读取 WebUI 页面 HTML。
+/// 查找顺序：
+///   1. 环境变量 ZLBENCH_WEBUI_DIR 指定的目录下的 index.html
+///   2. 默认目录 src/webui/assets/index.html
+///   3. 回退到编译时嵌入的 static.INDEX_HTML
+fn loadHtmlFromAssets(allocator: std.mem.Allocator) []const u8 {
+    // 首次调用时从环境变量加载自定义目录
+    if (std.mem.eql(u8, g_webui_dir, DEFAULT_WEBUI_DIR)) {
+        if (c.getenv("ZLBENCH_WEBUI_DIR")) |env_dir| {
+            const dir = std.mem.span(env_dir);
+            if (dir.len > 0) g_webui_dir = dir;
+        }
+    }
+
+    // 尝试读取 <g_webui_dir>/index.html
+    // Zig 0.16 文件 IO 需要显式 std.Io 实例
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var path_buf: [512]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "{s}/index.html", .{g_webui_dir}) catch return static.INDEX_HTML;
+    const buf = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(2_000_000)) catch return static.INDEX_HTML;
+    if (buf.len == 0) {
+        allocator.free(buf);
+        return static.INDEX_HTML;
+    }
+    return buf;
+}
+
+/// 尝试从文件系统读取静态资源文件（CSS/JS/图片等）。
+/// 路径映射：/assets/style.css → <g_webui_dir>/style.css
+/// 返回文件内容，找不到时返回 null。
+fn loadStaticAsset(allocator: std.mem.Allocator, url_path: []const u8) ?[]const u8 {
+    // 安全检查：防止路径穿越攻击
+    if (std.mem.indexOf(u8, url_path, "..") != null) return null;
+
+    // 去掉 /assets/ 前缀
+    const prefix = "/assets/";
+    if (!std.mem.startsWith(u8, url_path, prefix)) return null;
+    const rel_path = url_path[prefix.len..];
+    if (rel_path.len == 0) return null;
+
+    // Zig 0.16 文件 IO 需要显式 std.Io 实例
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var path_buf: [512]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ g_webui_dir, rel_path }) catch return null;
+    const buf = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(2_000_000)) catch return null;
+    if (buf.len == 0) {
+        allocator.free(buf);
+        return null;
+    }
+    return buf;
+}
+
+/// 根据文件扩展名返回 Content-Type
+fn contentTypeForPath(path: []const u8) []const u8 {
+    if (std.mem.endsWith(u8, path, ".html") or std.mem.endsWith(u8, path, ".htm")) return "text/html; charset=utf-8";
+    if (std.mem.endsWith(u8, path, ".css")) return "text/css; charset=utf-8";
+    if (std.mem.endsWith(u8, path, ".js")) return "application/javascript; charset=utf-8";
+    if (std.mem.endsWith(u8, path, ".json")) return "application/json; charset=utf-8";
+    if (std.mem.endsWith(u8, path, ".svg")) return "image/svg+xml";
+    if (std.mem.endsWith(u8, path, ".png")) return "image/png";
+    if (std.mem.endsWith(u8, path, ".jpg") or std.mem.endsWith(u8, path, ".jpeg")) return "image/jpeg";
+    if (std.mem.endsWith(u8, path, ".ico")) return "image/x-icon";
+    return "application/octet-stream";
+}
+
 /// 从 HTTP 请求中提取指定头部值（大小写不敏感）
 fn httpHeader(req: []const u8, name: []const u8) ?[]const u8 {
     const header_end = std.mem.indexOf(u8, req, "\r\n\r\n") orelse req.len;
@@ -196,6 +269,11 @@ fn authorized(req: []const u8) bool {
 
 pub fn startServer(allocator: std.mem.Allocator, host: []const u8, port: u16, zl_cfg: config_mod.ZlbenchConfig) !void {
     _ = zl_cfg;
+    // 初始化 WebUI 静态资源目录（环境变量 ZLBENCH_WEBUI_DIR 可覆盖默认路径）
+    if (c.getenv("ZLBENCH_WEBUI_DIR")) |env_dir| {
+        const dir = std.mem.span(env_dir);
+        if (dir.len > 0) g_webui_dir = dir;
+    }
     const sock_fd = c.socket(c.AF_INET6, c.SOCK_STREAM, 0);
     if (sock_fd < 0) return error.SocketCreationFailed;
     defer _ = c.close(sock_fd);
@@ -259,6 +337,7 @@ pub fn startServer(allocator: std.mem.Allocator, host: []const u8, port: u16, zl
     std.debug.print("WebUI Dashboard:    http://{s}:{d}/\n", .{ banner_host, port });
     std.debug.print("CI/CD REST API:     POST http://{s}:{d}/api/v1/benchmark (Blocking CI)\n", .{ banner_host, port });
     std.debug.print("Job Queue API:      POST http://{s}:{d}/api/v1/jobs, GET /api/v1/jobs\n", .{ banner_host, port });
+    std.debug.print("Static Assets:      {s}/ (hot-reload, no recompile needed)\n", .{g_webui_dir});
     std.debug.print("Status:             Online & Listening for CI/CD invocations\n", .{});
     g_api_token = loadApiToken();
     if (g_api_token.len == 0) {
@@ -319,7 +398,19 @@ fn handleClient(allocator: std.mem.Allocator, fd: c_int) !void {
     if (std.mem.eql(u8, method, "GET") or std.mem.eql(u8, method, "HEAD")) {
         const is_head = std.mem.eql(u8, method, "HEAD");
         if (std.mem.eql(u8, raw_path, "/") or std.mem.eql(u8, raw_path, "/index.html")) {
-            try sendHtmlResponse(fd, static.INDEX_HTML, is_head);
+            // 优先从文件系统读取 HTML（支持热更新），失败时回退到嵌入版本
+            const html = loadHtmlFromAssets(allocator);
+            defer if (html.ptr != static.INDEX_HTML.ptr) allocator.free(html);
+            try sendHtmlResponse(fd, html, is_head);
+            return;
+        } else if (std.mem.startsWith(u8, raw_path, "/assets/")) {
+            // 静态资源文件服务（CSS/JS/图片等），支持热更新
+            if (loadStaticAsset(allocator, raw_path)) |asset| {
+                defer allocator.free(asset);
+                try sendStaticFileResponse(fd, asset, contentTypeForPath(raw_path), is_head);
+            } else {
+                try sendNotFound(fd);
+            }
             return;
         } else if (std.mem.startsWith(u8, raw_path, "/api/status")) {
             try sendStatusJson(allocator, fd);
@@ -379,6 +470,16 @@ fn handleClient(allocator: std.mem.Allocator, fd: c_int) !void {
 fn sendHtmlResponse(fd: c_int, content: []const u8, is_head: bool) !void {
     var header_buf: [256]u8 = undefined;
     const header = try std.fmt.bufPrint(&header_buf, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{content.len});
+    _ = c.send(fd, header.ptr, header.len, 0);
+    if (!is_head) {
+        _ = c.send(fd, content.ptr, content.len, 0);
+    }
+}
+
+/// 发送静态文件响应（支持任意 Content-Type，用于 CSS/JS/图片等）
+fn sendStaticFileResponse(fd: c_int, content: []const u8, content_type: []const u8, is_head: bool) !void {
+    var header_buf: [256]u8 = undefined;
+    const header = try std.fmt.bufPrint(&header_buf, "HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\nCache-Control: no-cache\r\n\r\n", .{ content_type, content.len });
     _ = c.send(fd, header.ptr, header.len, 0);
     if (!is_head) {
         _ = c.send(fd, content.ptr, content.len, 0);
