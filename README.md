@@ -2,7 +2,7 @@
 
 `zlbench` 是纯 **Zig 0.16** 原生开发的高性能商业级全协议压测与容量质量门禁引擎。**彻底剔除所有外部 Python 与 Shell 脚本依赖**，以单个独立编译、零依赖的高性能二进制，提供对标 `wrk`（HTTP/1.1）与 `h2load`（HTTP/2）的极速压测能力，并内建分布式集群调度、自适应闭环拐点探测、现代可视化大屏与面向外部项目 CI/CD 流程的自动化门禁 REST API。
 
-> **口径说明**：`zlbench` **运行时二进制零外部脚本依赖**；仓库另在 `scripts/` 下提供纯测试用途的 CI 门禁（`test_cli_gate.py`、`test_integration.sh`、`test_h1_keepalive_close.sh`）与一个 HTTP/3 第三方互操作冒烟（`h3_interop_smoke.sh` + `h3_aioquic_server.py`，需 Python 依赖、不入门禁），以及 `ci/` 下的跨项目流水线集成模板，这些**不参与产品运行时**。
+> **口径说明**：`zlbench` **运行时二进制零外部脚本依赖**；仓库另在 `scripts/` 下提供纯测试用途的 CI 门禁（`test_cli_gate.py`、`test_integration.sh`、`test_h1_keepalive_close.sh`、`test_controlplane_security.sh`、`test_release_smoke.sh`）与一个 HTTP/3 第三方互操作冒烟（`h3_interop_smoke.sh` + `h3_aioquic_server.py`，需 Python 依赖、不入门禁），以及 `ci/` 下的跨项目流水线集成模板，这些**不参与产品运行时**。
 
 ---
 
@@ -20,6 +20,7 @@ zlbench/
 ├── src/                               # 纯 Zig 原生平台代码库 (零外部脚本/零 Python)
 │   ├── main.zig                       # 命令行主入口
 │   ├── cli.zig                        # 统一参数解析与所有场景子命令分发
+│   ├── signals.zig                    # SIGINT/SIGTERM 原子置位，场景循环在 tick 点收尾出部分报表
 │   ├── config/                        # 纯 Zig TOML 解析与配置校验
 │   │   └── toml.zig
 │   ├── engine/                        # 纯 Zig 原生零拷贝/事件驱动多协议引擎
@@ -35,7 +36,8 @@ zlbench/
 │   │   ├── protobuf.zig               # 纯 Zig Protobuf 编解码与 gRPC 帧序列化
 │   │   ├── hpack.zig                  # HTTP/2 HPACK 动态表与霍夫曼编解码
 │   │   ├── qpack.zig                  # HTTP/3 QPACK 静态/动态指令解析
-│   │   └── quic_client_tls.zig        # QUIC 客户端 TLS 1.3 握手
+│   │   ├── quic_client_tls.zig        # QUIC 客户端 TLS 1.3 握手
+│   │   └── http_request.zig           # 控制面请求读取：分片收齐 + 上限显式 413
 │   ├── scenarios/                     # 纯 Zig 原生全场景编排
 │   │   ├── template.zig               # 动态模板变量生成 (UUID v4, 时间戳, 计数器)
 │   │   ├── transaction.zig            # 会话级多步上下文事务解析器与串联模拟 (Roadmap 原型)
@@ -47,9 +49,10 @@ zlbench/
 │   │   ├── capacity.zig               # C10k~C100k+ 连接容量分级验证
 │   │   └── chaos.zig                  # RST 暴毙与空闲突发混沌注入
 │   ├── agent/                         # 超大规模 Enterprise Daemon Agent (v1.0.0)
-│   │   └── agent.zig                  # 常驻轻量 Agent (监听 9091，提供高效 RPC 控制面)
+│   │   └── agent.zig                  # 常驻轻量 Agent (监听 9091，提供高效 RPC 控制面；多任务槽并发可配)
 │   ├── orchestrator/                  # 纯 Zig 跨节点集群协同
 │   │   ├── cluster.zig                # 节点发现、SSH 自动部署、6-IP 分布式发流
+│   │   ├── remote_exec.zig            # ssh/scp 引号唯一来源与远端失败诊断（stderr/exit 码回传）
 │   │   └── agent_cluster.zig          # 500+ 发压机 T0 纳秒屏障广播调度与指标流式聚合
 │   ├── doctor/                        # 纯 Zig 环境与硬件诊断
 │   │   └── doctor.zig                 # NUMA、大页、NIC 队列与系统调优自动化检查
@@ -68,15 +71,23 @@ zlbench/
 │   │   └── saturation.zig             # 客户端饱和判定（CPU 连续超阈/drop/重传/fd 上限）
 │   ├── security/                      # 控制面安全护栏
 │   │   └── guard.zig                  # 回环默认判定、常量时间令牌比较、目标白名单与元数据地址拦截
-│   └── webui/                         # 纯 Zig 嵌入式 Web 控制台与 CI/CD API
-│       ├── webui.zig                  # POSIX 非阻塞 HTTP 服务器与 REST API
+│   └── webui/                         # 纯 Zig 嵌入式 Web 控制台与 CI/CD API（按层拆分，依赖只能自下而上）
+│       ├── webui.zig                  # façade：只持有 startServer（监听/accept/线程派发）
+│       ├── routes.zig                 # HTTP 路由与端点（REST API、导出、阻塞式压测、WS）
+│       ├── jobs.zig                   # 任务状态机：内存面板 + 落盘恢复 + 请求体解析
+│       ├── http_util.zig              # 收分片/鉴权/响应封装/静态资源装载
+│       ├── futex.zig                  # 跨线程 futex 互斥量（最底层，无向上依赖）
+│       ├── job_store.zig              # 任务队列落盘（append-only 事件流 + 按 job_id 归并回放）
 │       └── static.zig                 # 嵌入式暗黑玻璃拟态 SPA
 │
 ├── scripts/                           # 纯测试用途 CI 门禁（不参与产品运行时）
 │   ├── test_cli_gate.py               # CLI/JSON 正确性 fail-closed 门禁（本地回环 fixture）
 │   ├── test_integration.sh            # HTTP/2 端到端硬性门禁 (nginx TLS)；HTTP/3 实验性、不纳入门禁
 │   ├── test_h1_keepalive_close.sh     # HTTP/1.1 服务端收链回归（nginx keepalive_requests 多档，拦 Connection: close 不识别复发）
-│   ├── test_controlplane_security.sh  # 控制面安全门禁（回环默认/令牌 401/元数据与白名单 400）
+│   ├── test_release_smoke.sh          # Release 冒烟门禁（ReleaseFast 独立 prefix + CLI/JSON 复跑，不覆盖 Debug 产物）
+│   ├── test_controlplane_security.sh  # 控制面安全门禁（绑定/令牌/目标/systemd/任务落盘/webui 分层护栏）
+│   ├── install_zlbench_units.sh       # 安装 zlbench-ui/zlbench-agent 的 systemd 单元（env 0600 fail-closed）
+│   ├── systemd/                       # zlbench-{ui,agent}.service 单元与 *.env.example 参数模板
 │   ├── h3_interop_smoke.sh            # H3 跟第三方服务端（aioquic）的互操作冒烟（非门禁）
 │   └── h3_aioquic_server.py           # 上述冒烟用的 aioquic HTTP/3 服务端（逐条打印解出的请求头）
 │
@@ -134,6 +145,10 @@ zig build test --summary all
 
 # 2. 分布式 6-IP 协同发压 (6000 并发)
 ./zlbench run -D -c 6000 http://192.168.2.148:8080/
+#    加 --json 时，除聚合字段外还输出 "nodes" 数组：每个 endpoint 一行
+#    {host, bind_ip, conns, success, qps, p99_ms, requests_sent/completed/failed,
+#     status_2xx, errors_connect/timeout/read_write, error_msg}，
+#    各节点计数之和与聚合值守恒，供 CI 定位劣化节点（单机 run --json 不含该字段）。
 
 # 3. 自动化并发阶梯扫描与 SLA 门禁 (5k, 10k, 20k)
 #    每档默认 repeat=3，输出 mean ± 95%CI，相邻档 CI 重叠时判定为噪声平台（不谎报拐点）
@@ -226,6 +241,36 @@ performance-gate:
 
 ---
 
+## 长驻部署（systemd）
+
+发压机上的 agent 与控制机上的 ui 属于长驻进程，交给 systemd 管生命周期，日志统一交接给 journald：
+
+```bash
+# 控制机（网关 + 控制台）与发压机（只装 agent）分别按需安装
+sudo bash scripts/install_zlbench_units.sh --component both        # 控制机
+sudo bash scripts/install_zlbench_units.sh --component agent --no-start   # 发压机
+```
+
+- **参数只能落在 env 文件**：`/etc/zlbench/zlbench-{ui,agent}.env`（安装器从 `scripts/systemd/*.env.example`
+  生成，权限强制 0600；已存在但权限过宽时安装**直接失败退出**，因为里面会有 token）。
+  单元里 `Environment=` 给默认值、`EnvironmentFile=` 紧随其后用于覆盖，`ExecStart` 上**不出现任何密钥**
+  （命令行会被 `ps` / `systemctl show` 读到）。
+- **默认回环**：单元默认 `127.0.0.1`。要跨机互联必须显式改 `ZLBENCH_AGENT_HOST` **并**配
+  `ZLBENCH_API_TOKEN`，否则进程自身 fail-closed 起不来 —— 这条策略只在代码里实现一次，单元不复制它。
+- **状态可持久**：`StateDirectory` + `WorkingDirectory=/var/lib/zlbench-{ui,agent}`，报表与
+  任务历史（`ZLBENCH_JOB_STORE`）落在状态目录，重启不丢；单元带 `ProtectSystem=full`/`PrivateTmp`/
+  `NoNewPrivileges`，实测在此硬化环境内 agent 仍能正常派生 engine 子进程出指标。
+- **停机语义**：`KillSignal=SIGTERM` + `TimeoutStopSec=30`。agent 收到信号后不是立刻退，而是给每个
+  在跑任务槽打停止标记并有界排空（≤5s），线程在 tick 点落终态、输出部分报表；日志会写明
+  `已通知 N 个在跑任务收尾（未排空 M 个）`，M>0 就是真丢了数据，别当成正常退出。
+- **看日志 / 排障**：`journalctl -u zlbench-agent -f`、`systemctl status zlbench-agent`；
+  改参数用 `systemctl edit` 生成 drop-in 或编辑 env 文件后 `systemctl restart`。
+- **二进制位置**：单元写死 `/usr/local/bin/zlbench`（与 `cluster deploy` 下发的实体文件一致）。
+  用 `ProtectHome=true` 的服务去跑一个指回 `/root` 的软链接会被判 `203/EXEC`，安装器因此优先复用
+  已存在的 `/usr/local/bin/zlbench`，只在缺失时才从 `--bin` 拷贝。
+
+---
+
 ## 安全姿态与已知限制
 
 诚实标注当前实现边界，避免能力被误读：
@@ -238,6 +283,11 @@ performance-gate:
   `127.0.0.1`**。显式 `--host` 绑定非回环地址却未设置 `ZLBENCH_API_TOKEN` 时，**启动即拒绝
   （退出码 2）** 并打印补偿动作 —— 把一台能对外发压的机器裸露给整个网络，代价远高于一次启动失败。
   `--host` 同时作用于 ui 与 agent。
+- **Agent 并发任务数可配**：`zlbench agent --max-tasks <N>`（或 `ZLBENCH_AGENT_MAX_TASKS`，默认 1，上限 16）
+  允许单个 agent 进程同时承载 N 个压测任务，每个任务占一个独立任务槽，互不覆盖指标。
+  额度用满时 `task/dispatch` 返回 **429**（带 `busy_tasks`/`max_tasks`，不排队、不假装接受）。
+  派发响应带 `task_id`，`task/status?task=<id>` 与 `task/stop?task=<id>` 可精确寻址；
+  **不带 id 的 status 仍读"最近一次分配的槽"**，旧编排侧契约不变（`max_tasks=1` 时与单槽实现完全等价）。
 - **CI/CD REST API 鉴权**：设置 `ZLBENCH_API_TOKEN` 后，所有写操作端点要求
   `Authorization: Bearer <token>`（或 `X-API-Token`），比较为**常量时间**（`security/guard.zig::tokenEquals`），
   避免逐字节爆破的时序侧信道；未配置令牌时仅回环可达。
@@ -245,7 +295,7 @@ performance-gate:
   `10.*` 前缀通配、`*`）收敛可派发目标；无论白名单如何配置，**云元数据与链路本地地址
   （`169.254.0.0/16`、`fe80::/10`、`metadata.google.internal` 等）永远拒绝**。UI 与 Agent 的
   派发路径都过同一道校验，拒绝原因原样回传（`target rejected: ...`），CI 日志可直接定位配置错误。
-  该门禁由 `scripts/test_controlplane_security.sh` 覆盖（14 项断言，fail-closed）。
+  该门禁由 `scripts/test_controlplane_security.sh` 覆盖（fail-closed；断言清单以脚本输出为准，不在文档里写死条数）。
 - **分布式编排命令注入防护**：`cluster` _ssh/scp_ 下发前对目标 URL 做白名单校验
   (`isSafeUrlForShell`)，拒绝含 shell 元字符的输入，fail-closed 阻断注入。
 - **IPv6 双栈**：全引擎（H1/H2/H3/WebSocket/gRPC + capacity/chaos）已统一

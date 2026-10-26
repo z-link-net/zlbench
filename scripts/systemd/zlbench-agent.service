@@ -1,0 +1,31 @@
+[Unit]
+Description=ZLBench distributed benchmark agent (data-plane runner)
+Documentation=https://github.com/z-link-net/zlbench
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=zlbench
+Group=zlbench
+# 报表/任务历史都落在 WorkingDirectory：StateDirectory 保证它可写且重启不丢
+WorkingDirectory=/var/lib/zlbench-agent
+StateDirectory=zlbench-agent
+# 绑定与 token 一律来自 env 文件，绝不写在 ExecStart 上（ps / systemctl show 可读）
+Environment=ZLBENCH_AGENT_HOST=127.0.0.1
+Environment=ZLBENCH_AGENT_PORT=9091
+EnvironmentFile=-/etc/zlbench/zlbench-agent.env
+ExecStart=/usr/local/bin/zlbench agent --host ${ZLBENCH_AGENT_HOST} --port ${ZLBENCH_AGENT_PORT}
+# SIGTERM 走进程内的优雅收尾：先置位停止标记，给在跑任务一个排空窗口再退出
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65535
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

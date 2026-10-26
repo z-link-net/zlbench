@@ -92,7 +92,7 @@ pub fn runAdaptive(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli
         step_cfg.duration_s = step_duration_s;
 
         const agg = if (base_cli_cfg.distributed)
-            try cluster.runDistributed(allocator, zl_cfg, step_cfg, true)
+            try cluster.runDistributed(allocator, zl_cfg, step_cfg, true, false)
         else
             try runner.runEngine(allocator, step_cfg, true);
 

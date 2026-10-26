@@ -223,6 +223,9 @@ pub const Config = struct {
     cooldown_s: ?f64 = null,
     interval_s: ?f64 = null,
     sub_args: []const []const u8 = &.{},
+    // cluster/init/baseline 分支里 sub_args 是过滤 -C 后新分配的切片；
+    // version 分支里它是指向 argv 的借用。所有权必须区分，否则 deinit 会 free 非法内存或漏放。
+    owned_sub_args: ?[]const []const u8 = null,
 
     // 分布式编排标记
     distributed: bool = false,
@@ -266,6 +269,9 @@ pub const Config = struct {
     agent_port: u16 = 9091,
     /// b5f: 同 ui —— 默认回环，跨机调度需显式 --host 0.0.0.0 + 令牌。
     agent_bind_ip: []const u8 = "127.0.0.1",
+    /// 评审 P2-10：单个 agent 进程可同时承载的任务数（默认 1 = 旧语义）。
+    /// 也可用 ZLBENCH_AGENT_MAX_TASKS 给，CLI 显式值优先。
+    agent_max_tasks: usize = 1,
 
     // 追踪显式命令行覆盖标记
     duration_explicit: bool = false,
@@ -281,6 +287,10 @@ pub const Config = struct {
             allocator.free(g);
             self.owned_gradients = null;
             self.gradients = null;
+        }
+        if (self.owned_sub_args) |a| {
+            allocator.free(a);
+            self.owned_sub_args = null;
         }
         if (self.raw_url_owned) |u| {
             allocator.free(u);
@@ -316,6 +326,8 @@ pub const Config = struct {
 
         // 快捷命令分支
         if (config.subcommand == .version) {
+            // 保留子参数：version --json 供分发前构建一致性门远端探测用
+            config.sub_args = args[start_idx..];
             return config;
         }
         if (config.subcommand == .help) {
@@ -342,15 +354,23 @@ pub const Config = struct {
             return config;
         }
         if (config.subcommand == .init or config.subcommand == .baseline or config.subcommand == .cluster) {
-            config.sub_args = if (args.len > 2) args[2..] else &.{};
-            // 检查是否有 --config / -C 传给 baseline, init 或 cluster
+            // -C/--config 由 parseArgs 自己消费，必须从子参数里摘干净：
+            // 实测 `zlbench cluster deploy -C zlbench.toml` 会把 "-C" 当成 sub_args[1]，
+            // 也就是"要分发的本地二进制路径"，于是 sha256 算不出、scp 收到路径 "-C" 报 usage，
+            // 一个纯粹的本机参数误用被伪装成远端/网络故障。其余 token（-o/-f/子命令位置参数）
+            // 原样保留，交给各子命令自己解释。
+            var rest = std.ArrayListUnmanaged([]const u8).empty;
             var j = start_idx;
             while (j < args.len) : (j += 1) {
                 if (std.mem.eql(u8, args[j], "-C") or std.mem.eql(u8, args[j], "--config")) {
                     j += 1;
                     if (j < args.len) config.config_file = args[j];
+                    continue;
                 }
+                rest.append(allocator, args[j]) catch return error.OutOfMemory;
             }
+            config.sub_args = try rest.toOwnedSlice(allocator);
+            config.owned_sub_args = config.sub_args;
             return config;
         }
 
@@ -616,6 +636,12 @@ pub const Config = struct {
                 if (i >= args.len) return error.MissingArgumentValue;
                 config.ui_bind_ip = args[i];
                 config.agent_bind_ip = args[i];
+            } else if (std.mem.eql(u8, arg, "--max-tasks")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                const n = try std.fmt.parseInt(usize, args[i], 10);
+                if (n == 0) return error.InvalidArgument;
+                config.agent_max_tasks = n;
             } else if (config.subcommand == .report and config.report_input_json == null and !std.mem.startsWith(u8, arg, "-")) {
                 config.report_input_json = arg;
             } else if (raw_url == null and !std.mem.startsWith(u8, arg, "-")) {
@@ -806,6 +832,7 @@ pub const Config = struct {
             \\      --timeout <time>      Per-connection inactivity timeout (default: 10s)
             \\  -b, --bind <ip>            Source IPv4 address to bind (for multi-IP routing)
             \\      --host <ip>            Control-plane bind address for ui/agent (default: 127.0.0.1; external binds require ZLBENCH_API_TOKEN)
+            \\      --max-tasks <int>  [agent] concurrent benchmark tasks per agent process (default: 1, max: 16; env ZLBENCH_AGENT_MAX_TASKS)
             \\      --cpu-offset <int>     Starting CPU core ID for worker affinity (default: 0)
             \\  -H, --header <string>      Custom header (e.g. "Authorization: Bearer ...")
             \\  -X, --method <METHOD>      HTTP method, e.g. GET, POST, PUT (default: GET)
@@ -917,7 +944,7 @@ pub const Config = struct {
             \\zlbench cluster - Multi-Node Distributed Cluster Orchestrator
             \\
             \\Usage:
-            \\  zlbench cluster status                   Check cluster nodes health, RTT, version & VIPs
+            \\  zlbench cluster status                   Check cluster nodes health, SSH probe latency (not network RTT), version & VIPs
             \\  zlbench cluster deploy [bin_path]        Deploy local zlbench binary to remote nodes via SCP
             \\  zlbench cluster info                     Display cluster topology and configured endpoints
             \\
@@ -1060,6 +1087,7 @@ pub const Config = struct {
             \\Options:
             \\      --port <int>             Agent RPC listen port (default: 9091)
             \\      --host <ip>              Agent RPC listen host (default: 127.0.0.1; external binds require ZLBENCH_API_TOKEN)
+            \\      --max-tasks <int>        Concurrent benchmark tasks this agent accepts (default: 1, max: 16; env ZLBENCH_AGENT_MAX_TASKS; over the limit dispatch gets HTTP 429)
             \\  -h, --help                   Show this help message
             \\
         ;
@@ -1157,6 +1185,19 @@ test "Config subcommand init and version" {
     defer cfg_init.deinit(std.testing.allocator);
     try std.testing.expectEqual(Subcommand.init, cfg_init.subcommand);
     try std.testing.expectEqual(@as(usize, 2), cfg_init.sub_args.len);
+    // cluster deploy 的可选位置参数是"本地二进制路径"，-C 绝不能混进去（评审实测踩到的坑）
+    var cfg_dep = try Config.parseArgs(std.testing.allocator, &.{ "zlbench", "cluster", "deploy", "-C", "my.toml" });
+    defer cfg_dep.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("my.toml", cfg_dep.config_file.?);
+    try std.testing.expectEqual(@as(usize, 1), cfg_dep.sub_args.len);
+    try std.testing.expectEqualStrings("deploy", cfg_dep.sub_args[0]);
+    // -o/-f 这类子命令自有参数必须原样留着（init 依赖它们）
+    var cfg_init2 = try Config.parseArgs(std.testing.allocator, &.{ "zlbench", "init", "-o", "x.toml", "-f", "-C", "y.toml" });
+    defer cfg_init2.deinit(std.testing.allocator);
+    // 只剩 "-o x.toml -f" 三个 token：-C 与它的值都被 parseArgs 摘走了
+    try std.testing.expectEqual(@as(usize, 3), cfg_init2.sub_args.len);
+    try std.testing.expectEqualStrings("-o", cfg_init2.sub_args[0]);
+    try std.testing.expectEqualStrings("y.toml", cfg_init2.config_file.?);
 
     const args_ver = [_][]const u8{ "zlbench", "version" };
     var cfg_ver = try Config.parseArgs(std.testing.allocator, &args_ver);

@@ -1,4 +1,5 @@
 const std = @import("std");
+const signals = @import("../signals.zig");
 pub const cli = @import("../cli.zig");
 pub const metrics = @import("../stats/metrics.zig");
 pub const runner = @import("runner.zig");
@@ -216,6 +217,11 @@ pub fn runLadder(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli_c
             });
         }
 
+        if (signals.requested()) {
+            std.debug.print("!!! 收到终止信号：ladder 提前结束（已完成 {d}/{d} 级，以下报表为部分阶梯）\n", .{ idx, gradients.len });
+            break;
+        }
+
         var step_cfg = base_cli_cfg;
         step_cfg.connections = conns;
         step_cfg.duration_s = duration_s;
@@ -233,7 +239,7 @@ pub fn runLadder(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli_c
             }
 
             const agg = if (base_cli_cfg.distributed)
-                try cluster.runDistributed(allocator, zl_cfg, step_cfg, true)
+                try cluster.runDistributed(allocator, zl_cfg, step_cfg, true, false)
             else
                 try runner.runEngine(allocator, step_cfg, true);
 

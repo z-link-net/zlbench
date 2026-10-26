@@ -26,7 +26,7 @@ pub fn checkResponseComplete(self: *Http1Conn, m: *metrics.WorkerMetrics) !bool 
                 const data = self.recv_buf[0..self.recv_len];
                 const idx = std.mem.indexOf(u8, data, "\r\n\r\n") orelse return false;
                 // 解析状态码与分帧相关头部
-                parseStatusAndHeaders(self, data[0..idx]);
+                try parseStatusAndHeaders(self, data[0..idx]);
                 // 丢弃已处理的 header（含末尾 \r\n\r\n），buffer 起始变为 body
                 const header_total = idx + 4;
                 const leftover = self.recv_len - header_total;
@@ -81,7 +81,7 @@ pub fn checkResponseComplete(self: *Http1Conn, m: *metrics.WorkerMetrics) !bool 
 }
 
 /// 从响应头解析状态码，并据此设定 body 分帧模式
-pub fn parseStatusAndHeaders(self: *Http1Conn, headers: []const u8) void {
+pub fn parseStatusAndHeaders(self: *Http1Conn, headers: []const u8) !void {
     self.interim_1xx = false;
     self.no_body = false;
     if (headers.len >= 12 and std.mem.startsWith(u8, headers, "HTTP/1.") and headers[8] == ' ' and isAsciiDecimal(headers[9..12])) {
@@ -100,7 +100,8 @@ pub fn parseStatusAndHeaders(self: *Http1Conn, headers: []const u8) void {
     // Connection 头决定本条最终响应后服务端是否收链。必须放在各 early-return 之前，
     // 否则 chunked / Content-Length / 204 等常见分支会提前返回，永远读不到这个判定。
     // 缺失即 keep-alive（HTTP/1.1 默认），所以显式复位，不让上一条的宣告残留到本条。
-    self.server_requested_close = if (findHeaderValue(headers, "connection")) |conn|
+    var val_buf: [512]u8 = undefined;
+    self.server_requested_close = if (headerValue(&val_buf, headers, "connection")) |conn|
         containsIgnoreCase(conn, "close")
     else
         false;
@@ -112,23 +113,140 @@ pub fn parseStatusAndHeaders(self: *Http1Conn, headers: []const u8) void {
         return;
     }
 
-    // Transfer-Encoding: chunked 优先于 Content-Length
-    if (findHeaderValue(headers, "transfer-encoding")) |te| {
-        if (containsIgnoreCase(te, "chunked")) {
-            self.body_mode = .chunked;
-            self.chunk_state = .size;
-            return;
+    // Transfer-Encoding: chunked 优先于 Content-Length。
+    // 不能只用"值里是否出现 chunked 子串"来判定：`chunked, gzip` 里 chunked 不是
+    // 最后一个编码，按 RFC 9112 §6.3 必须拒绝——否则 body 边界会被后面的编码吃掉，
+    // 正是请求/响应走私最常见的错位形态。
+    if (headerValue(&val_buf, headers, "transfer-encoding")) |te| {
+        switch (classifyTransferEncoding(te)) {
+            .chunked_final => {
+                self.body_mode = .chunked;
+                self.chunk_state = .size;
+                return;
+            },
+            .chunked_not_final => return error.InvalidTransferEncoding,
+            .no_chunked => {}, // 只有 identity 之类：继续走 Content-Length 判定
         }
     }
-    if (findHeaderValue(headers, "content-length")) |cl_val| {
-        if (isAsciiDecimal(cl_val)) if (std.fmt.parseInt(usize, cl_val, 10)) |cl| {
+    if (headerValue(&val_buf, headers, "content-length")) |cl_val| {
+        if (parseContentLength(cl_val)) |cl| {
             self.body_mode = .fixed;
             self.body_remaining = cl;
             return;
-        } else |_| {};
+        }
     }
     // 无 CL 也非 chunked：按连接关闭分帧（HTTP/1.0 语义或 keep-alive 异常）
     self.body_mode = .until_close;
+}
+
+/// chunk size 行：`[ OWS ] 1*HEXDIG [ OWS ";" chunk-ext ] [ OWS ]`。
+/// 不能按 ';' 切段取值——扩展值允许是带引号的字符串（`;foo="a;b"`），里面就含 ';'。
+/// 因此只认开头的十六进制串，其后要么到行尾、要么由 ';' 引导扩展，其余一律判畸形。
+pub fn chunkSizeFromLine(line: []const u8) ?usize {
+    var i: usize = 0;
+    while (i < line.len and std.ascii.isWhitespace(line[i])) i += 1;
+    const start = i;
+    while (i < line.len and std.ascii.isHex(line[i])) i += 1;
+    if (i == start) return null; // 没有 hex 数字（空行/纯扩展）
+    var j = i;
+    while (j < line.len and std.ascii.isWhitespace(line[j])) j += 1;
+    if (j < line.len and line[j] != ';') return null; // `5z` 这类尾随垃圾
+    return std.fmt.parseInt(usize, line[start..i], 16) catch null; // 溢出也按畸形处理
+}
+
+/// Transfer-Encoding 取值（合并后的逗号列表）与 chunked 的分帧关系
+pub const TeFraming = enum {
+    no_chunked, // 未出现 chunked（identity 等）
+    chunked_final, // chunked 恰好一次且位于列表末尾
+    chunked_not_final, // chunked 不在末尾或重复出现：畸形，必须拒绝
+};
+
+pub fn classifyTransferEncoding(te: []const u8) TeFraming {
+    var it = std.mem.splitScalar(u8, te, ',');
+    var last: []const u8 = "";
+    var seen: usize = 0;
+    while (it.next()) |raw| {
+        const v = std.mem.trim(u8, raw, " \t");
+        if (v.len == 0) continue;
+        if (std.ascii.eqlIgnoreCase(v, "chunked")) seen += 1;
+        last = v;
+    }
+    if (seen == 0) return .no_chunked;
+    if (seen > 1) return .chunked_not_final;
+    return if (std.ascii.eqlIgnoreCase(last, "chunked")) .chunked_final else .chunked_not_final;
+}
+
+/// Content-Length 取值：同一头域重复出现允许，但所有值必须一致
+/// （合并形态 "5, 5" 是 RFC 9112 §6.1 认可的写法）。不一致就是分帧歧义，
+/// 返回 null 交由 until_close 兜底，绝不能挑一个值继续解析。
+pub fn parseContentLength(cl: []const u8) ?usize {
+    var it = std.mem.splitScalar(u8, cl, ',');
+    var acc: ?usize = null;
+    while (it.next()) |raw| {
+        const v = std.mem.trim(u8, raw, " \t");
+        if (v.len == 0) continue;
+        if (!isAsciiDecimal(v)) return null;
+        const n = std.fmt.parseInt(usize, v, 10) catch return null;
+        if (acc) |a| {
+            if (a != n) return null;
+        } else acc = n;
+    }
+    return acc;
+}
+
+/// 把 `piece` 追加到已累积的头域值后面；sep==0 表示首段不加分隔符。
+/// 缓冲装不下返回 false（调用方据此判定"取不到值"，绝不做半截取值）。
+fn appendHeaderValue(buf: []u8, len: *usize, piece: []const u8, sep: u8) bool {
+    if (piece.len == 0) return true;
+    const gap: usize = if (len.* > 0 and sep != 0) 1 else 0;
+    if (len.* + gap + piece.len > buf.len) return false;
+    if (gap == 1) {
+        buf[len.*] = sep;
+        len.* += 1;
+    }
+    @memcpy(buf[len.* .. len.* + piece.len], piece);
+    len.* += piece.len;
+    return true;
+}
+
+/// 取头域值：①合并同一头域的重复出现（逗号连接，RFC 9112 §3.2.2）；
+/// ②展开 obs-fold 折行（把 CRLF+连续空白替换成单个 SP，RFC 9112 §5.2）。
+/// 旧实现只看"第一条同名头的首个物理行"，于是
+/// `Transfer-Encoding:\r\n chunked`、`Content-Length:\r\n 12` 这类合法折行
+/// 会被当成缺失而退化成 until_close，压测端表现为无谓超时。
+/// buf 装不下返回 null——半截的 Content-Length/Transfer-Encoding 会直接错帧。
+pub fn headerValue(buf: []u8, headers: []const u8, name: []const u8) ?[]const u8 {
+    // 跳过状态行
+    const nl = std.mem.indexOfScalar(u8, headers, '\n') orelse return null;
+    var rest = headers[nl + 1 ..];
+
+    var len: usize = 0;
+    var found = false;
+    var eat_folds = false; // 上一条命中的头域是否还允许吃折行续写
+
+    while (rest.len > 0) {
+        const eol = std.mem.indexOf(u8, rest, "\r\n") orelse rest.len;
+        const line = rest[0..eol];
+        rest = if (eol == rest.len) rest[eol..] else rest[eol + 2 ..];
+
+        const is_fold = line.len > 0 and (line[0] == ' ' or line[0] == '\t');
+        if (is_fold) {
+            if (!eat_folds) continue; // 属于别的头域，忽略
+            if (!appendHeaderValue(buf, &len, std.mem.trim(u8, line, " \t"), ' ')) return null;
+            continue;
+        }
+
+        if (line.len >= name.len + 1 and std.ascii.eqlIgnoreCase(line[0..name.len], name) and line[name.len] == ':') {
+            const sep: u8 = if (found) ',' else 0;
+            if (!appendHeaderValue(buf, &len, std.mem.trim(u8, line[name.len + 1 ..], " \t"), sep)) return null;
+            found = true;
+            eat_folds = true;
+        } else {
+            eat_folds = false; // 别的头域开始
+        }
+    }
+    if (!found) return null;
+    return buf[0..len];
 }
 
 /// 在头部区按行查找指定头域值（大小写不敏感），返回去除空白后的值切片
@@ -177,10 +295,7 @@ pub fn parseChunk(self: *Http1Conn) !bool {
             .size => {
                 const data = self.recv_buf[0..self.recv_len];
                 const eol = std.mem.indexOf(u8, data, "\r\n") orelse return false;
-                // chunk size 行可能含扩展 (;ext)，仅取 hex 前缀
-                const semicolon = std.mem.indexOfScalar(u8, data[0..eol], ';') orelse eol;
-                const size_str = std.mem.trim(u8, data[0..semicolon], " \t");
-                const chunk_size = std.fmt.parseInt(usize, size_str, 16) catch return error.InvalidChunkSize;
+                const chunk_size = chunkSizeFromLine(data[0..eol]) orelse return error.InvalidChunkSize;
                 const line_total = eol + 2;
                 const leftover = self.recv_len - line_total;
                 if (leftover > 0) {
@@ -442,4 +557,101 @@ test "H1 chunked trailer line split across reads" {
     conn.recv_len = 2;
     try std.testing.expect(try checkResponseComplete(&conn, &m));
     try std.testing.expectEqual(@as(usize, 0), conn.recv_len);
+}
+
+// ---- 评审 P3-15：解析边界样本（chunk-extension / obs-fold / TE 混淆）----
+
+test "chunkSizeFromLine accepts extensions/case/OWS and rejects garbage" {
+    try std.testing.expectEqual(@as(?usize, 5), chunkSizeFromLine("5"));
+    try std.testing.expectEqual(@as(?usize, 10), chunkSizeFromLine("A"));
+    try std.testing.expectEqual(@as(?usize, 10), chunkSizeFromLine("a;ext=1"));
+    // 扩展值允许是带引号字符串，里面就含 ';'：按 ';' 切段会把 size 读成 `5;foo="a`
+    try std.testing.expectEqual(@as(?usize, 5), chunkSizeFromLine("5;foo=\"a;b\""));
+    try std.testing.expectEqual(@as(?usize, 7), chunkSizeFromLine(" 7 "));
+    try std.testing.expectEqual(@as(?usize, 0), chunkSizeFromLine("0;x"));
+    try std.testing.expectEqual(@as(?usize, null), chunkSizeFromLine(""));
+    try std.testing.expectEqual(@as(?usize, null), chunkSizeFromLine("  \t"));
+    try std.testing.expectEqual(@as(?usize, null), chunkSizeFromLine("garbage"));
+    try std.testing.expectEqual(@as(?usize, null), chunkSizeFromLine("5z"));
+    try std.testing.expectEqual(@as(?usize, null), chunkSizeFromLine("5 garbage"));
+    try std.testing.expectEqual(@as(?usize, null), chunkSizeFromLine(";ext=1"));
+    // 超长 hex 不做静默截断：溢出即畸形（否则 chunk_remaining 会取到回绕后的小值）
+    try std.testing.expectEqual(@as(?usize, null), chunkSizeFromLine("FFFFFFFFFFFFFFFFFF"));
+}
+
+test "classifyTransferEncoding requires chunked exactly once and last" {
+    try std.testing.expectEqual(TeFraming.chunked_final, classifyTransferEncoding("chunked"));
+    try std.testing.expectEqual(TeFraming.chunked_final, classifyTransferEncoding(" Chunked , "));
+    try std.testing.expectEqual(TeFraming.chunked_final, classifyTransferEncoding("gzip,chunked"));
+    // chunked 不在末尾 / 重复出现：都是畸形，按 RFC 9112 §6.3 必须拒绝
+    try std.testing.expectEqual(TeFraming.chunked_not_final, classifyTransferEncoding("chunked,gzip"));
+    try std.testing.expectEqual(TeFraming.chunked_not_final, classifyTransferEncoding("chunked,chunked"));
+    try std.testing.expectEqual(TeFraming.no_chunked, classifyTransferEncoding("identity"));
+    try std.testing.expectEqual(TeFraming.no_chunked, classifyTransferEncoding(""));
+}
+
+test "parseContentLength only accepts an unambiguous value list" {
+    try std.testing.expectEqual(@as(?usize, 5), parseContentLength("5"));
+    try std.testing.expectEqual(@as(?usize, 5), parseContentLength(" 5 , 5 ")); // 重复同值是合并形态
+    try std.testing.expectEqual(@as(?usize, null), parseContentLength("5, 6")); // 歧义：绝不挑一个来分帧
+    try std.testing.expectEqual(@as(?usize, null), parseContentLength("abc"));
+    try std.testing.expectEqual(@as(?usize, null), parseContentLength(""));
+}
+
+test "headerValue unfolds obs-fold and merges duplicate header lines" {
+    const hdr = "HTTP/1.1 200 OK\r\nTransfer-Encoding:\r\n chunked\r\nX-Other: 1\r\n\t tail\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\n";
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("chunked", headerValue(&buf, hdr, "transfer-encoding").?);
+    try std.testing.expectEqualStrings("3,3", headerValue(&buf, hdr, "content-length").?);
+    try std.testing.expectEqualStrings("1 tail", headerValue(&buf, hdr, "x-other").?); // 别的头域的折行不被误吃
+    try std.testing.expect(headerValue(&buf, hdr, "x-nope") == null);
+    // 缓冲装不下：宁可报"取不到值"，也不返回半截的 Content-Length/TE
+    var tiny: [4]u8 = undefined;
+    try std.testing.expect(headerValue(&tiny, hdr, "x-other") == null);
+}
+
+test "framing: folded and duplicated framing headers reach the right body mode" {
+    var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
+    defer conn.deinit();
+
+    // 折行的 TE 同样优先于 Content-Length
+    try parseStatusAndHeaders(&conn, "HTTP/1.1 200 OK\r\nTransfer-Encoding:\r\n chunked\r\nContent-Length: 99");
+    try std.testing.expectEqual(BodyMode.chunked, conn.body_mode);
+
+    conn.body_mode = .headers;
+    try parseStatusAndHeaders(&conn, "HTTP/1.1 200 OK\r\nContent-Length:\r\n 12");
+    try std.testing.expectEqual(BodyMode.fixed, conn.body_mode);
+    try std.testing.expectEqual(@as(usize, 12), conn.body_remaining);
+
+    // 两个不同的 Content-Length：分帧歧义，退化成 until_close 而不是"挑一个信"
+    conn.body_mode = .headers;
+    conn.body_remaining = 0;
+    try parseStatusAndHeaders(&conn, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6");
+    try std.testing.expectEqual(BodyMode.until_close, conn.body_mode);
+
+    // Connection 折行也要能识别（否则上一条的 close 语义会被漏掉）
+    conn.body_mode = .headers;
+    try parseStatusAndHeaders(&conn, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection:\r\n keep-alive\r\n\t , close");
+    try std.testing.expect(conn.server_requested_close);
+}
+
+test "H1 chunk with quoted extension parses end to end" {
+    var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
+    defer conn.deinit();
+    var m: metrics.WorkerMetrics = .{};
+    const resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;foo=\"a;b\"\r\nhello\r\nA;bar\r\nworld 1234\r\n0\r\n\r\n";
+    @memcpy(conn.recv_buf[0..resp.len], resp);
+    conn.recv_len = resp.len;
+    try std.testing.expect(try checkResponseComplete(&conn, &m));
+    try std.testing.expectEqual(@as(usize, 0), conn.recv_len);
+}
+
+test "H1 smuggling-shaped Transfer-Encoding fails closed instead of mis-framing" {
+    var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
+    defer conn.deinit();
+    var m: metrics.WorkerMetrics = .{};
+    const resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\nContent-Length: 5\r\n\r\nhello";
+    @memcpy(conn.recv_buf[0..resp.len], resp);
+    conn.recv_len = resp.len;
+    try std.testing.expectError(error.InvalidTransferEncoding, checkResponseComplete(&conn, &m));
 }

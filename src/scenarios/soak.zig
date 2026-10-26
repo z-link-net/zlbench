@@ -234,7 +234,7 @@ pub fn runSoak(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli_cfg
     var sampled_in_run = true;
     const agg = if (base_cli_cfg.distributed) blk: {
         sampled_in_run = false;
-        break :blk try cluster.runDistributed(allocator, zl_cfg, run_cfg, true);
+        break :blk try cluster.runDistributed(allocator, zl_cfg, run_cfg, true, false);
     } else blk: {
         // ws/grpc 走独立执行器，不支持区间回调：退化为单样本（见下方补齐）。
         if (run_cfg.proto == .ws or run_cfg.proto == .grpc) sampled_in_run = false;

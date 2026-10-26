@@ -7,6 +7,9 @@ pub const config_mod = @import("../config/config.zig");
 pub const address = @import("../proto/address.zig");
 pub const ZlbenchConfig = config_mod.ZlbenchConfig;
 pub const Endpoint = config_mod.Endpoint;
+const build_options = @import("build_options");
+const http_request = @import("../proto/http_request.zig");
+const remote_exec = @import("remote_exec.zig");
 
 /// 生成 P3-1 报告用的发压节点描述：单机返回 "local"，分布式返回去重后的
 /// 逗号分隔 ssh_host 列表（同一主机的多个 VIP 只记一次）。
@@ -107,65 +110,28 @@ pub const NodeResult = struct {
 
 /// URL 字符白名单校验（fail-closed）：只允许 URL 安全字符，杜绝 shell 元字符
 /// （单引号可逃逸 '{s}' 包裹、$ ` ; | & 等）注入远端命令。
-pub fn isSafeUrlForShell(s: []const u8) bool {
-    if (s.len == 0 or s.len > 2048) return false;
-    for (s) |ch| {
-        const ok = (ch >= 'a' and ch <= 'z') or
-            (ch >= 'A' and ch <= 'Z') or
-            (ch >= '0' and ch <= '9') or
-            ch == ':' or ch == '/' or ch == '.' or ch == '-' or ch == '_' or
-            ch == '?' or ch == '#' or ch == '[' or ch == ']' or ch == '@' or
-            ch == '%' or ch == '=' or ch == '&' or ch == '+' or ch == '~' or ch == ',';
-        if (!ok) return false;
-    }
-    return true;
-}
-
-/// 通过 SSH 执行远端命令并收集 stdout/stderr
-pub fn execSsh(
-    allocator: std.mem.Allocator,
-    bind_ip: ?[]const u8,
-    host: []const u8,
-    remote_cmd: []const u8,
-) !std.process.RunResult {
-    var threaded = std.Io.Threaded.init(allocator, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
-
-    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer argv.deinit(allocator);
-
-    try argv.append(allocator, "/usr/bin/ssh");
-    if (bind_ip) |bip| {
-        if (bip.len > 0) {
-            try argv.append(allocator, "-b");
-            try argv.append(allocator, bip);
-        }
-    }
-    try argv.append(allocator, "-o");
-    try argv.append(allocator, "ConnectTimeout=10");
-    try argv.append(allocator, "-o");
-    try argv.append(allocator, "BatchMode=yes");
-    try argv.append(allocator, "-o");
-    try argv.append(allocator, "StrictHostKeyChecking=no");
-    try argv.append(allocator, host);
-    try argv.append(allocator, remote_cmd);
-
-    return std.process.run(allocator, io, .{
-        .argv = argv.items,
-        .stdout_limit = .limited(10 * 1024 * 1024),
-        .stderr_limit = .limited(10 * 1024 * 1024),
-    });
-}
+/// 传输/引号/诊断原语统一收口到 remote_exec（评审 P2-13）：cluster 与 capacity
+/// 共用同一实现，避免"某条分发路径自己忘了转义/丢了 stderr"。此处保留原名做兼容转发。
+pub const isSafeUrlForShell = remote_exec.isSafeUrlForShell;
+pub const SshOpts = remote_exec.SshOpts;
+pub const execSsh = remote_exec.execSsh;
+const normalizeHostKeyPolicy = remote_exec.normalizeHostKeyPolicy;
+const remoteDiagnostics = remote_exec.diagnostics;
+const Argv = remote_exec.Argv;
+const CommandSpec = remote_exec.CommandSpec;
+const renderCommand = remote_exec.renderCommand;
 
 /// 检查集群节点连通性、zlbench 版本与 VIP 绑定状态
 pub fn runClusterStatus(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig) !void {
     std.debug.print("====================================================================================\n", .{});
     std.debug.print("ZLBench Cluster Topology & Health Matrix\n", .{});
     std.debug.print("====================================================================================\n", .{});
+    // 第二列口径说明：它是"SSH 建连 + 远端命令执行"的整体耗时，不是网络 RTT。
+    // 早期把它叫 RTT 会让人拿它去推断链路质量（同一条 SSH 会话复用/远端负载都会改变它），
+    // 评审 P3-17 要求改成如实的名字。
     std.debug.print("{s:<16} | {s:<10} | {s:<20} | {s:<22} | {s:<8}\n", .{
         "Node Host",
-        "RTT",
+        "SSH Probe",
         "zlbench Version",
         "Configured VIPs",
         "Status",
@@ -188,7 +154,7 @@ pub fn runClusterStatus(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig) !vo
     for (hosts) |host| {
         total_nodes += 1;
         const start_ns = time.nanoTimestamp();
-        const res = execSsh(allocator, zl_cfg.cluster.bind_ip, host, "zlbench version && ip -o addr show") catch |err| {
+        const res = execSsh(allocator, zl_cfg.cluster.bind_ip, host, "zlbench version && ip -o addr show", .{ .host_key_policy = zl_cfg.cluster.host_key_policy }) catch |err| {
             std.debug.print("SSH to {s} error: {}\n", .{ host, err });
             std.debug.print("{s:<16} | {s:<10} | {s:<20} | {s:<22} | {s:<8}\n", .{
                 host,
@@ -203,8 +169,8 @@ pub fn runClusterStatus(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig) !vo
         defer allocator.free(res.stderr);
 
         const elapsed_ms = @as(f64, @floatFromInt(time.nanoTimestamp() - start_ns)) / 1_000_000.0;
-        var rtt_buf: [32]u8 = undefined;
-        const rtt_str = std.fmt.bufPrint(&rtt_buf, "{d:.1} ms", .{elapsed_ms}) catch "N/A";
+        var probe_buf: [32]u8 = undefined;
+        const probe_str = std.fmt.bufPrint(&probe_buf, "{d:.1} ms", .{elapsed_ms}) catch "N/A";
 
         var is_ready = false;
         var ver_str: []const u8 = "UNKNOWN";
@@ -240,7 +206,7 @@ pub fn runClusterStatus(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig) !vo
 
         std.debug.print("{s:<16} | {s:<10} | {s:<20} | {s:<22} | {s:<8}\n", .{
             host,
-            rtt_str,
+            probe_str,
             ver_str,
             vip_str,
             if (is_ready and vips_ok) "READY" else "NOT_READY",
@@ -281,7 +247,7 @@ fn sha256OfLocal(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ?[6
 }
 
 fn remoteSha256(allocator: std.mem.Allocator, bind_ip: ?[]const u8, host: []const u8) ?[64]u8 {
-    const res = execSsh(allocator, bind_ip, host, "sha256sum /usr/local/bin/zlbench 2>/dev/null || echo MISSING") catch return null;
+    const res = execSsh(allocator, bind_ip, host, "sha256sum /usr/local/bin/zlbench 2>/dev/null || echo MISSING", .{}) catch return null;
     defer allocator.free(res.stdout);
     defer allocator.free(res.stderr);
     return parseSha256Hex(res.stdout);
@@ -315,6 +281,13 @@ pub fn runClusterDeploy(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, opt
         break :blk try h_list.toOwnedSlice(allocator);
     } else zl_cfg.cluster.hosts;
     defer if (zl_cfg.cluster.generators.len > 0) allocator.free(hosts);
+
+    // 分发源必须是真实可读的文件。以前这里只打一句"算不出 sha256"的警告就继续 scp，
+    // 结果参数误用（把选项当路径）表现成"远端 scp 报 usage"，真凶被掩盖成网络故障。
+    _ = std.Io.Dir.cwd().statFile(io, local_bin, .{}) catch {
+        std.debug.print("Error: 分发源不可读：'{s}'（cluster deploy 的可选参数是本地二进制路径）\n", .{local_bin});
+        std.process.exit(1);
+    };
 
     const local_hash: ?[64]u8 = sha256OfLocal(allocator, io, local_bin);
     if (local_hash == null) {
@@ -374,6 +347,20 @@ pub fn runClusterDeploy(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, opt
 
         if (res.term != .exited or res.term.exited != 0) {
             std.debug.print("  [x] SCP to {s} failed (term: {any}, stderr: {s})\n", .{ host, res.term, res.stderr });
+            // scp 只会甩一句 "dest open \"...\": Failure"，不指出真凶。实测踩过两次：
+            // ① 远端那份二进制正在被执行（ETXTBSY，最常见：远端还跑着 agent/ui）；
+            // ② 目标目录不可写/只读挂载。这里把它们分开指出来，免得运维盲试。
+            const err_low = if (res.stderr.len > 0) res.stderr else "";
+            if (std.mem.indexOf(u8, err_low, "dest open") != null or
+                std.mem.indexOf(u8, err_low, "Text file busy") != null)
+            {
+                std.debug.print("      提示：远端 '{s}' 写不进去。最可能是它正在被执行——先停掉远端 zlbench agent/ui 再重新 deploy；" ++
+                    "其次排查目标目录可写性（只读挂载/权限）。\n", .{zl_cfg.cluster.remote_bin});
+            } else if (std.mem.indexOf(u8, err_low, "Permission denied") != null or
+                std.mem.indexOf(u8, err_low, "No space left") != null)
+            {
+                std.debug.print("      提示：远端账号无权写入目标路径，或磁盘已满（检查 remote_bin 路径与 df）。\n", .{});
+            }
             failed += 1;
             continue;
         }
@@ -457,26 +444,8 @@ const RemoteParams = struct {
     }
 };
 
-fn appendNum(buf: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !void {
-    const s = try std.fmt.allocPrint(allocator, fmt, args);
-    defer allocator.free(s);
-    try buf.appendSlice(allocator, s);
-}
-
-/// 单引号包裹 + `'` → `'\''`：headers/data 可能含任意字节，必须做 shell 转义，
-/// 不能依赖 URL 白名单（白名单只覆盖 URL）。
-fn appendShellArg(buf: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, s: []const u8) !void {
-    try buf.append(allocator, ' ');
-    try buf.append(allocator, '\'');
-    for (s) |ch| {
-        if (ch == '\'') {
-            try buf.appendSlice(allocator, "'\\''");
-        } else {
-            try buf.append(allocator, ch);
-        }
-    }
-    try buf.append(allocator, '\'');
-}
+pub const appendNum = remote_exec.appendNum;
+pub const appendShellArg = remote_exec.appendShellArg;
 
 fn appendJsonString(buf: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, s: []const u8) !void {
     try buf.append(allocator, '"');
@@ -508,43 +477,79 @@ fn appendJsonArg(buf: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator,
 /// 构造 SSH 远端命令行。外层 `timeout` 是必须的：sshd 挂死或远端卡住时
 /// 编排线程才有界返回，否则 join 会永久阻塞、超时分支不 join 则泄漏线程。
 fn buildRemoteCommand(allocator: std.mem.Allocator, p: RemoteParams, remote_bin: []const u8) ![]u8 {
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer buf.deinit(allocator);
+    // 参数登记与引号渲染统一走 remote_exec.Argv：本函数只描述"发什么"，不碰引号。
+    var argv = Argv.init(allocator);
+    defer argv.deinit();
 
-    const hard_timeout_s: u64 = @intFromFloat(@ceil(p.duration_s + p.warmup_s + NODE_TIMEOUT_GRACE_S + 5.0));
-    try appendNum(&buf, allocator, "timeout {d} {s} run", .{ hard_timeout_s, remote_bin });
-    try appendNum(&buf, allocator, " -c {d} -t {d} -s {d} -d {d:.3}s -p {s}", .{
-        p.conns, p.threads, p.streams, p.duration_s, p.proto,
-    });
-    try buf.appendSlice(allocator, " -b");
-    try appendShellArg(&buf, allocator, p.bind_ip);
-    if (p.warmup_s > 0.0) try appendNum(&buf, allocator, " --warmup {d:.3}s", .{p.warmup_s});
-    if (p.timeout_s != 10.0) try appendNum(&buf, allocator, " --timeout {d:.3}s", .{p.timeout_s});
+    try argv.add("-c");
+    try argv.addFmt("{d}", .{p.conns});
+    try argv.add("-t");
+    try argv.addFmt("{d}", .{p.threads});
+    try argv.add("-s");
+    try argv.addFmt("{d}", .{p.streams});
+    try argv.add("-d");
+    try argv.addFmt("{d:.3}s", .{p.duration_s});
+    try argv.add("-p");
+    try argv.add(p.proto);
+    try argv.add("-b");
+    try argv.add(p.bind_ip);
+    if (p.warmup_s > 0.0) {
+        try argv.add("--warmup");
+        try argv.addFmt("{d:.3}s", .{p.warmup_s});
+    }
+    if (p.timeout_s != 10.0) {
+        try argv.add("--timeout");
+        try argv.addFmt("{d:.3}s", .{p.timeout_s});
+    }
     if (p.method.len > 0) {
-        try buf.appendSlice(allocator, " --method");
-        try appendShellArg(&buf, allocator, p.method);
+        try argv.add("--method");
+        try argv.add(p.method);
     }
     for (p.headers) |h| {
-        try buf.appendSlice(allocator, " --header");
-        try appendShellArg(&buf, allocator, h);
+        try argv.add("--header");
+        try argv.add(h);
     }
     if (p.data) |d| {
-        try buf.appendSlice(allocator, " --data");
-        try appendShellArg(&buf, allocator, d);
+        try argv.add("--data");
+        try argv.add(d);
     }
-    if (p.pipeline > 1) try appendNum(&buf, allocator, " --pipeline {d}", .{p.pipeline});
-    if (p.rate > 0) try appendNum(&buf, allocator, " --rate {d}", .{p.rate});
-    if (p.cpu_offset > 0) try appendNum(&buf, allocator, " --cpu-offset {d}", .{p.cpu_offset});
-    if (p.payload_size > 0) try appendNum(&buf, allocator, " --payload-size {d}", .{p.payload_size});
-    if (p.tolerate_errors) try buf.appendSlice(allocator, " --tolerate-errors");
-    if (p.show_latency) try buf.appendSlice(allocator, " --latency");
-    if (p.verify_tls) try buf.appendSlice(allocator, " --verify-tls");
-    if (p.tcp_fast_open) try buf.appendSlice(allocator, " --tcp-fast-open");
-    if (p.sock_buf_kb > 0) try appendNum(&buf, allocator, " --sock-buf {d}", .{p.sock_buf_kb});
-    if (p.start_at_ns > 0) try appendNum(&buf, allocator, " --start-at-ns {d}", .{p.start_at_ns});
-    try buf.appendSlice(allocator, " --json");
-    try appendShellArg(&buf, allocator, p.url);
-    return buf.toOwnedSlice(allocator);
+    if (p.pipeline > 1) {
+        try argv.add("--pipeline");
+        try argv.addFmt("{d}", .{p.pipeline});
+    }
+    if (p.rate > 0) {
+        try argv.add("--rate");
+        try argv.addFmt("{d}", .{p.rate});
+    }
+    if (p.cpu_offset > 0) {
+        try argv.add("--cpu-offset");
+        try argv.addFmt("{d}", .{p.cpu_offset});
+    }
+    if (p.payload_size > 0) {
+        try argv.add("--payload-size");
+        try argv.addFmt("{d}", .{p.payload_size});
+    }
+    if (p.tolerate_errors) try argv.add("--tolerate-errors");
+    if (p.show_latency) try argv.add("--latency");
+    if (p.verify_tls) try argv.add("--verify-tls");
+    if (p.tcp_fast_open) try argv.add("--tcp-fast-open");
+    if (p.sock_buf_kb > 0) {
+        try argv.add("--sock-buf");
+        try argv.addFmt("{d}", .{p.sock_buf_kb});
+    }
+    if (p.start_at_ns > 0) {
+        try argv.add("--start-at-ns");
+        try argv.addFmt("{d}", .{p.start_at_ns});
+    }
+    try argv.add("--json");
+    try argv.add(p.url);
+
+    const hard_timeout_s: u64 = @intFromFloat(@ceil(p.duration_s + p.warmup_s + NODE_TIMEOUT_GRACE_S + 5.0));
+    return renderCommand(allocator, .{
+        .timeout_s = hard_timeout_s,
+        .remote_bin = remote_bin,
+        .subcmd = "run",
+    }, &argv);
 }
 
 /// 构造 Agent dispatch body。基础字段显式给出，其余参数统一走 `extra_args`
@@ -615,6 +620,73 @@ fn buildAgentBody(allocator: std.mem.Allocator, p: RemoteParams) ![]u8 {
 /// 节点级超时：默认为压测时长 + 60秒宽限期（SSH 连接 + 远程启动 + 结果收集）
 const NODE_TIMEOUT_GRACE_S: f64 = 60.0;
 
+/// 从 `zlbench version --json` 输出提取 git_sha（dupe 出所有权）；缺失/非法一律报错（fail-closed）。
+/// 独立成纯函数是为了可单测——旧二进制不支持该子命令时这里必须给 error 而不是 null 语义混淆。
+/// 容忍 JSON 前后有 MOTD/换行垃圾：取首个 '{' 到末个 '}' 的包络。
+fn parseRemoteBuildSha(allocator: std.mem.Allocator, json_text: []const u8) ![]u8 {
+    const start = std.mem.indexOfScalar(u8, json_text, '{') orelse return error.NoJson;
+    const end = std.mem.lastIndexOfScalar(u8, json_text, '}') orelse return error.NoJson;
+    if (end < start) return error.NoJson;
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_text[start .. end + 1], .{}) catch return error.BadJson;
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.BadJson;
+    const v = parsed.value.object.get("git_sha") orelse return error.NoShaField;
+    if (v != .string or v.string.len == 0) return error.NoShaField;
+    return allocator.dupe(u8, v.string);
+}
+
+var sha_gate_passed = false;
+
+/// 分发前构建一致性门（fail-closed）。
+/// 教训（2026-10-26）：远端旧二进制与控制机版本字符串相同（v0.5.0）却拒绝 --start-at-ns，
+/// cluster status 显示 READY，分发整场 FAIL 且无原因——版本字符串不可信，唯一可信标识是构建 sha。
+/// 按 ssh_host 去重探测；进程级记忆，ladder/soak 每步分发不重复付 ssh 开销。
+pub fn verifyRemoteBuilds(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, endpoints: []const Endpoint) !void {
+    if (!zl_cfg.cluster.sha_check or sha_gate_passed) return;
+    const local_sha = build_options.git_sha;
+    if (std.mem.eql(u8, local_sha, "unknown")) {
+        std.debug.print("  [!] 本地构建无 git_sha（dev 树），跳过远端一致性门\n", .{});
+        return;
+    }
+    var probed: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer probed.deinit(allocator);
+    var mismatch = false;
+    for (endpoints) |ep| {
+        var dup = false;
+        for (probed.items) |h| {
+            if (std.mem.eql(u8, h, ep.ssh_host)) dup = true;
+        }
+        if (dup) continue;
+        try probed.append(allocator, ep.ssh_host);
+
+        var cmd: std.ArrayListUnmanaged(u8) = .empty;
+        defer cmd.deinit(allocator);
+        cmd.appendSlice(allocator, "timeout 15 ") catch return error.OutOfMemory;
+        appendShellArg(&cmd, allocator, zl_cfg.cluster.remote_bin) catch return;
+        cmd.appendSlice(allocator, " version --json") catch return error.OutOfMemory;
+
+        const res = execSsh(allocator, zl_cfg.cluster.bind_ip, ep.ssh_host, cmd.items, .{ .host_key_policy = zl_cfg.cluster.host_key_policy }) catch {
+            std.debug.print("  [!] {s}: 远端版本探测失败（ssh 不通/超时），先跑 'zlbench cluster deploy' 或检查节点\n", .{ep.ssh_host});
+            mismatch = true;
+            continue;
+        };
+        defer allocator.free(res.stdout);
+        defer allocator.free(res.stderr);
+        const remote_sha = parseRemoteBuildSha(allocator, res.stdout) catch {
+            std.debug.print("  [!] {s}: 远端构建信息不可用（旧二进制不支持 version --json？）—— 先跑 'zlbench cluster deploy' 同步\n", .{ep.ssh_host});
+            mismatch = true;
+            continue;
+        };
+        defer allocator.free(remote_sha);
+        if (!std.mem.eql(u8, remote_sha, local_sha)) {
+            std.debug.print("  [!] {s}: 远端构建 {s} != 本地 {s}，先跑 'zlbench cluster deploy'\n", .{ ep.ssh_host, remote_sha, local_sha });
+            mismatch = true;
+        }
+    }
+    if (mismatch) return error.RemoteBuildMismatch;
+    sha_gate_passed = true;
+}
+
 /// 分布式执行工作上下文
 const WorkerCtx = struct {
     allocator: std.mem.Allocator,
@@ -623,6 +695,8 @@ const WorkerCtx = struct {
     endpoint: Endpoint,
     assigned_conns: usize,
     result: NodeResult,
+    /// 堆分配的失败诊断（error_msg 指向它，聚合后集中释放）
+    diag_buf: ?[]u8 = null,
     /// 集群统一开跑时刻（墙钟纳秒），0 表示不对齐
     start_at_ns: u64 = 0,
     completed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -664,22 +738,36 @@ const WorkerCtx = struct {
         };
         defer self.allocator.free(remote_cmd);
 
-        const res = execSsh(self.allocator, self.zl_cfg.cluster.bind_ip, self.endpoint.ssh_host, remote_cmd) catch {
-            self.result.error_msg = "ssh exec failed";
+        const res = execSsh(self.allocator, self.zl_cfg.cluster.bind_ip, self.endpoint.ssh_host, remote_cmd, .{ .host_key_policy = self.zl_cfg.cluster.host_key_policy }) catch |err| {
+            self.diag_buf = std.fmt.allocPrint(self.allocator, "ssh exec failed: {any}", .{err}) catch null;
+            self.result.error_msg = self.diag_buf;
             return;
         };
         defer self.allocator.free(res.stdout);
         defer self.allocator.free(res.stderr);
 
         // 解析远端 stdout 中的 JSON 报告
-        const json_start = std.mem.indexOfScalar(u8, res.stdout, '{') orelse return;
+        const json_start = std.mem.indexOfScalar(u8, res.stdout, '{') orelse {
+            self.diag_buf = remoteDiagnostics(self.allocator, res, "远端 stdout 不含 JSON");
+            self.result.error_msg = self.diag_buf;
+            return;
+        };
         const json_slice = res.stdout[json_start..];
 
-        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, json_slice, .{}) catch return;
+        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, json_slice, .{}) catch {
+            self.diag_buf = remoteDiagnostics(self.allocator, res, "远端 JSON 解析失败");
+            self.result.error_msg = self.diag_buf;
+            return;
+        };
         defer parsed.deinit();
 
         self.applyReport(parsed.value);
-        self.result.success = (res.term == .exited and res.term.exited == 0) and self.result.remote_valid;
+        const clean_exit = res.term == .exited and res.term.exited == 0;
+        self.result.success = clean_exit and self.result.remote_valid;
+        if (!clean_exit) {
+            self.diag_buf = remoteDiagnostics(self.allocator, res, "远端进程非零退出");
+            self.result.error_msg = self.diag_buf;
+        }
     }
 
     /// 把一份 run JSON 报告套用到节点结果。SSH stdout 与 Agent `status.report`
@@ -845,15 +933,20 @@ const WorkerCtx = struct {
 
         _ = c.send(sock_fd, http_req.ptr, http_req.len, 0);
 
-        // 读取响应（202 Accepted）
-        var resp_buf: [4096]u8 = undefined;
-        const resp_n = c.recv(sock_fd, &resp_buf, resp_buf.len - 1, 0);
-        if (resp_n <= 0) return;
-        resp_buf[@intCast(resp_n)] = 0;
-        const resp = resp_buf[0..@intCast(resp_n)];
+        // 读取响应（202 Accepted）——响应带 Content-Length，单次 recv 收不齐必须循环读
+        var resp_buf: [8192]u8 = undefined;
+        const resp = http_request.readResponse(sock_fd, &resp_buf) catch {
+            self.result.error_msg = "agent dispatch: 无响应（端口未监听/超时）";
+            return;
+        };
 
         // 检查是否 202
-        if (std.mem.indexOf(u8, resp, "202") == null) return;
+        if (std.mem.indexOf(u8, resp, "202") == null) {
+            const head = std.mem.trim(u8, resp[0..@min(resp.len, 160)], "\r\n ");
+            self.diag_buf = std.fmt.allocPrint(self.allocator, "agent dispatch 被拒: {s}", .{head}) catch null;
+            self.result.error_msg = self.diag_buf;
+            return;
+        }
 
         // 轮询 task/status 直到完成或超时
         const deadline_ns = time.nanoTimestamp() + @as(u64, @intFromFloat((self.base_cli_cfg.duration_s + NODE_TIMEOUT_GRACE_S) * 1_000_000_000.0));
@@ -873,12 +966,18 @@ const WorkerCtx = struct {
             const status_req = "GET /agent/v1/task/status HTTP/1.1\r\nHost: {s}:{d}\r\nConnection: close\r\n\r\n";
             _ = c.send(poll_fd, status_req.ptr, status_req.len, 0);
 
-            var poll_resp: [4096]u8 = undefined;
-            const poll_n = c.recv(poll_fd, &poll_resp, poll_resp.len - 1, 0);
+            // status 响应含完整 report（可达数百 KB），4KB 栈缓冲 + 单次 recv 都会截断——
+            // 堆上 4MB 缓冲并循环收齐（评审 P1-4/P1-5 的编排侧一半）
+            const poll_owned = self.allocator.alloc(u8, 4 * 1024 * 1024) catch {
+                _ = c.close(poll_fd);
+                continue;
+            };
+            defer self.allocator.free(poll_owned);
+            const poll_data = http_request.readResponse(poll_fd, poll_owned) catch {
+                _ = c.close(poll_fd);
+                continue;
+            };
             _ = c.close(poll_fd);
-            if (poll_n <= 0) continue;
-            poll_resp[@intCast(poll_n)] = 0;
-            const poll_data = poll_resp[0..@intCast(poll_n)];
 
             // 解析 JSON 响应体
             const body_idx = std.mem.indexOf(u8, poll_data, "\r\n\r\n") orelse continue;
@@ -892,6 +991,19 @@ const WorkerCtx = struct {
             if (parsed.value != .object) continue;
             const obj = parsed.value.object;
 
+            // 构建一致性（sha_check）：agent 自报 sha 与控制机不一致 = 协议可能不兼容，fail-closed
+            if (self.zl_cfg.cluster.sha_check) {
+                if (obj.get("git_sha")) |gs| {
+                    if (gs == .string and !std.mem.eql(u8, gs.string, "unknown") and
+                        !std.mem.eql(u8, gs.string, build_options.git_sha))
+                    {
+                        self.diag_buf = std.fmt.allocPrint(self.allocator, "agent 构建不一致: remote={s} local={s}，先跑 'zlbench cluster deploy'", .{ gs.string, build_options.git_sha }) catch null;
+                        self.result.error_msg = self.diag_buf;
+                        return;
+                    }
+                }
+            }
+
             // 检查状态
             if (obj.get("status")) |s| {
                 if (s == .string) {
@@ -900,7 +1012,14 @@ const WorkerCtx = struct {
                         // 旧版 Agent 不带 report 时只拿到 4 个标量，聚合阶段会
                         // fail-closed（remote_latency_histogram_missing）而不是输出假分位。
                         if (obj.get("report")) |rep| self.applyReport(rep);
-                        self.result.success = std.mem.eql(u8, s.string, "COMPLETED") and self.result.remote_valid;
+                        const completed = std.mem.eql(u8, s.string, "COMPLETED");
+                        self.result.success = completed and self.result.remote_valid;
+                        if (!self.result.success and self.result.error_msg == null) {
+                            self.result.error_msg = if (completed)
+                                "agent 样本无效（remote_valid=false，远端自带 validity_reason 未透传）"
+                            else
+                                "agent 任务 FAILED（远端未回 report 或未达 SLA）";
+                        }
                         return;
                     }
                 }
@@ -917,6 +1036,9 @@ pub fn runDistributed(
     zl_cfg: ZlbenchConfig,
     base_cli_cfg: cli.Config,
     quiet: bool,
+    /// true 时把每 endpoint 明细挂到 agg.per_node（堆），**调用方必须 freePerNode**；
+    /// 默认 false：ladder/soak/adaptive/capacity 的子聚合不需要节点级明细，避免泄漏面。
+    collect_per_node: bool,
 ) !metrics.AggregatedMetrics {
     const endpoints = try zl_cfg.cluster.getEndpointsFiltered(allocator, base_cli_cfg.selected_nodes);
     defer allocator.free(endpoints);
@@ -929,6 +1051,14 @@ pub fn runDistributed(
     if (!quiet and !base_cli_cfg.json_output) {
         std.debug.print(">>> [Distributed Orchestration] Dispatching to {d} Source IP Endpoints <<<\n", .{endpoints.len});
     }
+
+    // 分发前构建一致性门：宁可不开跑，也不要整场 FAIL 查不出原因（2026-10-26 事故回归防护）
+    verifyRemoteBuilds(allocator, zl_cfg, endpoints) catch |err| {
+        if (err == error.RemoteBuildMismatch) {
+            std.debug.print("Error: 远端构建一致性检查未通过，分发已拒绝（cluster.sha_check=false 可关闭，不建议）\n", .{});
+        }
+        return err;
+    };
 
     const conns_per_ep = base_cli_cfg.connections / endpoints.len;
     var remainder = base_cli_cfg.connections % endpoints.len;
@@ -1068,6 +1198,9 @@ pub fn runDistributed(
                 p99_str,
                 if (r.success) "OK" else "FAIL",
             });
+            if (r.error_msg) |m| {
+                std.debug.print("      [{s}] {s}\n", .{ r.endpoint.ssh_host, m });
+            }
         }
         std.debug.print("------------------------------------------------------------------------------------\n", .{});
         const cluster_p50_ms = @as(f64, @floatFromInt(agg.latency.percentile(50.0))) / 1_000_000.0;
@@ -1081,10 +1214,103 @@ pub fn runDistributed(
         std.debug.print("Sample valid:   {} ({s})\n\n", .{ agg.valid, agg.validity_reason });
     }
 
-    // NodeResult.latency_buckets 是 dupe 出来的，聚合完成后集中释放
+    // per-node 明细：文本表按 endpoint 逐行打印，--json 消费方同样需要每节点计数才能
+    // 定位劣化 endpoint（run -D --json 主路径）。仅当调用方显式声明会负责释放时才采集。
+    // error_msg 指向 diag_buf/静态串，而 diag_buf 紧接着在下面集中释放，故必须 dupe 成独立所有权。
+    // host/bind_ip 借用 ZlbenchConfig 内部字符串，其生命周期覆盖到 main.zig 打印完成，不 dupe。
+    if (collect_per_node) {
+        if (allocator.alloc(metrics.PerNodeMetric, endpoints.len)) |nm| {
+            for (contexts, 0..) |*ctx, i| {
+                const r = &ctx.result;
+                nm[i] = .{
+                    .host = r.endpoint.ssh_host,
+                    .bind_ip = r.endpoint.bind_ip,
+                    .conns = r.conns,
+                    .success = r.success,
+                    .qps = r.qps,
+                    .p99_ms = r.p99_ms,
+                    .requests_sent = r.requests_sent,
+                    .requests_completed = r.requests_completed,
+                    .requests_failed = r.requests_failed,
+                    .requests_aborted_at_stop = r.requests_aborted_at_stop,
+                    .status_2xx = r.status_2xx,
+                    .errors_connect = r.errors_connect,
+                    .errors_timeout = r.errors_timeout,
+                    .errors_read_write = r.errors_read_write,
+                    .error_msg = if (r.error_msg) |m| allocator.dupe(u8, m) catch null else null,
+                };
+            }
+            agg.per_node = nm;
+        } else |_| {}
+    }
+
+    // NodeResult.latency_buckets / diag_buf 是 dupe/allocPrint 出来的，聚合完成后集中释放
     for (contexts) |*ctx| {
         if (ctx.result.latency_buckets) |b| allocator.free(b);
+        if (ctx.diag_buf) |d| allocator.free(d);
     }
 
     return agg;
+}
+
+test "parseRemoteBuildSha accepts new-binary json and rejects everything else" {
+    const gpa = std.testing.allocator;
+    const ok = try parseRemoteBuildSha(gpa, "{\"version\":\"0.5.0\",\"git_sha\":\"86377419b24e\"}\n");
+    defer gpa.free(ok);
+    try std.testing.expectEqualStrings("86377419b24e", ok);
+    // MOTD/前导垃圾不影响：只取 '{'..'}' 包络
+    const ok2 = try parseRemoteBuildSha(gpa, "Last login... {\"git_sha\":\"abc\"} bye");
+    defer gpa.free(ok2);
+    try std.testing.expectEqualStrings("abc", ok2);
+    try std.testing.expectError(error.NoJson, parseRemoteBuildSha(gpa, "zlbench v0.5.0"));
+    try std.testing.expectError(error.NoJson, parseRemoteBuildSha(gpa, "{\"git_sha\":\"abc\" (no close"));
+    try std.testing.expectError(error.NoShaField, parseRemoteBuildSha(gpa, "{\"version\":\"0.5.0\"}"));
+    try std.testing.expectError(error.NoShaField, parseRemoteBuildSha(gpa, "{\"git_sha\":\"\"}"));
+    try std.testing.expectError(error.BadJson, parseRemoteBuildSha(gpa, "{oops}"));
+}
+
+test "normalizeHostKeyPolicy accepts ssh vocabulary and falls back" {
+    try std.testing.expectEqualStrings("accept-new", normalizeHostKeyPolicy("accept-new"));
+    try std.testing.expectEqualStrings("yes", normalizeHostKeyPolicy("yes"));
+    try std.testing.expectEqualStrings("no", normalizeHostKeyPolicy("no"));
+    try std.testing.expectEqualStrings("no", normalizeHostKeyPolicy("trust-everyone"));
+    try std.testing.expectEqualStrings("no", normalizeHostKeyPolicy(""));
+}
+
+test "buildRemoteCommand keeps flag/value pairing and quotes hostile args" {
+    const a = std.testing.allocator;
+    var p = std.mem.zeroes(RemoteParams);
+    p.url = "http://10.0.0.1:8080/";
+    p.conns = 2000;
+    p.threads = 8;
+    p.streams = 1;
+    p.duration_s = 30;
+    p.warmup_s = 5;
+    p.timeout_s = 10; // 与默认值一致 → 不应出现 --timeout
+    p.proto = "h1";
+    p.bind_ip = "192.168.2.31";
+    p.method = "GET";
+    p.headers = &.{"X-A:it's"};
+    p.start_at_ns = 1234;
+
+    const cmd = try buildRemoteCommand(a, p, "/usr/local/bin/zlbench");
+    defer a.free(cmd);
+    // flag/value 必须成对且各自成 token：收口到 Argv 后一旦顺序写错，这里立刻红
+    try std.testing.expect(std.mem.indexOf(u8, cmd, "'-c' '2000' '-t' '8' '-s' '1' '-d' '30.000s' '-p' 'h1' '-b' '192.168.2.31'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cmd, "'--warmup' '5.000s'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cmd, "--timeout") == null);
+    try std.testing.expect(std.mem.indexOf(u8, cmd, "'--start-at-ns' '1234' '--json' 'http://10.0.0.1:8080/'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cmd, "'X-A:it'\\''s'") != null); // 单引号安全转义
+    try std.testing.expect(std.mem.startsWith(u8, cmd, "timeout ")); // 外层硬超时兜底仍在
+}
+
+test "parseSha256Hex normalizes case and rejects non-digest output" {
+    const hex = "0123456789abcdefABCDEF00112233445566778899aabbccddeeff0011223344556677";
+    const got = parseSha256Hex(hex).?;
+    try std.testing.expectEqualStrings("0123456789abcdefabcd", got[0..20]);
+    try std.testing.expect(parseSha256Hex("no digest here") == null);
+    try std.testing.expect(parseSha256Hex(hex[0..63]) == null);
+    var not_hex: [64]u8 = undefined;
+    @memset(&not_hex, 'g');
+    try std.testing.expect(parseSha256Hex(&not_hex) == null);
 }

@@ -18,6 +18,7 @@ pub const adaptive = @import("scenarios/adaptive.zig");
 pub const webui = @import("webui/webui.zig");
 pub const agent_mod = @import("agent/agent.zig");
 pub const agent_cluster = @import("orchestrator/agent_cluster.zig");
+pub const signals = @import("signals.zig");
 const build_options = @import("build_options");
 const ZLBENCH_VERSION = build_options.version;
 pub const template = @import("scenarios/template.zig");
@@ -67,6 +68,8 @@ fn ignoreSigPipe() void {
 pub fn main(init: std.process.Init.Minimal) !void {
     // 必须在任何套接字写之前生效，故置于入口第一行
     ignoreSigPipe();
+    // SIGINT/SIGTERM -> 原子置位，场景循环在 tick 点提前收尾并输出部分报表
+    signals.install();
     const allocator = std.heap.c_allocator;
 
     const args = try init.args.toSlice(allocator);
@@ -83,7 +86,15 @@ pub fn main(init: std.process.Init.Minimal) !void {
     switch (config.subcommand) {
         .help => return,
         .version => {
-            std.debug.print("zlbench v{s}\n", .{ZLBENCH_VERSION});
+            // 机器可读输出走 stdout（metrics.writeStdout 约定）：远端构建一致性门用
+            // `ssh ... version --json` 捕获 stdout，写 stderr 会探测不到 sha 而整场分发失败。
+            for (config.sub_args) |a| {
+                if (std.mem.eql(u8, a, "--json")) {
+                    metrics.printStdout("{{\"version\":\"{s}\",\"git_sha\":\"{s}\"}}\n", .{ ZLBENCH_VERSION, build_options.git_sha });
+                    return;
+                }
+            }
+            metrics.printStdout("zlbench v{s}\n", .{ZLBENCH_VERSION});
             return;
         },
         .init => {
@@ -260,7 +271,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
         },
         .agent => {
             const port = config.agent_port;
-            agent_mod.startAgentDaemon(allocator, config.agent_bind_ip, port) catch |err| switch (err) {
+            // 评审 P2-10：并发额度可配（CLI --max-tasks / ZLBENCH_AGENT_MAX_TASKS）
+            agent_mod.startAgentDaemon(allocator, config.agent_bind_ip, port, config.agent_max_tasks) catch |err| switch (err) {
                 error.MissingApiToken => std.process.exit(2),
                 else => return err,
             };
@@ -397,9 +409,20 @@ pub fn main(init: std.process.Init.Minimal) !void {
             const sample_hook: ?runner.SampleHook = if (config.distributed) null else recorder.hook(1.0);
 
             var agg = if (config.distributed)
-                try cluster.runDistributed(allocator, zl_cfg, effective_config, false)
+                cluster.runDistributed(allocator, zl_cfg, effective_config, false, true) catch |err| switch (err) {
+                    // 分发前置门（构建一致性 sha）拒绝是"运维可预期失败"：runDistributed
+                    // 已经打印了带修复建议的 Error 行，再甩一段 Zig 栈回溯只会让人以为
+                    // 工具自己崩了，把真正的原因淹没在噪声里。其余错误仍照常上抛。
+                    error.RemoteBuildMismatch => std.process.exit(1),
+                    else => return err,
+                }
             else
                 try runner.runEngineWithHook(allocator, effective_config, false, sample_hook);
+
+            // 分布式采集路径（collect_per_node=true）把每 endpoint 明细挂在 agg.per_node 上，
+            // host/bind_ip 借用 zl_cfg、error_msg 是独立 dupe；打印完成后必须显式释放堆。
+            // 单机路径 per_node==null，freePerNode 为空操作。
+            defer agg.freePerNode(allocator);
 
             // 把客户端侧结论并入聚合结果：critical 直接推翻样例有效性，
             // 因为这些数字测的是发压机的天花板，不是被测系统的能力。
@@ -698,11 +721,17 @@ test {
     _ = @import("report/report.zig");
     _ = @import("report/csv.zig");
     _ = @import("proto/address.zig");
+    _ = @import("proto/http_request.zig");
     _ = @import("proto/websocket_frame.zig");
     _ = @import("proto/protobuf.zig");
     _ = @import("scenarios/template.zig");
     _ = @import("scenarios/transaction.zig");
     _ = @import("orchestrator/agent_cluster.zig");
+    _ = @import("webui/job_store.zig");
+    _ = @import("webui/futex.zig");
+    _ = @import("webui/http_util.zig");
+    _ = @import("webui/jobs.zig");
+    _ = @import("webui/routes.zig");
     _ = @import("agent/agent.zig");
     _ = @import("scenarios/capacity.zig");
     _ = @import("scenarios/chaos.zig");

@@ -5,6 +5,7 @@ pub const ZlbenchConfig = config_mod.ZlbenchConfig;
 pub const time = @import("../stats/time.zig");
 pub const metrics = @import("../stats/metrics.zig");
 pub const cluster = @import("../orchestrator/cluster.zig");
+const remote_exec = @import("../orchestrator/remote_exec.zig");
 const address = @import("../proto/address.zig");
 
 const c = @cImport({
@@ -619,6 +620,48 @@ pub fn printCapacityJson(results: []const CapacityResult) !void {
     metrics.printStdout("  ]\n}}\n", .{});
 }
 
+/// capacity 远端分发命令参数
+pub const CapacityRemoteParams = struct {
+    remote_bin: []const u8,
+    /// 单字符场景名 "A"/"B"/"C"
+    mode: []const u8,
+    conns: usize,
+    duration_s: f64,
+    interval_s: f64,
+    bind_ip: []const u8,
+    url: []const u8,
+    timeout_s: u64,
+};
+
+/// 组装远端 capacity 分发命令。参数登记与引号渲染与 run 分发共用 remote_exec
+/// （评审 P2-13 收口）：本函数不再自己拼引号，也就不会再次出现"某个参数漏转义"。
+/// URL 走同款 fail-closed 白名单——旧实现把 URL 原样嵌进 '{s}'，一个单引号即可逃逸
+/// 引号在发压机上以 root 执行任意命令（2026-10-26 评审 P0-1）。
+pub fn buildRemoteCapacityCommand(allocator: std.mem.Allocator, p: CapacityRemoteParams) ![]u8 {
+    if (!remote_exec.isSafeUrlForShell(p.url)) return error.UnsafeUrl;
+    var argv = remote_exec.Argv.init(allocator);
+    defer argv.deinit();
+    try argv.add("-s");
+    try argv.add(p.mode);
+    try argv.add("-c");
+    try argv.addFmt("{d}", .{p.conns});
+    try argv.add("-d");
+    try argv.addFmt("{d:.1}s", .{p.duration_s});
+    try argv.add("--interval");
+    try argv.addFmt("{d:.1}s", .{p.interval_s});
+    if (p.bind_ip.len > 0) {
+        try argv.add("-b");
+        try argv.add(p.bind_ip);
+    }
+    try argv.add("--json");
+    try argv.add(p.url);
+    return remote_exec.renderCommand(allocator, .{
+        .timeout_s = p.timeout_s,
+        .remote_bin = p.remote_bin,
+        .subcmd = "capacity",
+    }, &argv);
+}
+
 /// 分布式容量压测 Worker 上下文
 const DistCapacityCtx = struct {
     allocator: std.mem.Allocator,
@@ -641,32 +684,47 @@ const DistCapacityCtx = struct {
             .success = false,
         };
 
-        var cmd_b: [768]u8 = undefined;
-        const mode_char: [1]u8 = .{self.mode};
+        // fail-closed 白名单：URL 含 shell 元字符直接拒绝分发（与 run 分路径同款口径）
+        if (!cluster.isSafeUrlForShell(self.url)) {
+            std.debug.print("  [!] {s}: unsafe url rejected (shell metachar)\n", .{self.endpoint.ssh_host});
+            return;
+        }
+        const mode_char = [1]u8{self.mode};
         // 外层 timeout 兜底：远端进程卡住时不能让 SSH 线程无限挂起
         const timeout_s: u64 = @as(u64, @intFromFloat(self.duration_s)) + 120;
-        const remote_cmd = std.fmt.bufPrint(
-            &cmd_b,
-            "timeout {d} {s} capacity -s {s} -c {d} -d {d:.1}s --interval {d:.1}s -b {s} --json '{s}'",
-            .{
-                timeout_s,
-                self.zl_cfg.cluster.remote_bin,
-                &mode_char,
-                self.assigned_conns,
-                self.duration_s,
-                self.interval_s,
-                self.endpoint.bind_ip,
-                self.url,
-            },
-        ) catch return;
+        const remote_cmd = buildRemoteCapacityCommand(self.allocator, .{
+            .remote_bin = self.zl_cfg.cluster.remote_bin,
+            .mode = &mode_char,
+            .conns = self.assigned_conns,
+            .duration_s = self.duration_s,
+            .interval_s = self.interval_s,
+            .bind_ip = self.endpoint.bind_ip,
+            .url = self.url,
+            .timeout_s = timeout_s,
+        }) catch {
+            std.debug.print("  [!] {s}: 远端命令拼装失败\n", .{self.endpoint.ssh_host});
+            return;
+        };
+        defer self.allocator.free(remote_cmd);
 
-        const res = cluster.execSsh(self.allocator, self.zl_cfg.cluster.bind_ip, self.endpoint.ssh_host, remote_cmd) catch return;
+        const res = cluster.execSsh(self.allocator, self.zl_cfg.cluster.bind_ip, self.endpoint.ssh_host, remote_cmd, .{ .host_key_policy = self.zl_cfg.cluster.host_key_policy }) catch |err| {
+            std.debug.print("  [!] {s}: ssh 执行失败: {any}\n", .{ self.endpoint.ssh_host, err });
+            return;
+        };
         defer self.allocator.free(res.stdout);
         defer self.allocator.free(res.stderr);
 
         const raw_output = if (std.mem.indexOfScalar(u8, res.stdout, '{') != null) res.stdout else res.stderr;
-        const json_start = std.mem.indexOfScalar(u8, raw_output, '{') orelse return;
-        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, raw_output[json_start..], .{}) catch return;
+        const json_start = std.mem.indexOfScalar(u8, raw_output, '{') orelse {
+            const diag = remote_exec.diagnostics(self.allocator, res, "远端应答无有效 JSON");
+            defer if (diag) |d| self.allocator.free(d);
+            std.debug.print("  [!] {s}: {s}\n", .{ self.endpoint.ssh_host, diag orelse "远端应答无有效 JSON" });
+            return;
+        };
+        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, raw_output[json_start..], .{}) catch |err| {
+            std.debug.print("  [!] {s}: 远端 JSON 解析失败: {any}\n", .{ self.endpoint.ssh_host, err });
+            return;
+        };
         defer parsed.deinit();
 
         const root = parsed.value;
@@ -777,4 +835,48 @@ pub fn runDistributedCapacity(
     agg.sla_verdict = if (agg.success) "PASS" else "FAIL";
 
     return agg;
+}
+
+test "buildRemoteCapacityCommand quotes every variable arg" {
+    const gpa = std.testing.allocator;
+    const cmd = try buildRemoteCapacityCommand(gpa, .{
+        .remote_bin = "/usr/local/bin/zlbench",
+        .mode = "A",
+        .conns = 1000,
+        .duration_s = 30,
+        .interval_s = 5,
+        .bind_ip = "192.168.2.31",
+        .url = "http://192.168.2.148:8080/",
+        .timeout_s = 150,
+    });
+    defer gpa.free(cmd);
+    try std.testing.expectEqualStrings(
+        "timeout 150 '/usr/local/bin/zlbench' 'capacity' '-s' 'A' '-c' '1000' '-d' '30.0s' '--interval' '5.0s' '-b' '192.168.2.31' '--json' 'http://192.168.2.148:8080/'",
+        cmd,
+    );
+
+    // 注入面：URL 里的单引号被白名单直接拒（不可能进命令）
+    try std.testing.expectError(error.UnsafeUrl, buildRemoteCapacityCommand(gpa, .{
+        .remote_bin = "z",
+        .mode = "A",
+        .conns = 1,
+        .duration_s = 1,
+        .interval_s = 1,
+        .bind_ip = "1.2.3.4",
+        .url = "http://x/'; rm -rf /; '",
+        .timeout_s = 5,
+    }));
+    // 配置面（bind_ip）含单引号时必须被 '\'' 序列安全转义而不是逃逸
+    const q = try buildRemoteCapacityCommand(gpa, .{
+        .remote_bin = "z",
+        .mode = "A",
+        .conns = 1,
+        .duration_s = 1,
+        .interval_s = 1,
+        .bind_ip = "1.2.3.4'x",
+        .url = "http://x/",
+        .timeout_s = 5,
+    });
+    defer gpa.free(q);
+    try std.testing.expect(std.mem.indexOf(u8, q, "'\\''") != null);
 }

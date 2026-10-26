@@ -66,9 +66,16 @@ jobs:
         working-directory: zlbench
         run: zig build test --summary all
 
-      - name: Build release binary
+      - name: Build debug binary (gates below run against the safety-checked build)
         working-directory: zlbench
-        run: zig build -Doptimize=ReleaseFast
+        run: zig build
+
+      # Release 冒烟（评审 P3-16）：构建到独立 prefix，绝不覆盖 zig-out 的 Debug 产物。
+      # 以前这一步直接在 zig-out 里把 Debug 换成 ReleaseFast，导致后面所有门禁"以为自己在
+      # 测带运行时安全检查的构建"，实际测的是优化构建——越界在 ReleaseFast 下是静默错值。
+      - name: Release smoke gate (ReleaseFast, isolated prefix + CLI/JSON re-run)
+        working-directory: zlbench
+        run: bash scripts/test_release_smoke.sh
 
       # 配置模板漂移门禁：zlbench.toml.example 必须等价于 `zlbench init` 的输出。
       # 否则示例里的 repeat/stop_on_fail 之类的键会慢慢与真实解析器脱节，

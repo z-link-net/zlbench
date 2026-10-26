@@ -29,6 +29,10 @@ pub const ClusterConfig = struct {
     // P1-5: Agent 模式——通过 HTTP RPC 分发任务到常驻 Agent，而非 SSH
     use_agent_mode: bool = false,
     agent_port: u16 = 9091,
+    /// 分发前远端构建 sha 一致性门（fail-closed）；仅开发机自证场景可关
+    sha_check: bool = true,
+    /// ssh StrictHostKeyChecking: no | accept-new | yes | strict；未知值回落 no
+    host_key_policy: []const u8 = "no",
 
     pub fn getEndpoints(self: *const ClusterConfig, allocator: std.mem.Allocator) ![]Endpoint {
         var list: std.ArrayListUnmanaged(Endpoint) = .empty;
@@ -215,6 +219,8 @@ pub const ZlbenchConfig = struct {
         // P1-5: Agent 模式配置
         if (doc.getBool("cluster", "agent_mode")) |am| cfg.cluster.use_agent_mode = am;
         if (doc.getInt("cluster", "agent_port")) |ap| cfg.cluster.agent_port = @intCast(ap);
+        if (doc.getBool("cluster", "sha_check")) |v| cfg.cluster.sha_check = v;
+        if (doc.getString("cluster", "host_key_policy")) |v| cfg.cluster.host_key_policy = v;
 
         // [[cluster.generators]]
         var gens_list: std.ArrayListUnmanaged(Generator) = .empty;

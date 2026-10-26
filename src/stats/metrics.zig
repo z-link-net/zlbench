@@ -458,6 +458,64 @@ pub const WorkerMetrics = struct {
     }
 };
 
+/// 分布式单个 endpoint/节点的明细快照（供 --json 的 "nodes" 数组与报表消费）。
+///
+/// 内存所有权：host/bind_ip 借用 ZlbenchConfig 内部字符串（其生命周期覆盖到
+/// main.zig 打印完成，runDistributed 只拷贝这些切片、不拥有它们）；error_msg 是
+/// runDistributed dupe 出来的**独立所有权**，必须经 AggregatedMetrics.freePerNode 释放。
+/// 单机路径与非采集路径下整份数组不存在（per_node == null），不产生任何堆占用。
+pub const PerNodeMetric = struct {
+    host: []const u8,
+    bind_ip: []const u8,
+    conns: usize,
+    success: bool,
+    qps: f64,
+    p99_ms: f64,
+    requests_sent: u64,
+    requests_completed: u64,
+    requests_failed: u64,
+    requests_aborted_at_stop: u64,
+    status_2xx: u64,
+    errors_connect: u64,
+    errors_timeout: u64,
+    errors_read_write: u64,
+    error_msg: ?[]const u8,
+};
+
+/// 把 s 写成 JSON 字符串字面量（含引号与转义）放进 buf，返回其切片；溢出返回 null。
+/// fail-closed：宁可让调用方判定"放不下"而放弃整份输出，也不吐半截非法 JSON。
+fn quoteJsonField(buf: []u8, s: []const u8) ?[]const u8 {
+    if (buf.len < 2) return null;
+    var i: usize = 1;
+    buf[0] = '"';
+    for (s) |ch| {
+        var tmp = [1]u8{ch};
+        var piece: []const u8 = undefined;
+        switch (ch) {
+            '"' => piece = "\\\"",
+            '\\' => piece = "\\\\",
+            '\n' => piece = "\\n",
+            '\r' => piece = "\\r",
+            '\t' => piece = "\\t",
+            else => {
+                if (ch < 0x20) {
+                    if (i + 6 > buf.len - 1) return null; // \u00xx 固定 6 字节，预留收尾引号
+                    const r = std.fmt.bufPrint(buf[i..], "\\u{x:0>4}", .{ch}) catch return null;
+                    i += r.len;
+                    continue;
+                }
+                piece = tmp[0..];
+            },
+        }
+        if (i + piece.len > buf.len - 1) return null;
+        @memcpy(buf[i..][0..piece.len], piece);
+        i += piece.len;
+    }
+    if (i + 1 > buf.len) return null;
+    buf[i] = '"';
+    return buf[0 .. i + 1];
+}
+
 /// 聚合所有 Worker 线程后的全局统计报表
 pub const AggregatedMetrics = struct {
     total_workers: usize = 0,
@@ -472,6 +530,8 @@ pub const AggregatedMetrics = struct {
     requests_inflight: u64 = 0,
     valid: bool = false,
     validity_reason: []const u8 = "not_evaluated",
+    /// true = 被 SIGINT/SIGTERM 提前中止，本报表为部分数据（口径见 README）
+    aborted: bool = false,
     status_2xx: u64 = 0,
     status_3xx: u64 = 0,
     status_4xx: u64 = 0,
@@ -506,6 +566,10 @@ pub const AggregatedMetrics = struct {
     client_retrans_segs: u64 = 0,
     client_rss_kb_peak: u64 = 0,
     client_fds_peak: u64 = 0,
+
+    /// 分布式各 endpoint 明细；仅 runDistributed(collect_per_node=true) 时填充，
+    /// 其余路径（单机、ladder/soak/adaptive/capacity 的子聚合）恒为 null，不持有堆。
+    per_node: ?[]PerNodeMetric = null,
 
     latency: LatencyHistogram = .{},
     latency_co: LatencyHistogram = .{},
@@ -572,6 +636,18 @@ pub const AggregatedMetrics = struct {
         }
     }
 
+    /// 释放 runDistributed 挂进来的 per-node 明细（error_msg 的 dupe + 数组本身）。
+    /// host/bind_ip 是借用 config 的字符串，不在此释放；单机路径 per_node==null 时为空操作。
+    /// 只有显式开启 collect_per_node 的调用方（run -D --json 主路径）会持有堆，必须调用本函数。
+    pub fn freePerNode(self: *AggregatedMetrics, allocator: std.mem.Allocator) void {
+        const nodes = self.per_node orelse return;
+        for (nodes) |*n| {
+            if (n.error_msg) |m| allocator.free(m);
+        }
+        allocator.free(nodes);
+        self.per_node = null;
+    }
+
     fn computeValidityReason(self: *const AggregatedMetrics, status_total: u64, terminal: u64, tolerate_errors: bool) []const u8 {
         if (!std.math.isFinite(self.duration_s) or self.duration_s <= 0.0) return "invalid_measurement_window";
         if (self.requests_sent == 0) return "zero_requests_sent";
@@ -602,6 +678,7 @@ pub const AggregatedMetrics = struct {
             self.requests_failed, self.requests_aborted_at_stop, self.requests_inflight, self.status_2xx,
         });
         std.debug.print("Sample valid:   {s} ({s})\n", .{ if (self.valid) "true" else "false", self.validity_reason });
+        if (self.aborted) std.debug.print("!!! 报表为部分数据：运行被 SIGINT/SIGTERM 提前中止\n", .{});
         std.debug.print("Throughput:     {d:.2} req/sec (recv {d:.2} MB/s, bidi {d:.2} MB/s)\n", .{ self.qps, self.throughput_mb_s, self.throughput_bidi_mb_s });
         if (self.client_samples > 0) {
             std.debug.print("Client Side:    {s} (cpu peak {d:.0}%, softnet drops {d}, retrans {d}, rss {d} MB, fds {d})\n", .{
@@ -750,6 +827,7 @@ pub const AggregatedMetrics = struct {
             \\  "requests_aborted_at_stop": {d},
             \\  "requests_inflight": {d},
             \\  "valid": {},
+            \\  "aborted": {},
             \\  "validity_reason": "{s}",
             \\  "latency_samples": {d},
             \\  "failed_latency_samples": {d},
@@ -780,6 +858,7 @@ pub const AggregatedMetrics = struct {
             self.requests_aborted_at_stop,
             self.requests_inflight,
             self.valid,
+            self.aborted,
             self.validity_reason,
             self.latency.count,
             self.failure_latency.count,
@@ -855,8 +934,6 @@ pub const AggregatedMetrics = struct {
             \\  }},
             \\  "latency_stats": {{ "count": {d}, "sum_ns": {d}, "min_ns": {d}, "max_ns": {d} }},
             \\  "latency_buckets": "{s}"
-            \\}}
-            \\
         , .{
             co_min_ms,
             co_mean_ms,
@@ -875,6 +952,75 @@ pub const AggregatedMetrics = struct {
             return;
         };
         n += part3.len;
+
+        // per-node 明细数组（仅分布式采集路径非空）。单机路径不进入此分支，
+        // 保持既有 JSON 字段集合完全不变，向后兼容既有 CI 消费方。
+        if (self.per_node) |nodes| {
+            if (nodes.len > 0) {
+                const nh = std.fmt.bufPrint(json_buf[n..], ",\n  \"nodes\": [\n", .{}) catch {
+                    std.debug.print("FATAL: printJson overflow writing nodes header; emitting no JSON — gate must fail-closed.\n", .{});
+                    return;
+                };
+                n += nh.len;
+                for (nodes, 0..) |nd, i| {
+                    if (i > 0) {
+                        const cm = std.fmt.bufPrint(json_buf[n..], ",\n", .{}) catch {
+                            std.debug.print("FATAL: printJson overflow writing node separator; emitting no JSON — gate must fail-closed.\n", .{});
+                            return;
+                        };
+                        n += cm.len;
+                    }
+                    var hb: [160]u8 = undefined;
+                    var bb: [160]u8 = undefined;
+                    var eb: [1024]u8 = undefined;
+                    const host_j = quoteJsonField(&hb, nd.host) orelse {
+                        std.debug.print("FATAL: printJson node host too long; emitting no JSON — gate must fail-closed.\n", .{});
+                        return;
+                    };
+                    const bind_j = quoteJsonField(&bb, nd.bind_ip) orelse {
+                        std.debug.print("FATAL: printJson node bind_ip too long; emitting no JSON — gate must fail-closed.\n", .{});
+                        return;
+                    };
+                    const err_j: []const u8 = if (nd.error_msg) |m| (quoteJsonField(&eb, m) orelse {
+                        std.debug.print("FATAL: printJson node error_msg too long; emitting no JSON — gate must fail-closed.\n", .{});
+                        return;
+                    }) else "null";
+                    const obj = std.fmt.bufPrint(json_buf[n..], "    {{ \"host\": {s}, \"bind_ip\": {s}, \"conns\": {d}, \"success\": {}, \"qps\": {d:.2}, \"p99_ms\": {d:.3}, \"requests_sent\": {d}, \"requests_completed\": {d}, \"requests_failed\": {d}, \"requests_aborted_at_stop\": {d}, \"status_2xx\": {d}, \"errors_connect\": {d}, \"errors_timeout\": {d}, \"errors_read_write\": {d}, \"error_msg\": {s} }}", .{
+                        host_j,
+                        bind_j,
+                        nd.conns,
+                        nd.success,
+                        nd.qps,
+                        nd.p99_ms,
+                        nd.requests_sent,
+                        nd.requests_completed,
+                        nd.requests_failed,
+                        nd.requests_aborted_at_stop,
+                        nd.status_2xx,
+                        nd.errors_connect,
+                        nd.errors_timeout,
+                        nd.errors_read_write,
+                        err_j,
+                    }) catch {
+                        std.debug.print("FATAL: printJson overflow writing node entry; emitting no JSON — gate must fail-closed.\n", .{});
+                        return;
+                    };
+                    n += obj.len;
+                }
+                const ncl = std.fmt.bufPrint(json_buf[n..], "\n  ]", .{}) catch {
+                    std.debug.print("FATAL: printJson overflow closing nodes; emitting no JSON — gate must fail-closed.\n", .{});
+                    return;
+                };
+                n += ncl.len;
+            }
+        }
+
+        // 根对象收尾：part3 以 "latency_buckets" 行（含结尾换行）结束，这里补 '}'。
+        const tail = std.fmt.bufPrint(json_buf[n..], "}}\n", .{}) catch {
+            std.debug.print("FATAL: printJson overflow writing closing brace; emitting no JSON — gate must fail-closed.\n", .{});
+            return;
+        };
+        n += tail.len;
 
         _ = std.c.write(1, json_buf[0..n].ptr, n);
     }
@@ -1129,4 +1275,67 @@ test "HistogramSnapshot publishes and reads consistent copies" {
     try std.testing.expect(snap.read(&out));
     try std.testing.expectEqual(@as(u64, 2), out.count);
     try std.testing.expectEqual(hist.bucketTotal(), out.bucketTotal());
+}
+
+test "quoteJsonField escapes control chars and fails closed on overflow" {
+    var buf: [32]u8 = undefined;
+    const a = quoteJsonField(&buf, "192.168.2.31").?;
+    try std.testing.expectEqualStrings("\"192.168.2.31\"", a);
+    // 双引号与反斜杠各自转义成两字节
+    const b = quoteJsonField(&buf, "a\"b\\c").?;
+    try std.testing.expectEqualStrings("\"a\\\"b\\\\c\"", b);
+    // 换行转成 \n（两字节字面量，不是真换行）
+    const c = quoteJsonField(&buf, "x\ny").?;
+    try std.testing.expectEqualStrings("\"x\\ny\"", c);
+    // 恰好放下："ab" → "ab" 共 4 字节
+    var exact: [4]u8 = undefined;
+    const e = quoteJsonField(&exact, "ab").?;
+    try std.testing.expectEqualStrings("\"ab\"", e);
+    // 溢出必须返回 null（绝不做半截取值）
+    var tiny: [4]u8 = undefined;
+    try std.testing.expect(quoteJsonField(&tiny, "toolong") == null);
+}
+
+test "freePerNode releases dupe'd error_msg and the array" {
+    const a = std.testing.allocator;
+    const nodes = try a.alloc(PerNodeMetric, 2);
+    nodes[0] = .{
+        .host = "192.168.2.31",
+        .bind_ip = "192.168.2.34",
+        .conns = 20,
+        .success = true,
+        .qps = 1200.0,
+        .p99_ms = 3.0,
+        .requests_sent = 100,
+        .requests_completed = 100,
+        .requests_failed = 0,
+        .requests_aborted_at_stop = 0,
+        .status_2xx = 100,
+        .errors_connect = 0,
+        .errors_timeout = 0,
+        .errors_read_write = 0,
+        .error_msg = null,
+    };
+    nodes[1] = .{
+        .host = "192.168.2.32",
+        .bind_ip = "192.168.2.36",
+        .conns = 20,
+        .success = false,
+        .qps = 0.0,
+        .p99_ms = 0.0,
+        .requests_sent = 0,
+        .requests_completed = 0,
+        .requests_failed = 0,
+        .requests_aborted_at_stop = 0,
+        .status_2xx = 0,
+        .errors_connect = 0,
+        .errors_timeout = 0,
+        .errors_read_write = 0,
+        .error_msg = try a.dupe(u8, "ssh exec failed"),
+    };
+    var agg = AggregatedMetrics{ .per_node = nodes };
+    agg.freePerNode(a);
+    try std.testing.expect(agg.per_node == null);
+    // host/bind_ip 是静态字面量、不该被 free；error_msg 的 dupe 必须归还，
+    // testing.allocator 会在测试结束断言全部内存已释放（否则报泄漏）。
 }

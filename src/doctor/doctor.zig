@@ -437,7 +437,7 @@ pub fn runDoctor(
     for (hosts) |host| {
         var cmd_buf: [256]u8 = undefined;
         const remote_cmd = std.fmt.bufPrint(&cmd_buf, "{s} doctor --json", .{zl_cfg.cluster.remote_bin}) catch continue;
-        const res = cluster.execSsh(allocator, zl_cfg.cluster.bind_ip, host, remote_cmd) catch |err| {
+        const res = cluster.execSsh(allocator, zl_cfg.cluster.bind_ip, host, remote_cmd, .{ .host_key_policy = zl_cfg.cluster.host_key_policy }) catch |err| {
             std.debug.print("  [✗] Failed to run doctor on remote host {s}: {}\n\n", .{ host, err });
             continue;
         };
