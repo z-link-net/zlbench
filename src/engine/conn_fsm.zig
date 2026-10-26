@@ -89,6 +89,10 @@ pub fn openStreamSocket(self: anytype, buf_size: c_int) c_int {
     _ = c.setsockopt(sock, c.SOL_SOCKET, c.SO_REUSEADDR, &one, @sizeOf(c_int));
     _ = c.setsockopt(sock, c.SOL_SOCKET, c.SO_RCVBUF, &buf_size, @sizeOf(c_int));
     _ = c.setsockopt(sock, c.SOL_SOCKET, c.SO_SNDBUF, &buf_size, @sizeOf(c_int));
+    // P3-14: TCP Fast Open——如果连接对象有 tcp_fast_open 字段且为 true，启用 TFO
+    if (@hasField(@TypeOf(self.*), "tcp_fast_open") and self.tcp_fast_open) {
+        _ = c.setsockopt(sock, c.IPPROTO_TCP, 29, &one, @sizeOf(c_int)); // TCP_FASTOPEN_CONNECT=29
+    }
 
     if (self.bind_ip) |bip| {
         // IP_BIND_ADDRESS_NO_PORT (Linux 4.2+): 延迟本地短暂端口分配至 connect()，防止

@@ -27,7 +27,8 @@ pub const WsConnection = struct {
     state: WsState = .DISCONNECTED,
     sec_key: [24]u8 = [_]u8{0} ** 24,
     expected_accept: [28]u8 = [_]u8{0} ** 28,
-    send_buf: [4096]u8 = undefined,
+    // P0-1: 4KB → 16KB：支持更大 payload 的 WebSocket 帧（含 4 字节 mask + 帧头），避免大 payload 静默截断
+    send_buf: [16384]u8 = undefined,
     send_len: usize = 0,
     send_pos: usize = 0,
     recv_buf: [32768]u8 = undefined,
@@ -62,7 +63,7 @@ pub fn runWebSocketEngine(
     allocator: std.mem.Allocator,
     cfg: cli.Config,
     metrics: *metrics_mod.WorkerMetrics,
-    stop_flag: *const bool,
+    stop_flag: *const std.atomic.Value(bool),
 ) !void {
     const conns_count = if (cfg.connections > 0) cfg.connections else 10;
     const is_tls = cfg.url.is_tls;
@@ -112,7 +113,7 @@ pub fn runWebSocketEngine(
     const duration_ns = @as(u64, @intFromFloat(cfg.duration_s * 1_000_000_000.0));
     var last_maintain_ns = start_ns;
 
-    while (!stop_flag.*) {
+    while (!stop_flag.load(.acquire)) {
         const now = time.nanoTimestamp();
         if (now - start_ns >= duration_ns) break;
 
@@ -193,6 +194,10 @@ fn startWsConnect(
     // TCP_NODELAY
     const one: c_int = 1;
     _ = c.setsockopt(sock_fd, c.IPPROTO_TCP, c.TCP_NODELAY, &one, @sizeOf(c_int));
+    // P3-14: TCP Fast Open
+    if (cfg.tcp_fast_open) {
+        _ = c.setsockopt(sock_fd, c.IPPROTO_TCP, 29, &one, @sizeOf(c_int)); // TCP_FASTOPEN_CONNECT=29
+    }
 
     // 绑定可选本地源 IP
     if (cfg.bind_ip) |bip| {
@@ -249,6 +254,11 @@ fn flushWsSend(conn: *WsConnection) void {
         if (n <= 0) break;
         conn.send_pos += @intCast(n);
     }
+    // P0-2: 全部发送完毕后重置缓冲，让后续帧从 0 开始追加
+    if (conn.send_pos >= conn.send_len) {
+        conn.send_len = 0;
+        conn.send_pos = 0;
+    }
 }
 
 /// 令牌桶限速检查：返回 true 表示获得令牌可发送
@@ -274,16 +284,31 @@ fn sendNextWsFrame(conn: *WsConnection, cfg: cli.Config, metrics: *metrics_mod.W
 
     conn.last_send_ns = time.nanoTimestamp();
     conn.ping_in_flight = false; // 正常帧清除 ping 等待
-    const payload = if (cfg.data) |d| d else "ping";
+    // P2-8: --payload-size 支持——生成指定大小的随机载荷
+    var payload_buf: [16384]u8 = undefined;
+    const payload = blk: {
+        if (cfg.data) |d| break :blk d;
+        if (cfg.payload_size > 0) {
+            const sz = @min(cfg.payload_size, payload_buf.len);
+            // 伪随机填充（确定性：基于 fd + 时间戳避免可预测模式）
+            const seed = @as(u64, @intCast(conn.fd)) ^ @as(u64, @bitCast(time.nanoTimestamp()));
+            var prng = std.Random.DefaultPrng.init(seed);
+            prng.random().bytes(payload_buf[0..sz]);
+            break :blk payload_buf[0..sz];
+        }
+        break :blk "ping";
+    };
     const header = ws_frame.FrameHeader{
         .fin = true,
         .opcode = .text,
         .masked = true,
         .payload_len = payload.len,
     };
-    const encoded_len = ws_frame.encodeFrame(header, payload, &conn.send_buf) catch return;
-    conn.send_len = encoded_len;
-    conn.send_pos = 0;
+    // P0-2: 追加到 send_buf 尾部（而非覆盖），支持批量编码多帧
+    const avail = conn.send_buf.len - conn.send_len;
+    if (avail < payload.len + 14) return; // 空间不足，等下一轮 flush
+    const encoded_len = ws_frame.encodeFrame(header, payload, conn.send_buf[conn.send_len..]) catch return;
+    conn.send_len += encoded_len;
     metrics.requests_sent += 1;
 }
 
@@ -297,9 +322,11 @@ fn sendWsPing(conn: *WsConnection) void {
         .masked = true,
         .payload_len = 0,
     };
-    const encoded_len = ws_frame.encodeFrame(header, "", &conn.send_buf) catch return;
-    conn.send_len = encoded_len;
-    conn.send_pos = 0;
+    // P0-2: 追加到 send_buf 尾部，与 sendNextWsFrame 一致的批量模式
+    const avail = conn.send_buf.len - conn.send_len;
+    if (avail < 14) return;
+    const encoded_len = ws_frame.encodeFrame(header, "", conn.send_buf[conn.send_len..]) catch return;
+    conn.send_len += encoded_len;
 }
 
 fn driveWsTlsHandshake(
@@ -366,8 +393,10 @@ fn handleWsWritable(
 
     if (conn.state == .OPEN) {
         flushWsSend(conn);
-        if (conn.send_pos >= conn.send_len) {
+        // P0-2: 批量编码——一次 EPOLLOUT 尽量填满 send_buf 再 flush，减少 per-frame send 系统调用
+        while (conn.send_pos >= conn.send_len and conn.send_len < conn.send_buf.len / 2) {
             sendNextWsFrame(conn, cfg, metrics, rate_per_conn);
+            if (conn.send_len == 0) break; // 限速或编码失败
             flushWsSend(conn);
         }
     }
@@ -467,8 +496,8 @@ fn handleWsReadable(
             }
             conn.recv_len -= total_frame_len;
 
-            // 接收完成触发下一个发送
-            if (conn.send_pos >= conn.send_len) {
+            // 接收完成触发下一个发送（批量模式：追加到 send_buf 尾部）
+            if (conn.send_pos >= conn.send_len and conn.send_len < conn.send_buf.len / 2) {
                 sendNextWsFrame(conn, cfg, metrics, 0.0);
                 flushWsSend(conn);
             }

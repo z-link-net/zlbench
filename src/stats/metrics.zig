@@ -53,7 +53,10 @@ pub const LatencyHistogram = struct {
         self.sum_ns += other.sum_ns;
         if (other.min_ns < self.min_ns) self.min_ns = other.min_ns;
         if (other.max_ns > self.max_ns) self.max_ns = other.max_ns;
+        // P0-3: 跳过空桶——典型压测场景延迟集中在少数桶中（如 100~200 个），
+        // 全量 1536 桶遍历在多节点聚合时开销显著。只加非零桶。
         for (0..BUCKET_COUNT) |i| {
+            if (other.buckets[i] == 0) continue;
             self.buckets[i] += other.buckets[i];
         }
     }

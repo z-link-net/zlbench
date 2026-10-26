@@ -56,6 +56,8 @@ pub const Subcommand = enum {
     adaptive,
     ui,
     agent,
+    // P3-15: 事务链子命令
+    transaction,
     init,
     version,
     help,
@@ -73,6 +75,9 @@ pub const Subcommand = enum {
         if (std.mem.eql(u8, s, "adaptive")) return .adaptive;
         if (std.mem.eql(u8, s, "ui") or std.mem.eql(u8, s, "web")) return .ui;
         if (std.mem.eql(u8, s, "agent")) return .agent;
+        // P3-15: 事务链
+        if (std.mem.eql(u8, s, "transaction")) return .transaction;
+        if (std.mem.eql(u8, s, "tx")) return .transaction;
         if (std.mem.eql(u8, s, "init")) return .init;
         if (std.mem.eql(u8, s, "version") or std.mem.eql(u8, s, "--version") or std.mem.eql(u8, s, "-v")) return .version;
         if (std.mem.eql(u8, s, "help") or std.mem.eql(u8, s, "--help") or std.mem.eql(u8, s, "-h")) return .help;
@@ -187,6 +192,10 @@ pub const Config = struct {
     method: []const u8 = "GET",
     headers: []const []const u8 = &.{},
     data: ?[]const u8 = null,
+    // P2-8: WebSocket --payload-size 参数——生成指定大小的随机载荷替代默认 "ping"
+    payload_size: usize = 0,
+    // P3-14: TCP Fast Open 支持——在 SYN 中携带数据，省 1 RTT
+    tcp_fast_open: bool = false,
     // 放宽校验门禁：保留守恒/窗口检查，但忽略非 2xx 与传输错误导致的 fail-closed
     tolerate_errors: bool = false,
     verify_tls: bool = false,
@@ -445,6 +454,14 @@ pub const Config = struct {
                 if (!method_explicit) {
                     config.method = "POST";
                 }
+            } else if (std.mem.eql(u8, arg, "--payload-size")) {
+                // P2-8: WebSocket payload size (bytes)
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.payload_size = try std.fmt.parseInt(usize, args[i], 10);
+            } else if (std.mem.eql(u8, arg, "--tfo") or std.mem.eql(u8, arg, "--tcp-fast-open")) {
+                // P3-14: TCP Fast Open
+                config.tcp_fast_open = true;
             } else if (std.mem.eql(u8, arg, "-p") or std.mem.eql(u8, arg, "--proto")) {
                 i += 1;
                 if (i >= args.len) return error.MissingArgumentValue;

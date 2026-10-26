@@ -215,6 +215,94 @@ pub fn runLocalDoctor(allocator: std.mem.Allocator, target_iface: ?[]const u8) !
         }
     }
 
+    // P2-10: NIC 驱动与固件信息
+    const nic_driver_path = std.fmt.bufPrint(&if_path_buf, "/sys/class/net/{s}/device/driver/module/version", .{iface}) catch "";
+    if (nic_driver_path.len > 0) {
+        if (readTrimFile(allocator, nic_driver_path)) |drv_ver| {
+            try items.append(allocator, .{
+                .category = "Network Interface",
+                .name = try std.fmt.allocPrint(allocator, "{s} Driver Version", .{iface}),
+                .value = drv_ver,
+                .status = .pass,
+                .recommendation = null,
+            });
+        }
+    }
+
+    // P2-10: NIC PCI 地址（设备 ID）
+    const nic_pci_path = std.fmt.bufPrint(&if_path_buf, "/sys/class/net/{s}/device/uevent", .{iface}) catch "";
+    if (nic_pci_path.len > 0) {
+        if (readTrimFile(allocator, nic_pci_path)) |uevent| {
+            // 提取 PCI ID
+            var pci_id: []const u8 = "N/A";
+            if (std.mem.indexOf(u8, uevent, "PCI_ID=")) |id_idx| {
+                const line_end = std.mem.indexOfScalar(u8, uevent[id_idx..], '\n') orelse uevent[id_idx..].len;
+                pci_id = try allocator.dupe(u8, uevent[id_idx + 7 .. id_idx + line_end]);
+            } else {
+                pci_id = try allocator.dupe(u8, uevent[0..@min(uevent.len, 48)]);
+            }
+            try items.append(allocator, .{
+                .category = "Network Interface",
+                .name = try std.fmt.allocPrint(allocator, "{s} PCI Device ID", .{iface}),
+                .value = pci_id,
+                .status = .pass,
+                .recommendation = null,
+            });
+        }
+    }
+
+    // P2-10: GPU 硬件检测——扫描 /sys/class/drm/card*/device/uevent
+    var gpu_idx: u8 = 0;
+    while (gpu_idx < 8) : (gpu_idx += 1) {
+        var drm_buf: [128]u8 = undefined;
+        const drm_path = std.fmt.bufPrint(&drm_buf, "/sys/class/drm/card{d}/device/uevent", .{gpu_idx}) catch break;
+        if (readTrimFile(allocator, drm_path)) |uevent| {
+            // 提取 GPU 厂商信息
+            var gpu_name: []const u8 = "GPU";
+            var gpu_driver: []const u8 = "unknown";
+            if (std.mem.indexOf(u8, uevent, "DRIVER=")) |d_idx| {
+                const line_end = std.mem.indexOfScalar(u8, uevent[d_idx..], '\n') orelse uevent[d_idx..].len;
+                gpu_driver = try allocator.dupe(u8, uevent[d_idx + 7 .. d_idx + line_end]);
+            }
+            if (std.mem.indexOf(u8, uevent, "PCI_ID=")) |p_idx| {
+                const line_end = std.mem.indexOfScalar(u8, uevent[p_idx..], '\n') orelse uevent[p_idx..].len;
+                gpu_name = try allocator.dupe(u8, uevent[p_idx + 7 .. p_idx + line_end]);
+            }
+            try items.append(allocator, .{
+                .category = "GPU",
+                .name = try std.fmt.allocPrint(allocator, "GPU card{d}", .{gpu_idx}),
+                .value = try std.fmt.allocPrint(allocator, "{s} (driver: {s})", .{ gpu_name, gpu_driver }),
+                .status = .pass,
+                .recommendation = null,
+            });
+        }
+    }
+
+    // P2-10: NVIDIA GPU 检测（通过 nvidia-smi）
+    {
+        var threaded = std.Io.Threaded.init(allocator, .{});
+        defer threaded.deinit();
+        const io = threaded.io();
+        if (std.process.run(allocator, io, .{
+            .argv = &.{ "nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader" },
+        }) catch null) |res| {
+            defer allocator.free(res.stdout);
+            defer allocator.free(res.stderr);
+            if (res.term == .exited and res.term.exited == 0 and res.stdout.len > 0) {
+                var line_it = std.mem.tokenizeAny(u8, res.stdout, "\n");
+                while (line_it.next()) |line| {
+                    try items.append(allocator, .{
+                        .category = "GPU",
+                        .name = "NVIDIA GPU",
+                        .value = try allocator.dupe(u8, std.mem.trim(u8, line, " \t\r\n")),
+                        .status = .pass,
+                        .recommendation = null,
+                    });
+                }
+            }
+        }
+    }
+
     // 7. BPF 文件系统状态
     if (readTrimFile(allocator, "/proc/mounts")) |mounts| {
         const has_bpf = std.mem.indexOf(u8, mounts, "bpf /sys/fs/bpf") != null;

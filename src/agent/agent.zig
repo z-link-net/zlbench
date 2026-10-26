@@ -37,6 +37,8 @@ pub const AgentState = struct {
     p99_ms: f64 = 0.0,
     errors: u64 = 0,
     lock: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    // P3-16: Agent 鉴权 Token
+    api_token: ?[]const u8 = null,
 
     pub fn acquire(self: *AgentState) void {
         while (self.lock.swap(true, .acquire)) {
@@ -53,6 +55,17 @@ pub var global_agent_state = AgentState{};
 /// 启动常驻轻量 Daemon Agent（监听端口，提供 RPC 控制面）
 pub fn startAgentDaemon(allocator: std.mem.Allocator, bind_ip: []const u8, port: u16) !void {
     global_agent_state.port = port;
+
+    // P3-16: 从环境变量加载 API Token 进行鉴权
+    if (c.getenv("ZLBENCH_API_TOKEN")) |token_ptr| {
+        const token = std.mem.span(token_ptr);
+        if (token.len > 0) {
+            global_agent_state.api_token = allocator.dupe(u8, token) catch null;
+            if (global_agent_state.api_token != null) {
+                std.debug.print("Security:           [OK] API Token loaded from ZLBENCH_API_TOKEN env ({d} bytes)\n", .{token.len});
+            }
+        }
+    }
     // --host 同时作用于 ui/agent：agent_bind_ip 此前是死配置（永远绑 ::），此处补齐口径。
     const bind_all = std.mem.eql(u8, bind_ip, "0.0.0.0") or std.mem.eql(u8, bind_ip, "::") or bind_ip.len == 0;
 
@@ -254,6 +267,22 @@ fn handleAgentRpc(allocator: std.mem.Allocator, fd: c_int) !void {
             return sendAgentJson(fd, 200, resp_json);
         }
     } else if (std.mem.eql(u8, method, "POST")) {
+        // P3-16: 鉴权检查——如果配置了 API Token，验证 Authorization 头
+        if (global_agent_state.api_token != null) {
+            const expected = global_agent_state.api_token.?;
+            const auth_header = "Authorization: Bearer ";
+            if (std.mem.indexOf(u8, req, auth_header)) |ah_idx| {
+                const tok_start = ah_idx + auth_header.len;
+                const tok_end = std.mem.indexOfScalar(u8, req[tok_start..], '\r') orelse tok_start;
+                const provided = req[tok_start..tok_start + @min(tok_end, req.len - tok_start)];
+                if (!std.mem.eql(u8, provided, expected)) {
+                    return sendAgentJson(fd, 401, "{\"status\":\"error\",\"message\":\"invalid api token\"}");
+                }
+            } else {
+                return sendAgentJson(fd, 401, "{\"status\":\"error\",\"message\":\"missing authorization header\"}");
+            }
+        }
+
         if (std.mem.startsWith(u8, path, "/agent/v1/task/dispatch")) {
             return handleDispatch(allocator, fd, req);
         } else if (std.mem.startsWith(u8, path, "/agent/v1/task/stop")) {

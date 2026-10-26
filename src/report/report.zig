@@ -2,6 +2,7 @@ const std = @import("std");
 pub const html = @import("html.zig");
 pub const prometheus = @import("prometheus.zig");
 pub const markdown = @import("markdown.zig");
+pub const csv = @import("csv.zig");
 pub const metrics = @import("../stats/metrics.zig");
 
 pub const ReportMetadata = struct {
@@ -105,6 +106,20 @@ pub fn exportRunReports(
     meta: ReportMetadata,
     agg: *const metrics.AggregatedMetrics,
 ) !void {
+    try exportRunReportsFull(allocator, html_path, prom_path, md_path, null, null, meta, agg);
+}
+
+/// P2-11: 完整导出支持 CSV 和 JUnit XML 格式
+pub fn exportRunReportsFull(
+    allocator: std.mem.Allocator,
+    html_path: ?[]const u8,
+    prom_path: ?[]const u8,
+    md_path: ?[]const u8,
+    csv_path: ?[]const u8,
+    junit_path: ?[]const u8,
+    meta: ReportMetadata,
+    agg: *const metrics.AggregatedMetrics,
+) !void {
     if (html_path) |hp| {
         if (hp.len > 0) {
             var bw = BufferWriter{ .allocator = allocator };
@@ -130,6 +145,26 @@ pub fn exportRunReports(
             try markdown.writeRunMarkdown(&bw, meta, agg);
             try saveBufferToFile(allocator, mp, bw.list.items);
             std.debug.print("  [✓] CI Markdown summary exported:   {s}\n", .{mp});
+        }
+    }
+    // P2-11: CSV 格式导出
+    if (csv_path) |cp| {
+        if (cp.len > 0) {
+            var bw = BufferWriter{ .allocator = allocator };
+            defer bw.deinit();
+            try csv.writeRunCsv(&bw, meta, agg);
+            try saveBufferToFile(allocator, cp, bw.list.items);
+            std.debug.print("  [✓] CSV report exported:            {s}\n", .{cp});
+        }
+    }
+    // P2-11: JUnit XML 格式导出（CI 集成）
+    if (junit_path) |jp| {
+        if (jp.len > 0) {
+            var bw = BufferWriter{ .allocator = allocator };
+            defer bw.deinit();
+            try csv.writeRunJunitXml(&bw, meta, agg);
+            try saveBufferToFile(allocator, jp, bw.list.items);
+            std.debug.print("  [✓] JUnit XML report exported:      {s}\n", .{jp});
         }
     }
 }

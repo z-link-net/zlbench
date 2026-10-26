@@ -13,7 +13,7 @@ const WsGrpcThreadCtx = struct {
     cfg: cli.Config,
     assigned_conns: usize,
     wm: metrics.WorkerMetrics,
-    stop_flag: bool = false,
+    stop_flag: std.atomic.Value(bool) = .init(false),
 
     fn run(self: *WsGrpcThreadCtx) void {
         const now = time.nanoTimestamp();
@@ -204,7 +204,7 @@ fn runWsGrpcMultiThreaded(allocator: std.mem.Allocator, config: cli.Config, quie
     const measured_end = time.nanoTimestamp();
 
     // 通知所有线程停止
-    for (contexts) |*ctx| ctx.stop_flag = true;
+    for (contexts) |*ctx| ctx.stop_flag.store(true, .release);
     for (threads) |t| t.join();
 
     // 聚合各线程的 WorkerMetrics

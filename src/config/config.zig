@@ -26,6 +26,9 @@ pub const ClusterConfig = struct {
     ssh_user: []const u8 = "root",
     remote_bin: []const u8 = "/usr/local/bin/zlbench",
     generators: []const Generator = &.{},
+    // P1-5: Agent 模式——通过 HTTP RPC 分发任务到常驻 Agent，而非 SSH
+    use_agent_mode: bool = false,
+    agent_port: u16 = 9091,
 
     pub fn getEndpoints(self: *const ClusterConfig, allocator: std.mem.Allocator) ![]Endpoint {
         var list: std.ArrayListUnmanaged(Endpoint) = .empty;
@@ -196,8 +199,11 @@ pub const ZlbenchConfig = struct {
         // [cluster]
         if (doc.getString("cluster", "bind_ip")) |bip| cfg.cluster.bind_ip = bip;
         if (doc.getStringArray("cluster", "hosts")) |hosts| cfg.cluster.hosts = hosts;
-        if (doc.getString("cluster", "ssh_user")) |u| cfg.cluster.ssh_user = u;
-        if (doc.getString("cluster", "remote_bin")) |b| cfg.cluster.remote_bin = b;
+if (doc.getString("cluster", "ssh_user")) |u| cfg.cluster.ssh_user = u;
+if (doc.getString("cluster", "remote_bin")) |b| cfg.cluster.remote_bin = b;
+// P1-5: Agent 模式配置
+if (doc.getBool("cluster", "agent_mode")) |am| cfg.cluster.use_agent_mode = am;
+if (doc.getInt("cluster", "agent_port")) |ap| cfg.cluster.agent_port = @intCast(ap);
 
         // [[cluster.generators]]
         var gens_list: std.ArrayListUnmanaged(Generator) = .empty;

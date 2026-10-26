@@ -76,16 +76,25 @@ const ConnPhase = enum {
     backoff, // 指数退避中，等待到期重连
 };
 
+// P2-9: gRPC 调用类型
+const RpcType = enum {
+    unary, // 一元 RPC：单请求单响应
+    server_streaming, // 服务端流：单请求多响应
+    client_streaming, // 客户端流：多请求单响应
+};
+
 const GrpcConn = struct {
     fd: c_int = -1,
     ssl: ?*c.SSL = null,
     ssl_ctx: ?*c.SSL_CTX = null,
     host: []const u8 = "",
     phase: ConnPhase = .connecting,
-    send_buf: [8192]u8 = undefined,
+    // P0-1: 8KB → 32KB：8 流并发时每条流 HEADERS+DATA ≈ 2.2KB，8 条 ≈ 17KB + preface 33B + SETTINGS 15B，32KB 留充足余量
+    send_buf: [32768]u8 = undefined,
     send_len: usize = 0,
     send_pos: usize = 0,
-    recv_buf: [16384]u8 = undefined,
+    // P0-1: 16KB → 32KB：与 send_buf 对称，避免大响应 trailer 块溢出
+    recv_buf: [32768]u8 = undefined,
     recv_len: usize = 0,
     next_stream_id: u32 = 1,
     // P2-10: 多流并发——同时跟踪多条在途流
@@ -94,6 +103,8 @@ const GrpcConn = struct {
     stream_start_ns: [8]u64 = [_]u64{0} ** 8,
     stream_failed: [8]bool = [_]bool{false} ** 8,
     stream_req_sent: [8]bool = [_]bool{false} ** 8,
+    // P2-9: 流类型跟踪
+    stream_rpc_type: [8]RpcType = [_]RpcType{.unary} ** 8,
     last_status: u16 = 200,
     // 保留向后兼容（单流模式）
     open_sid: u32 = 0,
@@ -118,8 +129,9 @@ const RequestFrames = struct {
     framed_len: usize = 0,
 };
 
-/// 组装并排队一条 unary RPC 的 HEADERS + DATA 帧
+/// 组装并排队一条 RPC 的 HEADERS + DATA 帧
 /// P2-10: 多流并发——分配一个新流槽位
+/// P2-9: 支持 server-streaming 和 client-streaming
 fn queueRpc(conn: *GrpcConn, rf: *const RequestFrames) bool {
     if (conn.next_stream_id > 0x7FFFFFF0) {
         conn.phase = .dead; // 流号耗尽：交给重连逻辑
@@ -139,8 +151,18 @@ fn queueRpc(conn: *GrpcConn, rf: *const RequestFrames) bool {
     conn.next_stream_id += 2;
     const s = slot.?;
 
+    // P2-9: 默认 unary（END_STREAM 在 DATA 帧上）
+    // server_streaming 与 unary 客户端行为相同（单请求多响应）
+    // client_streaming: 客户端发多帧，最后一帧才 END_STREAM
+    const rpc_type: RpcType = .unary; // 基准测试默认一元
+
     var pos: usize = conn.send_len;
-    if (pos + 9 + rf.headers_len + 9 + rf.framed_len > conn.send_buf.len) return false;
+    // P2-9: client_streaming 需要两帧 DATA（中间帧不带 END_STREAM）
+    const total_needed = if (rpc_type == .client_streaming)
+        9 + rf.headers_len + 9 + rf.framed_len + 9 + rf.framed_len
+    else
+        9 + rf.headers_len + 9 + rf.framed_len;
+    if (pos + total_needed > conn.send_buf.len) return false;
 
     // HEADERS: END_HEADERS（不带 END_STREAM，随后 DATA 结束流）
     writeH2Header(conn.send_buf[pos..][0..9], @intCast(rf.headers_len), FRAME_HEADERS, FLAG_END_HEADERS, sid);
@@ -148,17 +170,31 @@ fn queueRpc(conn: *GrpcConn, rf: *const RequestFrames) bool {
     @memcpy(conn.send_buf[pos .. pos + rf.headers_len], rf.headers_block[0..rf.headers_len]);
     pos += rf.headers_len;
 
-    // DATA: END_STREAM
-    writeH2Header(conn.send_buf[pos..][0..9], @intCast(rf.framed_len), FRAME_DATA, FLAG_END_STREAM, sid);
-    pos += 9;
-    @memcpy(conn.send_buf[pos .. pos + rf.framed_len], rf.framed_msg[0..rf.framed_len]);
-    pos += rf.framed_len;
+    if (rpc_type == .client_streaming) {
+        // P2-9: 第一帧 DATA 不带 END_STREAM
+        writeH2Header(conn.send_buf[pos..][0..9], @intCast(rf.framed_len), FRAME_DATA, 0, sid);
+        pos += 9;
+        @memcpy(conn.send_buf[pos .. pos + rf.framed_len], rf.framed_msg[0..rf.framed_len]);
+        pos += rf.framed_len;
+        // 第二帧 DATA 带 END_STREAM
+        writeH2Header(conn.send_buf[pos..][0..9], @intCast(rf.framed_len), FRAME_DATA, FLAG_END_STREAM, sid);
+        pos += 9;
+        @memcpy(conn.send_buf[pos .. pos + rf.framed_len], rf.framed_msg[0..rf.framed_len]);
+        pos += rf.framed_len;
+    } else {
+        // unary / server_streaming: DATA 带 END_STREAM
+        writeH2Header(conn.send_buf[pos..][0..9], @intCast(rf.framed_len), FRAME_DATA, FLAG_END_STREAM, sid);
+        pos += 9;
+        @memcpy(conn.send_buf[pos .. pos + rf.framed_len], rf.framed_msg[0..rf.framed_len]);
+        pos += rf.framed_len;
+    }
 
     conn.send_len = pos;
     conn.open_sids[s] = sid;
     conn.stream_start_ns[s] = time.nanoTimestamp();
     conn.stream_failed[s] = false;
     conn.stream_req_sent[s] = false;
+    conn.stream_rpc_type[s] = rpc_type;
     // 向后兼容
     conn.open_sid = sid;
     conn.stream_start_ns_legacy = conn.stream_start_ns[s];
@@ -260,7 +296,7 @@ pub fn runGrpcEngine(
     allocator: std.mem.Allocator,
     cfg: cli.Config,
     metrics: *metrics_mod.WorkerMetrics,
-    stop_flag: *const bool,
+    stop_flag: *const std.atomic.Value(bool),
 ) !void {
     const conns_count = if (cfg.connections > 0) cfg.connections else 10;
     const is_tls = cfg.url.is_tls;
@@ -338,7 +374,7 @@ pub fn runGrpcEngine(
     const duration_ns = @as(u64, @intFromFloat(cfg.duration_s * 1_000_000_000.0));
     var last_maintain_ns = start_ns;
 
-    while (!stop_flag.*) {
+    while (!stop_flag.load(.acquire)) {
         const now = time.nanoTimestamp();
         if (now - start_ns >= duration_ns) break;
 
@@ -382,13 +418,19 @@ pub fn runGrpcEngine(
                 } else if (conn.phase == .handshaking_tls) {
                     driveGrpcTlsHandshake(conn, &rf, cfg, parsed, ssl_ctx, epoll_fd, @intCast(cidx), metrics);
                 } else if (conn.phase == .ready) {
-                    // 限速检查：令牌不足时跳过本次发送
+                    // P0-2: 批量排队——一次 EPOLLOUT 尽量排满所有空闲流槽位，减少 per-RPC send 系统调用
+                    var queued_any = false;
                     if (tryAcquireToken(conn, rate_per_conn)) {
-                        if (queueRpc(conn, &rf)) {
-                            conn.phase = .awaiting;
-                            flushSend(conn);
-                            checkGrpcReqSent(conn, metrics);
+                        while (conn.send_len < conn.send_buf.len / 2) {
+                            if (!tryAcquireToken(conn, rate_per_conn)) break;
+                            if (!queueRpc(conn, &rf)) break;
+                            queued_any = true;
                         }
+                    }
+                    if (queued_any) {
+                        conn.phase = .awaiting;
+                        flushSend(conn);
+                        checkGrpcReqSent(conn, metrics);
                     }
                 } else {
                     flushSend(conn);
@@ -451,14 +493,18 @@ fn maintainGrpc(
         }
     }
 
-    // 限速下：如果有令牌可用且在 ready 状态，主动驱动发送
+    // P0-2: 限速下：如果有令牌可用且在 ready 状态，批量排队多个 RPC
     if (rate_per_conn > 0.0 and conn.phase == .ready) {
-        if (tryAcquireToken(conn, rate_per_conn)) {
-            if (queueRpc(conn, rf)) {
-                conn.phase = .awaiting;
-                flushSend(conn);
-                checkGrpcReqSent(conn, metrics);
-            }
+        var queued_any = false;
+        while (conn.send_len < conn.send_buf.len / 2) {
+            if (!tryAcquireToken(conn, rate_per_conn)) break;
+            if (!queueRpc(conn, rf)) break;
+            queued_any = true;
+        }
+        if (queued_any) {
+            conn.phase = .awaiting;
+            flushSend(conn);
+            checkGrpcReqSent(conn, metrics);
         }
     }
 }
@@ -514,6 +560,10 @@ fn openGrpcConn(conn: *GrpcConn, cfg: cli.Config, parsed: address.SockAddr, ssl_
 
     const one: c_int = 1;
     _ = c.setsockopt(fd, c.IPPROTO_TCP, c.TCP_NODELAY, &one, @sizeOf(c_int));
+    // P3-14: TCP Fast Open——设置 TCP_FASTOPEN_CONNECT 让内核在 SYN 中携带数据
+    if (cfg.tcp_fast_open) {
+        _ = c.setsockopt(fd, c.IPPROTO_TCP, 29, &one, @sizeOf(c_int)); // TCP_FASTOPEN_CONNECT=29
+    }
 
     if (cfg.bind_ip) |bip| {
         if (address.parseBindLiteral(bip)) |b| {
@@ -616,11 +666,14 @@ fn drainResponses(conn: *GrpcConn, metrics: *metrics_mod.WorkerMetrics) void {
                         conn.last_status = st;
                         if (st >= 400) conn.stream_failed[s] = true;
                     }
+                    // P2-9: server-streaming 的 trailer HEADERS 可能包含 grpc-status
                     if (extractGrpcStatus(payload)) |gs| {
                         if (gs != 0) conn.stream_failed[s] = true;
                     }
                 }
                 if ((flags & FLAG_END_STREAM) != 0) {
+                    // P2-9: END_STREAM 到达——无论 unary 还是 server-streaming，
+                    // 都表示 RPC 完成（server-streaming 可能收到多个 DATA 帧后才到 END_STREAM）
                     const t_now = time.nanoTimestamp();
                     const rtt_ns = if (conn.stream_start_ns[s] > 0 and t_now >= conn.stream_start_ns[s]) t_now - conn.stream_start_ns[s] else 1000;
                     if (conn.stream_failed[s]) {

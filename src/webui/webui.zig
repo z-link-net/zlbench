@@ -494,6 +494,10 @@ fn handleClient(allocator: std.mem.Allocator, fd: c_int) !void {
         } else if (std.mem.startsWith(u8, raw_path, "/api/export") or std.mem.eql(u8, raw_path, "/metrics")) {
             try sendExportResponse(allocator, fd, raw_path);
             return;
+        } else if (std.mem.eql(u8, raw_path, "/ws/realtime")) {
+            // P2-12: WebSocket 实时推送端点
+            try handleWsRealtime(allocator, fd, req);
+            return;
         }
     } else if (std.mem.eql(u8, method, "POST")) {
         // 所有写操作端点统一鉴权
@@ -593,6 +597,99 @@ fn sendClusterNodesJson(allocator: std.mem.Allocator, fd: c_int) !void {
     }
     try list.appendSlice(allocator, "]}");
     try sendJsonResponse(fd, 200, list.items);
+}
+
+/// P2-12: WebSocket 实时推送——/ws/realtime 端点
+/// 握手成功后每 1 秒推送一次状态 JSON 帧，直到客户端断开
+fn handleWsRealtime(allocator: std.mem.Allocator, fd: c_int, req: []const u8) !void {
+    _ = allocator;
+
+    // 解析 Sec-WebSocket-Key
+    const key_marker = "Sec-WebSocket-Key: ";
+    const key_idx = std.mem.indexOf(u8, req, key_marker) orelse {
+        try sendJsonResponse(fd, 400, "{\"status\":\"error\",\"message\":\"missing WebSocket key\"}");
+        return;
+    };
+    const key_start = key_idx + key_marker.len;
+    const key_end = std.mem.indexOfScalar(u8, req[key_start..], '\r') orelse key_start + 24;
+    const ws_key = req[key_start .. key_start + key_end];
+
+    // 计算 Sec-WebSocket-Accept
+    const ws_frame = @import("../proto/websocket_frame.zig");
+    var sec_key: [24]u8 = [_]u8{0} ** 24;
+    var expected_accept: [28]u8 = [_]u8{0} ** 28;
+    const copy_len = @min(ws_key.len, 24);
+    @memcpy(sec_key[0..copy_len], ws_key[0..copy_len]);
+    ws_frame.computeSecWebSocketAccept(&sec_key, &expected_accept);
+
+    // 发送 101 Switching Protocols 握手响应
+    var resp_buf: [256]u8 = undefined;
+    const resp = try std.fmt.bufPrint(&resp_buf,
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\n\r\n",
+        .{expected_accept[0..28]},
+    );
+    _ = c.send(fd, resp.ptr, resp.len, 0);
+
+    // 循环推送状态帧，每 1 秒一次
+    while (true) {
+        var json_buf: [1024]u8 = undefined;
+        var json_str: []const u8 = "";
+
+        {
+            global_ui_state.lock.lock();
+            defer global_ui_state.lock.unlock();
+
+            var active_qps: f64 = 0.0;
+            var active_p99: f64 = 0.0;
+            var active_conns: usize = 0;
+            var active_errors: u64 = 0;
+            var active_elapsed: f64 = 0.0;
+
+            if (global_ui_state.job_count > 0) {
+                const last_job = &global_ui_state.jobs[global_ui_state.job_count - 1];
+                active_qps = last_job.qps;
+                active_p99 = last_job.p99_ms;
+                active_conns = last_job.concurrency;
+                active_errors = last_job.errors;
+                active_elapsed = last_job.elapsed_s;
+            }
+
+            json_str = std.fmt.bufPrint(&json_buf,
+                \\{{"running":{any},"qps":{d:.2},"p99_ms":{d:.2},"conns":{d},"errors":{d},"elapsed_s":{d:.1}}}
+            , .{
+                global_ui_state.running,
+                active_qps,
+                active_p99,
+                active_conns,
+                active_errors,
+                active_elapsed,
+            }) catch break;
+        }
+
+        // 编码为 WebSocket 文本帧（服务端→客户端，不 mask）
+        const header = ws_frame.FrameHeader{
+            .fin = true,
+            .opcode = .text,
+            .masked = false,
+            .payload_len = json_str.len,
+        };
+        var frame_buf: [1100]u8 = undefined;
+        const frame_len = ws_frame.encodeFrame(header, json_str, &frame_buf) catch break;
+
+        const sent = c.send(fd, frame_buf[0..frame_len].ptr, frame_len, 0);
+        if (sent <= 0) break; // 客户端断开
+
+        // 检查客户端是否发送了 close 帧
+        var peek_buf: [16]u8 = undefined;
+        const peek_n = c.recv(fd, &peek_buf, peek_buf.len, c.MSG_DONTWAIT);
+        if (peek_n > 0) {
+            // 检查是否 close 帧（opcode 0x8）
+            if (peek_n >= 1 and (peek_buf[0] & 0x0F) == 0x8) break;
+        }
+
+        // 休眠 1 秒
+        time.sleepNs(1_000_000_000);
+    }
 }
 
 fn sendStatusJson(allocator: std.mem.Allocator, fd: c_int) !void {

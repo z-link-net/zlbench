@@ -44,6 +44,12 @@ pub const ChaosResult = struct {
     burst_p99_ms: f64 = 0.0,
     success: bool,
     verdict: []const u8,
+    // P1-6: 类型特定指标
+    flood_established: usize = 0, // flood: 成功建立的洪水连接数
+    flood_elapsed_ms: f64 = 0.0, // flood: 建立连接耗时
+    partial_killed: usize = 0, // partial: 被终止的连接数
+    slowloris_held: usize = 0, // slowloris: 被占用的连接数
+    slowloris_hold_duration_s: f64 = 0.0, // slowloris: 占用持续时间
 };
 
 fn probeHttp(allocator: std.mem.Allocator, target_url: cli.ParsedUrl, target_ip: []const u8, bind_ip_opt: ?[]const u8) bool {
@@ -308,6 +314,8 @@ pub fn runChaos(
             }
             const flood_elapsed_ms = @as(f64, @floatFromInt(time.nanoTimestamp() - flood_start)) / 1_000_000.0;
             res.injected_events = flood_established;
+            res.flood_established = flood_established;
+            res.flood_elapsed_ms = flood_elapsed_ms;
             std.debug.print("    [✓] Flood established {d}/{d} new connections in {d:.1}ms\n", .{ flood_established, concurrency, flood_elapsed_ms });
 
             // 探测 SUT 是否仍然健康
@@ -349,6 +357,7 @@ pub fn runChaos(
                 }
             }
             res.injected_events = killed;
+            res.partial_killed = killed;
             std.debug.print("    [✓] Terminated {d} connections.\n", .{killed});
 
             // 验证剩余连接仍可工作
@@ -384,6 +393,8 @@ pub fn runChaos(
                 }
             }
             res.injected_events = slow_sent;
+            res.slowloris_held = slow_sent;
+            res.slowloris_hold_duration_s = 3.0;
             std.debug.print("    [✓] Sent partial headers on {d} connections.\n", .{slow_sent});
 
             // 等待 3 秒，保持连接占用
@@ -416,28 +427,109 @@ pub fn runChaos(
 }
 
 pub fn printChaosJson(res: ChaosResult) !void {
-    metrics.printStdout(
-        \\{{
-        \\  "chaos_type": "{s}",
-        \\  "concurrency": {d},
-        \\  "injected_events": {d},
-        \\  "sut_survived": {s},
-        \\  "recovery_time_ms": {d:.2},
-        \\  "burst_p99_ms": {d:.2},
-        \\  "success": {s},
-        \\  "verdict": "{s}"
-        \\}}
-        \\
-    , .{
-        @tagName(res.chaos_type),
-        res.concurrency,
-        res.injected_events,
-        if (res.sut_survived) "true" else "false",
-        res.recovery_time_ms,
-        res.burst_p99_ms,
-        if (res.success) "true" else "false",
-        res.verdict,
-    });
+    // P1-6: 按混沌类型输出完整指标
+    switch (res.chaos_type) {
+        .flood => {
+            metrics.printStdout(
+                \\{{
+                \\  "chaos_type": "{s}",
+                \\  "concurrency": {d},
+                \\  "flood_established": {d},
+                \\  "flood_elapsed_ms": {d:.2},
+                \\  "injected_events": {d},
+                \\  "sut_survived": {s},
+                \\  "recovery_time_ms": {d:.2},
+                \\  "success": {s},
+                \\  "verdict": "{s}"
+                \\}}
+                \\
+            , .{
+                @tagName(res.chaos_type),
+                res.concurrency,
+                res.flood_established,
+                res.flood_elapsed_ms,
+                res.injected_events,
+                if (res.sut_survived) "true" else "false",
+                res.recovery_time_ms,
+                if (res.success) "true" else "false",
+                res.verdict,
+            });
+        },
+        .partial => {
+            metrics.printStdout(
+                \\{{
+                \\  "chaos_type": "{s}",
+                \\  "concurrency": {d},
+                \\  "partial_killed": {d},
+                \\  "injected_events": {d},
+                \\  "sut_survived": {s},
+                \\  "recovery_time_ms": {d:.2},
+                \\  "success": {s},
+                \\  "verdict": "{s}"
+                \\}}
+                \\
+            , .{
+                @tagName(res.chaos_type),
+                res.concurrency,
+                res.partial_killed,
+                res.injected_events,
+                if (res.sut_survived) "true" else "false",
+                res.recovery_time_ms,
+                if (res.success) "true" else "false",
+                res.verdict,
+            });
+        },
+        .slowloris => {
+            metrics.printStdout(
+                \\{{
+                \\  "chaos_type": "{s}",
+                \\  "concurrency": {d},
+                \\  "slowloris_held": {d},
+                \\  "slowloris_hold_duration_s": {d:.1},
+                \\  "injected_events": {d},
+                \\  "sut_survived": {s},
+                \\  "recovery_time_ms": {d:.2},
+                \\  "success": {s},
+                \\  "verdict": "{s}"
+                \\}}
+                \\
+            , .{
+                @tagName(res.chaos_type),
+                res.concurrency,
+                res.slowloris_held,
+                res.slowloris_hold_duration_s,
+                res.injected_events,
+                if (res.sut_survived) "true" else "false",
+                res.recovery_time_ms,
+                if (res.success) "true" else "false",
+                res.verdict,
+            });
+        },
+        .kill, .stall => {
+            metrics.printStdout(
+                \\{{
+                \\  "chaos_type": "{s}",
+                \\  "concurrency": {d},
+                \\  "injected_events": {d},
+                \\  "sut_survived": {s},
+                \\  "recovery_time_ms": {d:.2},
+                \\  "burst_p99_ms": {d:.2},
+                \\  "success": {s},
+                \\  "verdict": "{s}"
+                \\}}
+                \\
+            , .{
+                @tagName(res.chaos_type),
+                res.concurrency,
+                res.injected_events,
+                if (res.sut_survived) "true" else "false",
+                res.recovery_time_ms,
+                res.burst_p99_ms,
+                if (res.success) "true" else "false",
+                res.verdict,
+            });
+        },
+    }
 }
 
 test "ChaosType.parse handles all chaos types" {

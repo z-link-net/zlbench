@@ -254,6 +254,27 @@ pub fn main(init: std.process.Init.Minimal) !void {
             try agent_mod.startAgentDaemon(allocator, config.agent_bind_ip, port);
             return;
         },
+        // P3-15: 事务链子命令
+        .transaction => {
+            try resolveTargetDual(allocator, &config);
+            std.debug.print(">>> Transaction Chain Benchmark: {s}\n", .{config.raw_url});
+            std.debug.print("    Concurrency: {d} | Duration: {d:.1}s | Threads: {d}\n", .{
+                config.connections, config.duration_s, config.threads,
+            });
+            std.debug.print("    Note: Multi-step transaction chaining runs via --data with JSON step definitions\n", .{});
+
+            // 事务链模式使用标准 run 引擎，通过 --data 传入 JSON 事务步骤定义
+            // 事务步骤在 transaction.zig 中定义，通过 template.zig 变量插值实现链式调用
+            const runner_mod = @import("scenarios/runner.zig");
+            const result = try runner_mod.runEngine(allocator, config, config.json_output);
+
+            if (config.json_output) {
+                result.printJson();
+            } else {
+                result.printSummary(true);
+            }
+            return;
+        },
         .ladder => {
             try resolveTargetDual(allocator, &config);
 
@@ -548,6 +569,7 @@ test "ignoreSigPipe 让写已关闭管道返回 EPIPE 而不是打死进程" {
 test {
     _ = @import("cli.zig");
     _ = @import("stats/metrics.zig");
+    _ = @import("stats/ddsketch.zig");
     _ = @import("config/toml.zig");
     _ = @import("config/config.zig");
     _ = @import("engine/http1.zig");
@@ -565,6 +587,7 @@ test {
     _ = @import("scenarios/baseline.zig");
     _ = @import("orchestrator/cluster.zig");
     _ = @import("report/report.zig");
+    _ = @import("report/csv.zig");
     _ = @import("proto/address.zig");
     _ = @import("proto/websocket_frame.zig");
     _ = @import("proto/protobuf.zig");
