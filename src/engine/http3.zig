@@ -51,6 +51,26 @@ pub const Http3State = enum {
     closed,
 };
 
+/// DefaultCryptoProvider 只持有 allocator、不含连接状态（AEAD/HP 上下文各连接独立
+/// 分配），因此进程内共享一个实例：省掉每连接一次堆分配，也避免每个连接都去覆写
+/// ngtcp2_crypto 的全局 provider 指针。进程退出不回收（单例，随进程消失）。
+/// 自旋锁：Zig 0.16 的 std.Thread.Mutex 已移除（异步锁需要 Io 实例），而这里只在建链
+/// 期用一次、临界区是「一个堆分配」，用 std.atomic.Mutex 自旋最省事（与 data plane
+/// 禁锁的约束无关：它不在任何网络热路径上）。
+var shared_prov_lock: std.atomic.Mutex = .unlocked;
+var shared_prov: ?*cp.DefaultCryptoProvider = null;
+
+fn sharedCryptoProvider() !*cp.DefaultCryptoProvider {
+    while (!shared_prov_lock.tryLock()) std.Thread.yield() catch {};
+    defer shared_prov_lock.unlock();
+    if (shared_prov == null) {
+        const p = try cp.DefaultCryptoProvider.create(std.heap.c_allocator);
+        ngtcp2_crypto.setCryptoProvider(p.provider());
+        shared_prov = p;
+    }
+    return shared_prov.?;
+}
+
 pub const Http3Conn = struct {
     id: usize,
     fd: c_int = -1,
@@ -65,6 +85,8 @@ pub const Http3Conn = struct {
     host: []const u8,
     path: []const u8,
 
+    /// 内核 socket 收发缓冲（0 = 协议默认 4MB）。由 worker 按 --sock-buf 注入。
+    sock_buf_bytes: c_int = 0,
     conn: ?*c.ngtcp2_conn = null,
     dcid: c.ngtcp2_cid = undefined,
     scid: c.ngtcp2_cid = undefined,
@@ -140,8 +162,7 @@ pub const Http3Conn = struct {
         // 双栈解析：IPv4/IPv6 字面量统一转 sockaddr_storage（fail-closed）
         const parsed = address.parseIpLiteral(target_ip, port) orelse return error.InvalidTargetIp;
 
-        const prov = try cp.DefaultCryptoProvider.create(allocator);
-        ngtcp2_crypto.setCryptoProvider(prov.provider());
+        const prov = try sharedCryptoProvider();
 
         var conn = Http3Conn{
             .id = id,
@@ -243,7 +264,7 @@ pub const Http3Conn = struct {
         }
         self.hs_flight.deinit(self.allocator);
         if (self.req_stream.len > 0) self.allocator.free(self.req_stream);
-        self.crypto_prov.destroy();
+        // crypto_prov 是进程内单例，不随连接销毁（见 sharedCryptoProvider）
         self.allocator.free(self.stream_slots);
     }
 
@@ -267,7 +288,9 @@ pub const Http3Conn = struct {
 
         const one: c_int = 1;
         _ = c.setsockopt(self.fd, c.SOL_SOCKET, c.SO_REUSEADDR, &one, @sizeOf(c_int));
-        const buf_size: c_int = 16 * 1024 * 1024;
+        // 默认 4MB（原 16MB）：QUIC 的 socket 缓冲是内核侧上限，-c 100 时 16MB 会
+        // 允许 GB 级突发占用；高 BDP 场景用 --sock-buf 显式放大
+        const buf_size: c_int = if (self.sock_buf_bytes > 0) self.sock_buf_bytes else 4 * 1024 * 1024;
         _ = c.setsockopt(self.fd, c.SOL_SOCKET, c.SO_RCVBUF, &buf_size, @sizeOf(c_int));
         _ = c.setsockopt(self.fd, c.SOL_SOCKET, c.SO_SNDBUF, &buf_size, @sizeOf(c_int));
 
@@ -711,7 +734,7 @@ pub const Http3Conn = struct {
             }
         }
         if (self.fd >= 0) {
-            _ = c.epoll_ctl(epoll_fd, c.EPOLL_CTL_DEL, self.fd, null);
+            if (epoll_fd >= 0) _ = c.epoll_ctl(epoll_fd, c.EPOLL_CTL_DEL, self.fd, null);
             _ = c.close(self.fd);
             self.fd = -1;
         }

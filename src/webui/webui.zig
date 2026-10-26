@@ -8,6 +8,7 @@ pub const adaptive = @import("../scenarios/adaptive.zig");
 pub const report_mod = @import("../report/report.zig");
 pub const metrics_mod = @import("../stats/metrics.zig");
 pub const time = @import("../stats/time.zig");
+pub const security = @import("../security/guard.zig");
 
 const c = @cImport({
     @cInclude("sys/types.h");
@@ -297,11 +298,22 @@ fn authorized(req: []const u8) bool {
     const raw = httpHeader(req, "authorization") orelse httpHeader(req, "x-api-token") orelse return false;
     var tok = raw;
     if (std.ascii.startsWithIgnoreCase(raw, "Bearer ")) tok = raw[7..];
-    return std.mem.eql(u8, std.mem.trim(u8, tok, " "), g_api_token);
+    return security.tokenEquals(g_api_token, std.mem.trim(u8, tok, " "));
 }
 
 pub fn startServer(allocator: std.mem.Allocator, host: []const u8, port: u16, zl_cfg: config_mod.ZlbenchConfig) !void {
     g_zl_cfg = &zl_cfg;
+    g_api_token = loadApiToken();
+    // b5f: 绑定到非回环地址却没有令牌 = 把压测执行器裸露给整个网络。
+    // 这类"方便调试"的默认值在真实事故里代价最高，直接在启动期 fail-closed。
+    if (!security.isLoopbackBind(host) and g_api_token.len == 0) {
+        std.debug.print(
+            "Security:           [FATAL] 控制面绑定 {s} 但 ZLBENCH_API_TOKEN 未设置 —— 拒绝启动。\n" ++
+                "                    仅本机使用：加 --host 127.0.0.1；跨机使用：先 export ZLBENCH_API_TOKEN=<token>\n",
+            .{if (host.len == 0) "::" else host},
+        );
+        return error.MissingApiToken;
+    }
     // 初始化 WebUI 静态资源目录（环境变量 ZLBENCH_WEBUI_DIR 可覆盖默认路径）
     if (c.getenv("ZLBENCH_WEBUI_DIR")) |env_dir| {
         const dir = std.mem.span(env_dir);
@@ -380,11 +392,16 @@ pub fn startServer(allocator: std.mem.Allocator, host: []const u8, port: u16, zl
         }
         break :blk DEFAULT_MAX_CONCURRENT;
     };
-    g_api_token = loadApiToken();
     if (g_api_token.len == 0) {
-        std.debug.print("Security:           [WARNING] ZLBENCH_API_TOKEN 未设置 —— CI/CD REST API 无鉴权，" ++ "仅可在可信内网运行！\n", .{});
+        std.debug.print("Security:           ZLBENCH_API_TOKEN 未设置 —— 仅回环可达，POST /api/* 无鉴权\n", .{});
     } else {
         std.debug.print("Security:           Bearer token auth ENABLED (POST /api/* requires Authorization header)\n", .{});
+    }
+    const allowlist = security.envAllowlist();
+    if (allowlist.len == 0) {
+        std.debug.print("Security:           target allowlist: OFF (set ZLBENCH_TARGET_ALLOWLIST to restrict benchmark targets)\n", .{});
+    } else {
+        std.debug.print("Security:           target allowlist: {s}\n", .{allowlist});
     }
     if (bind_all) {
         std.debug.print("Security:           [WARNING] 控制面监听全部接口 (0.0.0.0/::)，网络内可达；" ++
@@ -430,18 +447,18 @@ pub fn startServer(allocator: std.mem.Allocator, host: []const u8, port: u16, zl
 /// 线程入口：处理完客户端后递减并发计数器
 fn handleClientThread(allocator: std.mem.Allocator, fd: c_int) void {
     defer _ = g_concurrent_requests.fetchSub(1, .release);
-    defer _ = c.close(fd);
-    handleClient(allocator, fd) catch |err| {
+    // fd 所有权默认在本线程；阻塞式 CI 路径会把 fd 交给更深层工作线程，
+    // 此时 handleClient 会把 fd_owned 置 false —— 否则这里一关，工作线程只能写出空响应。
+    var fd_owned = true;
+    defer {
+        if (fd_owned) _ = c.close(fd);
+    }
+    handleClient(allocator, fd, &fd_owned) catch |err| {
         std.debug.print("WebUI API error: {any}\n", .{err});
     };
 }
 
-fn handleClient(allocator: std.mem.Allocator, fd: c_int) !void {
-    // fd 生命周期由 handleClientThread 管理（defer close），这里不再关闭。
-    // 阻塞式 CI API 会把 fd 所有权转移给更深层的工作线程，此时本函数提前 return 即可。
-    var owns_fd = false;
-    _ = &owns_fd;
-
+fn handleClient(allocator: std.mem.Allocator, fd: c_int, fd_owned: *bool) !void {
     var req_buf: [8192]u8 = undefined;
     const n = c.recv(fd, &req_buf, req_buf.len - 1, 0);
     if (n <= 0) return;
@@ -515,7 +532,7 @@ fn handleClient(allocator: std.mem.Allocator, fd: c_int) !void {
                 try sendJsonResponse(fd, 500, "{\"status\":\"error\",\"message\":\"failed to spawn worker\"}");
                 return;
             };
-            owns_fd = false; // fd 所有权移交给工作线程
+            fd_owned.* = false; // fd 所有权移交给工作线程
             return;
         } else if (std.mem.startsWith(u8, raw_path, "/api/v1/jobs") or std.mem.startsWith(u8, raw_path, "/api/jobs")) {
             // CI/CD 核心：异步 Job 提交出口
@@ -624,7 +641,8 @@ fn handleWsRealtime(allocator: std.mem.Allocator, fd: c_int, req: []const u8) !v
 
     // 发送 101 Switching Protocols 握手响应
     var resp_buf: [256]u8 = undefined;
-    const resp = try std.fmt.bufPrint(&resp_buf,
+    const resp = try std.fmt.bufPrint(
+        &resp_buf,
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\n\r\n",
         .{expected_accept[0..28]},
     );
@@ -997,6 +1015,17 @@ fn jobSpecTooLong(spec: ParsedJobSpec) ?[]const u8 {
     return null;
 }
 
+/// b5f: 目标白名单 + 云元数据地址拦截。返回 null 表示放行，否则是拒绝原因。
+/// 拒绝原因必须回给调用方——CI 里只看到 "400" 无法定位是哪里配错了。
+fn targetRejection(url: []const u8) ?[]const u8 {
+    return switch (security.checkTarget(url, security.envAllowlist())) {
+        .allowed => null,
+        .bad_scheme => "unsupported scheme (expect http/https/ws/wss/grpc/grpcs)",
+        .metadata_endpoint => "cloud metadata / link-local endpoint is blocked",
+        .not_allowlisted => "target host not in ZLBENCH_TARGET_ALLOWLIST",
+    };
+}
+
 fn prepareConfigForUrl(allocator: std.mem.Allocator, url: []const u8, concurrency: usize, duration_s: f64) !cli.Config {
     var cfg = cli.Config{
         .connections = concurrency,
@@ -1038,6 +1067,13 @@ fn serveBlockingBenchmark(allocator: std.mem.Allocator, fd: c_int, req: []const 
         var ebuf: [160]u8 = undefined;
         const emsg = std.fmt.bufPrint(&ebuf, "{{\"status\":\"error\",\"message\":\"field exceeds storage limit: {s}\"}}", .{field}) catch
             "{{\"status\":\"error\",\"message\":\"field exceeds storage limit\"}}";
+        try sendJsonResponse(fd, 400, emsg);
+        return;
+    }
+    if (targetRejection(job_spec.target_url)) |reason| {
+        var ebuf: [256]u8 = undefined;
+        const emsg = std.fmt.bufPrint(&ebuf, "{{\"status\":\"error\",\"message\":\"target rejected: {s}\"}}", .{reason}) catch
+            "{{\"status\":\"error\",\"message\":\"target rejected\"}}";
         try sendJsonResponse(fd, 400, emsg);
         return;
     }
@@ -1164,6 +1200,13 @@ fn handleAsyncJobSubmit(allocator: std.mem.Allocator, fd: c_int, req: []const u8
         var ebuf: [160]u8 = undefined;
         const emsg = std.fmt.bufPrint(&ebuf, "{{\"status\":\"error\",\"message\":\"field exceeds storage limit: {s}\"}}", .{field}) catch
             "{{\"status\":\"error\",\"message\":\"field exceeds storage limit\"}}";
+        try sendJsonResponse(fd, 400, emsg);
+        return;
+    }
+    if (targetRejection(job_spec.target_url)) |reason| {
+        var ebuf: [256]u8 = undefined;
+        const emsg = std.fmt.bufPrint(&ebuf, "{{\"status\":\"error\",\"message\":\"target rejected: {s}\"}}", .{reason}) catch
+            "{{\"status\":\"error\",\"message\":\"target rejected\"}}";
         try sendJsonResponse(fd, 400, emsg);
         return;
     }

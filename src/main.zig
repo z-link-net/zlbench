@@ -21,6 +21,9 @@ pub const agent_cluster = @import("orchestrator/agent_cluster.zig");
 const build_options = @import("build_options");
 const ZLBENCH_VERSION = build_options.version;
 pub const template = @import("scenarios/template.zig");
+pub const environ = @import("stats/environ.zig");
+pub const timeseries = @import("report/timeseries.zig");
+pub const saturation = @import("stats/saturation.zig");
 pub const transaction = @import("scenarios/transaction.zig");
 const posix_c = @cImport({
     @cInclude("fcntl.h");
@@ -236,6 +239,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
             var zl_cfg = try config_mod.ZlbenchConfig.loadDefaultOrFile(allocator, config.config_file);
             defer zl_cfg.deinit();
 
+            if (config.max_steps) |m| zl_cfg.adaptive.max_steps = m;
+
             const res = try adaptive.runAdaptive(allocator, zl_cfg, config);
             if (config.html_output != null or config.prom_output != null or config.markdown_output != null) {
                 try report.exportAdaptiveReports(allocator, config.html_output, config.prom_output, config.markdown_output, res);
@@ -246,25 +251,51 @@ pub fn main(init: std.process.Init.Minimal) !void {
             var zl_cfg = try config_mod.ZlbenchConfig.loadDefaultOrFile(allocator, config.config_file);
             defer zl_cfg.deinit();
 
-            try webui.startServer(allocator, config.ui_bind_ip, config.ui_port, zl_cfg);
+            // b5f: 控制面已打印明确的 FATAL 原因，这里不再抛 Zig 栈；用退出码 2 交给部署脚本判定
+            webui.startServer(allocator, config.ui_bind_ip, config.ui_port, zl_cfg) catch |err| switch (err) {
+                error.MissingApiToken => std.process.exit(2),
+                else => return err,
+            };
             return;
         },
         .agent => {
             const port = config.agent_port;
-            try agent_mod.startAgentDaemon(allocator, config.agent_bind_ip, port);
+            agent_mod.startAgentDaemon(allocator, config.agent_bind_ip, port) catch |err| switch (err) {
+                error.MissingApiToken => std.process.exit(2),
+                else => return err,
+            };
             return;
         },
         // P3-15: 事务链子命令
         .transaction => {
             try resolveTargetDual(allocator, &config);
-            std.debug.print(">>> Transaction Chain Benchmark: {s}\n", .{config.raw_url});
+
+            // b5g: transaction 目前只是原型（transaction.zig 里有步骤解析与 JSON 提取，
+            // 但多步串联尚未接进 runner）。此前这里声称"用 --data 传步骤即可跑链"，
+            // 实际把那段 JSON 当请求体发了一次 —— 用户会以为拿到了事务链指标。
+            // 把"没实现"说清楚，并对那段被承诺过的入参 fail-closed。
+            if (config.data) |payload| {
+                if (std.mem.indexOf(u8, payload, "\"steps\"") != null) {
+                    std.debug.print(
+                        "FATAL: transaction 多步步骤链尚未接入执行引擎（transaction.zig 仅为原型）。\n" ++
+                            "       拒绝把 steps JSON 当请求体发送，否则产出的是单请求指标而非事务链指标。\n" ++
+                            "       请改用 run/--data <body> 做单请求压测，或等待事务链实现。\n",
+                        .{},
+                    );
+                    std.process.exit(2);
+                }
+            }
+
+            std.debug.print(">>> Transaction Chain Benchmark [EXPERIMENTAL]: {s}\n", .{config.raw_url});
             std.debug.print("    Concurrency: {d} | Duration: {d:.1}s | Threads: {d}\n", .{
                 config.connections, config.duration_s, config.threads,
             });
-            std.debug.print("    Note: Multi-step transaction chaining runs via --data with JSON step definitions\n", .{});
+            std.debug.print(
+                "    Note: 步骤链未接入引擎 —— 本次等价于单请求 run，指标不代表事务链。\n",
+                .{},
+            );
 
-            // 事务链模式使用标准 run 引擎，通过 --data 传入 JSON 事务步骤定义
-            // 事务步骤在 transaction.zig 中定义，通过 template.zig 变量插值实现链式调用
+            // 事务链模式当前使用标准 run 引擎；步骤定义/变量插值能力见 transaction.zig（原型）
             const runner_mod = @import("scenarios/runner.zig");
             const result = try runner_mod.runEngine(allocator, config, config.json_output);
 
@@ -286,6 +317,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
             if (config.cooldown_s) |c| zl_cfg.ladder.cooldown_s = c;
             if (config.duration_explicit) zl_cfg.ladder.duration_s = config.duration_s;
             if (config.threads_explicit) zl_cfg.ladder.threads = config.threads;
+            if (config.repeat) |r| zl_cfg.ladder.repeat = r;
+            if (config.keep_going) zl_cfg.ladder.stop_on_fail = false;
 
             try ladder.runLadder(allocator, zl_cfg, config);
             return;
@@ -336,29 +369,101 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 std.debug.print("Running benchmark for {d:.1}s...\n", .{config.duration_s});
             }
 
-            const agg = if (config.distributed) blk: {
-                var zl_cfg = try config_mod.ZlbenchConfig.loadDefaultOrFile(allocator, config.config_file);
-                defer zl_cfg.deinit();
-                break :blk try cluster.runDistributed(allocator, zl_cfg, effective_config, false);
-            } else try runner.runEngine(allocator, effective_config, false);
+            var zl_cfg = try config_mod.ZlbenchConfig.loadDefaultOrFile(allocator, config.config_file);
+            defer zl_cfg.deinit();
 
-            if (config.json_output) {
-                agg.printJson();
-            } else {
-                agg.printSummary(config.show_latency);
+            // P3-2: 区间时序导出（CSV/JSONL）。分布式模式下各节点没有本地监控循环，
+            // 拿不到区间快照，直接跳过并告警——宁缺毋滥，不输出假曲线。
+            var ts_sink: ?timeseries.Sink = null;
+            if (config.timeseries_output) |path| {
+                if (config.distributed) {
+                    std.debug.print("warning: --timeseries is ignored in distributed mode (interval sampling is local-only)\n", .{});
+                } else {
+                    ts_sink = try timeseries.Sink.open(allocator, path);
+                }
+            }
+            defer if (ts_sink) |*s| s.close();
+
+            // P2-3: 客户端饱和监控——先撞墙的常常是发压机本身
+            var sat_monitor = saturation.Monitor.init();
+            var recorder = runner.SampleRecorder{
+                .allocator = allocator,
+                .sink = if (ts_sink != null) &ts_sink.? else null,
+                .monitor = if (config.distributed) null else &sat_monitor,
+                .keep = config.html_output != null,
+            };
+            defer recorder.deinit();
+            // 分布式模式没有本地区间采样：既不出时序，也不谎报客户端饱和
+            const sample_hook: ?runner.SampleHook = if (config.distributed) null else recorder.hook(1.0);
+
+            var agg = if (config.distributed)
+                try cluster.runDistributed(allocator, zl_cfg, effective_config, false)
+            else
+                try runner.runEngineWithHook(allocator, effective_config, false, sample_hook);
+
+            // 把客户端侧结论并入聚合结果：critical 直接推翻样例有效性，
+            // 因为这些数字测的是发压机的天花板，不是被测系统的能力。
+            agg.client_samples = sat_monitor.samples;
+            agg.client_saturation = saturation.levelName(sat_monitor.level());
+            agg.client_cpu_pct_peak = sat_monitor.cpu_pct_peak;
+            agg.client_softnet_drops = if (sat_monitor.last_drops > (sat_monitor.first_drops orelse 0))
+                sat_monitor.last_drops - (sat_monitor.first_drops orelse 0)
+            else
+                0;
+            agg.client_retrans_segs = if (sat_monitor.last_retrans > (sat_monitor.first_retrans orelse 0))
+                sat_monitor.last_retrans - (sat_monitor.first_retrans orelse 0)
+            else
+                0;
+            agg.client_rss_kb_peak = sat_monitor.rss_kb_peak;
+            agg.client_fds_peak = sat_monitor.fds_peak;
+            if (sat_monitor.level() == .critical and agg.valid) {
+                agg.valid = false;
+                agg.validity_reason = saturation.reasonToken(.critical, sat_monitor.why());
             }
 
-            if (config.html_output != null or config.prom_output != null or config.markdown_output != null) {
+            if (ts_sink) |*s| {
+                if (!config.json_output) {
+                    std.debug.print("Timeseries:     {s} ({d} rows, {d} write errors)\n", .{
+                        config.timeseries_output.?, s.rows, s.write_errors,
+                    });
+                }
+                if (s.write_errors > 0) {
+                    std.debug.print("warning: {d} timeseries rows failed to write\n", .{s.write_errors});
+                }
+            }
+
+            // P3-1: 报告必须自证测量条件（机器/内核/sysctl/代码版本/节点）
+            // 只有分布式运行才记录节点列表：单机跑本地 8080 却写 "192.168.2.31,..."
+            // 会让报告把单机数字挂到集群头上。
+            const nodes_owned = if (config.distributed) cluster.nodesDescription(allocator, &zl_cfg) catch null else null;
+            defer if (nodes_owned) |n| allocator.free(n);
+            const env = environ.Environment.capture(@tagName(config.proto), nodes_owned orelse "local", config.seed);
+
+            if (config.json_output) {
+                agg.printJsonWithEnv(&env);
+            } else {
+                agg.printSummary(config.show_latency);
+                std.debug.print("Run ID:         {s} (v{s} @ {s}, {s})\n", .{
+                    env.run_id.slice(), env.version.slice(), env.git_sha.slice(), env.timestamp_utc.slice(),
+                });
+            }
+
+            if (config.html_output != null or config.prom_output != null or config.markdown_output != null or
+                config.csv_output != null or config.junit_output != null)
+            {
                 const meta = report.ReportMetadata{
                     .target_url = config.raw_url,
                     .proto = @tagName(config.proto),
+                    .timestamp = env.timestamp_utc.slice(),
                     .duration_s = config.duration_s,
                     .concurrency = config.connections,
                     .workers = effective_config.threads,
                     .sla_pass = agg.valid,
                     .sla_verdict = if (agg.valid) "PASS" else "FAIL",
+                    .environment = &env,
+                    .timeline = recorder.rows.items,
                 };
-                try report.exportRunReports(allocator, config.html_output, config.prom_output, config.markdown_output, meta, &agg);
+                try report.exportRunReportsFull(allocator, config.html_output, config.prom_output, config.markdown_output, config.csv_output, config.junit_output, meta, &agg);
             }
 
             if (!agg.valid) std.process.exit(2);
@@ -570,6 +675,10 @@ test {
     _ = @import("cli.zig");
     _ = @import("stats/metrics.zig");
     _ = @import("stats/ddsketch.zig");
+    _ = @import("stats/environ.zig");
+    _ = @import("stats/procsample.zig");
+    _ = @import("stats/saturation.zig");
+    _ = @import("report/timeseries.zig");
     _ = @import("config/toml.zig");
     _ = @import("config/config.zig");
     _ = @import("engine/http1.zig");
@@ -598,6 +707,7 @@ test {
     _ = @import("scenarios/capacity.zig");
     _ = @import("scenarios/chaos.zig");
     _ = @import("scenarios/adaptive.zig");
+    _ = @import("security/guard.zig");
     _ = @import("webui/webui.zig");
     _ = @import("tests/integration_test.zig");
 }

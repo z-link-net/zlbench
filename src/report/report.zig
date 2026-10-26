@@ -4,6 +4,8 @@ pub const prometheus = @import("prometheus.zig");
 pub const markdown = @import("markdown.zig");
 pub const csv = @import("csv.zig");
 pub const metrics = @import("../stats/metrics.zig");
+pub const environ = @import("../stats/environ.zig");
+pub const timeseries = @import("timeseries.zig");
 
 pub const ReportMetadata = struct {
     title: []const u8 = "ZLBench Performance Evaluation Report",
@@ -15,6 +17,10 @@ pub const ReportMetadata = struct {
     workers: usize = 0,
     sla_verdict: []const u8 = "PASS",
     sla_pass: bool = true,
+    /// 可复现环境元数据（P3-1）。为空时不输出该段，保持旧报表格式兼容。
+    environment: ?*const environ.Environment = null,
+    /// 区间时序采样（P3-2）。len < 2 时不画折线——两个点画不出趋势。
+    timeline: []const timeseries.Row = &.{},
 };
 
 pub const MetricPoint = struct {
@@ -32,6 +38,17 @@ pub const LadderStepData = struct {
     errors: u64,
     error_rate_pct: f64,
     sla_pass: bool,
+    // 重复采样区间统计（repeat=1 时为单点值）
+    repeats: usize = 1,
+    qps_min: f64 = 0,
+    qps_max: f64 = 0,
+    qps_stddev: f64 = 0,
+    p99_worst_ms: f64 = 0,
+    /// 均值 95% 置信半宽（t 分布）；repeats<2 时为 0 = 无法估计
+    qps_ci95: f64 = 0,
+    p99_ci95: f64 = 0,
+    /// 相对上一档的显著性结论："baseline"/"improvement"/"plateau"/"regression"/"undetermined"
+    trend: []const u8 = "undetermined",
 };
 
 pub const SoakSampleData = struct {

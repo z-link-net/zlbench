@@ -16,6 +16,7 @@ ip = "192.168.2.148"
 port = 8080
 # 协议选择: "h1" (HTTP/1.1), "h2" (HTTP/2), "h3" (HTTP/3), "auto"
 protocol = "auto"
+# 压测机侧网卡名（多 IP 打流/绑定源地址时使用，可省略）
 iface = "ens16f1"
 # 多端口分流压测时的目标端口列表
 ports = [8080, 8081, 8082, 8083]
@@ -26,6 +27,7 @@ bind_ip = "192.168.2.149"
 # 集群发压节点列表
 hosts = ["192.168.2.31", "192.168.2.32"]
 
+# 发压机节点与 VIP 源地址配置 (分布式 6-IP 打流)
 [[cluster.generators]]
 ip = "192.168.2.31"
 vips = ["192.168.2.34", "192.168.2.35"]
@@ -45,6 +47,10 @@ cooldown_s = 5.0
 threads = 4
 # 多路复用流并发数 (H2/H3 生效)
 streams = 10
+# 每档重复次数（>1 时输出 min/max/stddev 区间统计）
+repeat = 3
+# SLA 失败后是否停止更高档位（fail-fast 保护被测系统）
+stop_on_fail = true
 
 [soak]
 # 长稳压测总时长（秒，默认 1 小时）
@@ -55,6 +61,8 @@ interval_s = 60.0
 concurrency = 10000
 # 阶段冷却时长（秒）
 cooldown_s = 10.0
+# 允许的最大 RSS 漂移百分比（0 = 只报告不门禁）
+max_rss_growth_pct = 0.0
 
 [sla]
 # 门禁通过最低期望 QPS

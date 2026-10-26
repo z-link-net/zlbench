@@ -23,6 +23,20 @@ pub const Worker = struct {
     allocator: std.mem.Allocator,
     timeout_ns: u64 = 0,
     last_scan_ns: u64 = 0,
+    /// 进度原子量的最近发布时间：原实现每轮 epoll_wait 后都发一次（3 次 release 原子写），
+    /// 空转与高 QPS 下都是纯开销；现在 ≥20ms 一次，收尾强制 flush。
+    last_publish_ns: u64 = 0,
+    /// P3-2: 监控循环取区间分位用的直方图快照槽；null = 本次运行没开区间采样。
+    snapshot: ?*metrics.HistogramSnapshot = null,
+    /// 快照发布间隔（纳秒）。0 表示沿用进度发布节流（20ms）。
+    snapshot_interval_ns: u64 = 0,
+    last_snapshot_ns: u64 = 0,
+
+    /// --sock-buf <KB> 换算成字节；0 表示沿用协议默认值
+    fn sockBufBytes(config: cli.Config) c_int {
+        if (config.sock_buf_kb == 0) return 0;
+        return @intCast(@min(config.sock_buf_kb, 1024 * 1024) * 1024);
+    }
 
     pub fn selectBindIp(bip_opt: ?[]const u8, index: usize) ?[]const u8 {
         const bip = bip_opt orelse return null;
@@ -111,6 +125,7 @@ pub const Worker = struct {
                     config.headers,
                     config.data,
                 );
+                w.http3_conns.?[i].sock_buf_bytes = sockBufBytes(config);
             }
         } else if (config.proto == .h2) {
             w.http2_conns = try allocator.alloc(http2.Http2Conn, conns_for_this_worker);
@@ -130,6 +145,7 @@ pub const Worker = struct {
                     config.headers,
                     config.data,
                 );
+                w.http2_conns.?[i].sock_buf_bytes = sockBufBytes(config);
             }
         } else {
             w.http1_conns = try allocator.alloc(http1.Http1Conn, conns_for_this_worker);
@@ -150,6 +166,7 @@ pub const Worker = struct {
                     config.headers,
                     config.data,
                 );
+                w.http1_conns.?[i].sock_buf_bytes = sockBufBytes(config);
             }
         }
 
@@ -342,7 +359,7 @@ pub const Worker = struct {
                 self.last_scan_ns = now;
                 self.maintainConns(now);
             }
-            self.publishProgress();
+            self.publishProgressThrottled(now);
         }
         if (measurement_active.load(.acquire) and !self.metrics.measurement_active) self.metrics.beginMeasurement(
             measurement_start_ns.load(.acquire),
@@ -350,12 +367,33 @@ pub const Worker = struct {
         );
         self.abortMeasuredRequestsAtStop();
         self.publishProgress();
+        // 收尾必须补发一次快照，否则监控循环最后一次差值会漏掉尾段请求
+        self.publishSnapshot(0);
     }
 
     fn publishProgress(self: *Worker) void {
         self.progress_completed.store(self.metrics.requests_completed, .release);
         self.progress_errors.store(self.metrics.totalErrors(), .release);
         self.progress_bytes.store(self.metrics.bytes_received, .release);
+        self.last_publish_ns = time.nanoTimestamp();
+    }
+
+    /// 节流版发布：采样器只要 ≥20ms 粒度，没必要每次唤醒都写三个原子量。
+    fn publishProgressThrottled(self: *Worker, now_ns: u64) void {
+        if (now_ns - self.last_publish_ns < 20_000_000) return;
+        self.publishProgress();
+        self.publishSnapshot(now_ns);
+    }
+
+    /// 把累积延迟直方图整块拷进快照槽（12KB memcpy）。
+    /// `now_ns == 0` 表示收尾强制发布；节流到 `snapshot_interval_ns`
+    /// 是为了让「每秒一次的分位采样」不必付出 50Hz 的拷贝成本。
+    fn publishSnapshot(self: *Worker, now_ns: u64) void {
+        const snap = self.snapshot orelse return;
+        if (now_ns != 0 and self.snapshot_interval_ns > 0 and
+            now_ns -| self.last_snapshot_ns < self.snapshot_interval_ns) return;
+        snap.publish(&self.metrics.latency);
+        self.last_snapshot_ns = if (now_ns != 0) now_ns else time.nanoTimestamp();
     }
 
     fn abortMeasuredRequestsAtStop(self: *Worker) void {

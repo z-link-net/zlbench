@@ -70,9 +70,24 @@ jobs:
         working-directory: zlbench
         run: zig build -Doptimize=ReleaseFast
 
+      # 配置模板漂移门禁：zlbench.toml.example 必须等价于 `zlbench init` 的输出。
+      # 否则示例里的 repeat/stop_on_fail 之类的键会慢慢与真实解析器脱节，
+      # 用户照抄示例却拿不到新行为。
+      - name: Config template drift gate (zlbench.toml.example == init output)
+        working-directory: zlbench
+        run: |
+          ./zig-out/bin/zlbench init -o /tmp/zlbench_init.toml
+          diff -u zlbench.toml.example /tmp/zlbench_init.toml
+
       - name: CLI correctness gate (H1, strict fail-closed)
         working-directory: zlbench
         run: python3 scripts/test_cli_gate.py
+
+      # 控制面安全门禁：非回环绑定必须拒绝启动、令牌缺失/错误必须 401、
+      # 云元数据地址与白名单外目标必须 400。这些是"静默放行就出事"的路径。
+      - name: Control-plane security gate (loopback default + token + target allowlist)
+        working-directory: zlbench
+        run: bash scripts/test_controlplane_security.sh ./zig-out/bin/zlbench
 
       - name: H2 integration gate (nginx TLS + ALPN h2)
         working-directory: zlbench

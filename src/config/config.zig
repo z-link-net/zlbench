@@ -98,6 +98,12 @@ pub const LadderConfig = struct {
     cooldown_s: f64 = 5.0,
     threads: usize = 4,
     streams: usize = 1,
+    /// 每档重复次数。单次采样无法区分"真实拐点"与一次性抖动，
+    /// repeat>1 时报告区间统计（min/max/stddev/95% CI）而不是单点值。
+    /// 默认 3：单次运行无法区分"真实扩容收益"与"抖动"，拐点判定也无从谈起。
+    repeat: usize = 3,
+    /// SLA 失败后是否停止后续档位：默认停止（fail-fast 保护被测系统）。
+    stop_on_fail: bool = true,
 };
 
 pub const SoakConfig = struct {
@@ -105,6 +111,9 @@ pub const SoakConfig = struct {
     interval_s: f64 = 60.0,
     concurrency: usize = 10000,
     cooldown_s: f64 = 10.0,
+    /// 允许的最大 RSS 漂移百分比（相对首个采样窗口）。
+    /// 0 = 只报告不门禁；>0 时超限判 FAIL，用于抓长稳内存泄漏。
+    max_rss_growth_pct: f64 = 0.0,
 };
 
 pub const SlaConfig = struct {
@@ -128,6 +137,8 @@ pub const AdaptiveConfig = struct {
     backoff_ratio: f64 = 0.75,
     max_p99_ms: f64 = 50.0,
     circuit_breaker_error_rate: f64 = 2.0,
+    /// 搜索步数上限（防止异常目标导致无限阶梯）。
+    max_steps: usize = 15,
 };
 
 pub const ZlbenchConfig = struct {
@@ -199,11 +210,11 @@ pub const ZlbenchConfig = struct {
         // [cluster]
         if (doc.getString("cluster", "bind_ip")) |bip| cfg.cluster.bind_ip = bip;
         if (doc.getStringArray("cluster", "hosts")) |hosts| cfg.cluster.hosts = hosts;
-if (doc.getString("cluster", "ssh_user")) |u| cfg.cluster.ssh_user = u;
-if (doc.getString("cluster", "remote_bin")) |b| cfg.cluster.remote_bin = b;
-// P1-5: Agent 模式配置
-if (doc.getBool("cluster", "agent_mode")) |am| cfg.cluster.use_agent_mode = am;
-if (doc.getInt("cluster", "agent_port")) |ap| cfg.cluster.agent_port = @intCast(ap);
+        if (doc.getString("cluster", "ssh_user")) |u| cfg.cluster.ssh_user = u;
+        if (doc.getString("cluster", "remote_bin")) |b| cfg.cluster.remote_bin = b;
+        // P1-5: Agent 模式配置
+        if (doc.getBool("cluster", "agent_mode")) |am| cfg.cluster.use_agent_mode = am;
+        if (doc.getInt("cluster", "agent_port")) |ap| cfg.cluster.agent_port = @intCast(ap);
 
         // [[cluster.generators]]
         var gens_list: std.ArrayListUnmanaged(Generator) = .empty;
@@ -236,12 +247,15 @@ if (doc.getInt("cluster", "agent_port")) |ap| cfg.cluster.agent_port = @intCast(
         if (doc.getFloat("ladder", "cooldown_s")) |c| cfg.ladder.cooldown_s = c;
         if (doc.getInt("ladder", "threads")) |t| cfg.ladder.threads = @intCast(t);
         if (doc.getInt("ladder", "streams")) |s| cfg.ladder.streams = @intCast(s);
+        if (doc.getInt("ladder", "repeat")) |r| cfg.ladder.repeat = @max(1, @as(usize, @intCast(r)));
+        if (doc.getBool("ladder", "stop_on_fail")) |v| cfg.ladder.stop_on_fail = v;
 
         // [soak]
         if (doc.getFloat("soak", "duration_s")) |d| cfg.soak.duration_s = d;
         if (doc.getFloat("soak", "interval_s")) |i| cfg.soak.interval_s = i;
         if (doc.getInt("soak", "concurrency")) |c| cfg.soak.concurrency = @intCast(c);
         if (doc.getFloat("soak", "cooldown_s")) |cd| cfg.soak.cooldown_s = cd;
+        if (doc.getFloat("soak", "max_rss_growth_pct")) |g| cfg.soak.max_rss_growth_pct = g;
 
         // [sla]
         if (doc.getFloat("sla", "min_qps")) |q| cfg.sla.min_qps = q;
@@ -262,6 +276,7 @@ if (doc.getInt("cluster", "agent_port")) |ap| cfg.cluster.agent_port = @intCast(
         if (doc.getFloat("adaptive", "backoff_ratio")) |b| cfg.adaptive.backoff_ratio = b;
         if (doc.getFloat("adaptive", "max_p99_ms")) |p| cfg.adaptive.max_p99_ms = p;
         if (doc.getFloat("adaptive", "circuit_breaker_error_rate")) |e| cfg.adaptive.circuit_breaker_error_rate = e;
+        if (doc.getInt("adaptive", "max_steps")) |m| cfg.adaptive.max_steps = @max(1, @as(usize, @intCast(m)));
 
         return cfg;
     }
@@ -287,6 +302,8 @@ if (doc.getInt("cluster", "agent_port")) |ap| cfg.cluster.agent_port = @intCast(
         \\port = 8080
         \\# 协议选择: "h1" (HTTP/1.1), "h2" (HTTP/2), "h3" (HTTP/3), "auto"
         \\protocol = "auto"
+        \\# 压测机侧网卡名（多 IP 打流/绑定源地址时使用，可省略）
+        \\iface = "ens16f1"
         \\# 多端口分流压测时的目标端口列表
         \\ports = [8080, 8081, 8082, 8083]
         \\
@@ -316,6 +333,10 @@ if (doc.getInt("cluster", "agent_port")) |ap| cfg.cluster.agent_port = @intCast(
         \\threads = 4
         \\# 多路复用流并发数 (H2/H3 生效)
         \\streams = 10
+        \\# 每档重复次数（>1 时输出 min/max/stddev 区间统计）
+        \\repeat = 3
+        \\# SLA 失败后是否停止更高档位（fail-fast 保护被测系统）
+        \\stop_on_fail = true
         \\
         \\[soak]
         \\# 长稳压测总时长（秒，默认 1 小时）
@@ -326,6 +347,8 @@ if (doc.getInt("cluster", "agent_port")) |ap| cfg.cluster.agent_port = @intCast(
         \\concurrency = 10000
         \\# 阶段冷却时长（秒）
         \\cooldown_s = 10.0
+        \\# 允许的最大 RSS 漂移百分比（0 = 只报告不门禁）
+        \\max_rss_growth_pct = 0.0
         \\
         \\[sla]
         \\# 门禁通过最低期望 QPS

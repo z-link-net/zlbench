@@ -214,7 +214,8 @@ fn mockWsServer(port: u16, stop_flag: *std.atomic.Value(bool)) !void {
 
         // 发送 101 握手响应
         var resp_buf: [256]u8 = undefined;
-        const resp = std.fmt.bufPrint(&resp_buf,
+        const resp = std.fmt.bufPrint(
+            &resp_buf,
             "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\n\r\n",
             .{accept_key[0..28]},
         ) catch continue;
@@ -281,7 +282,8 @@ test "integration WebSocket mock server end-to-end" {
     ws_frame.computeSecWebSocketAccept(&sec_key, &expected_accept);
 
     var req_buf: [512]u8 = undefined;
-    const req = try std.fmt.bufPrint(&req_buf,
+    const req = try std.fmt.bufPrint(
+        &req_buf,
         "GET / HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {s}\r\nSec-WebSocket-Version: 13\r\n\r\n",
         .{ port, sec_key },
     );

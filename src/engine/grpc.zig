@@ -685,7 +685,10 @@ fn drainResponses(conn: *GrpcConn, metrics: *metrics_mod.WorkerMetrics) void {
                     // 检查是否所有流都完成了
                     var all_done = true;
                     for (0..conn.max_concurrent_streams) |j| {
-                        if (conn.open_sids[j] != 0) { all_done = false; break; }
+                        if (conn.open_sids[j] != 0) {
+                            all_done = false;
+                            break;
+                        }
                     }
                     if (all_done) {
                         conn.phase = .ready;

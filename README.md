@@ -56,12 +56,18 @@ zlbench/
 │   ├── report/                        # 纯 Zig 商业级多维报表引擎
 │   │   ├── html.zig                   # 暗黑玻璃拟态 SVG 交互报告 (零外部 CDN 依赖)
 │   │   ├── markdown.zig               # 面向 CI/CD PR 评审的摘要表格
-│   │   ├── prometheus.zig             # Prometheus / OpenMetrics 指标暴露
+│   │   ├── prometheus.zig             # Prometheus / OpenMetrics 指标暴露（含 hdr 直方图桶 _bucket/_sum/_count）
+│   │   ├── timeseries.zig             # 区间时序落盘（CSV/JSONL：qps/p50/p99/rss/fds/cpu）
 │   │   ├── grafana.zig                # Grafana Dashboard 模板生成
 │   │   └── terminal.zig               # ANSI 彩色终端输出
 │   ├── stats/                         # 纯 Zig 高精度时延与吞吐度量
 │   │   ├── histogram.zig              # HDR 高动态范围直方图
-│   │   └── metrics.zig                # P50/P90/P99 百分位与窗口 QPS 汇聚
+│   │   ├── metrics.zig                # P50/P90/P99 百分位、窗口 QPS 与直方图快照（区间分位）
+│   │   ├── environ.zig                # 环境元数据 + run_id（git sha/CPU/内核/sysctl/随机种子）
+│   │   ├── procsample.zig             # /proc 采样（RSS/fd/CPU tick/softnet drop/RetransSegs）
+│   │   └── saturation.zig             # 客户端饱和判定（CPU 连续超阈/drop/重传/fd 上限）
+│   ├── security/                      # 控制面安全护栏
+│   │   └── guard.zig                  # 回环默认判定、常量时间令牌比较、目标白名单与元数据地址拦截
 │   └── webui/                         # 纯 Zig 嵌入式 Web 控制台与 CI/CD API
 │       ├── webui.zig                  # POSIX 非阻塞 HTTP 服务器与 REST API
 │       └── static.zig                 # 嵌入式暗黑玻璃拟态 SPA
@@ -70,6 +76,7 @@ zlbench/
 │   ├── test_cli_gate.py               # CLI/JSON 正确性 fail-closed 门禁（本地回环 fixture）
 │   ├── test_integration.sh            # HTTP/2 端到端硬性门禁 (nginx TLS)；HTTP/3 实验性、不纳入门禁
 │   ├── test_h1_keepalive_close.sh     # HTTP/1.1 服务端收链回归（nginx keepalive_requests 多档，拦 Connection: close 不识别复发）
+│   ├── test_controlplane_security.sh  # 控制面安全门禁（回环默认/令牌 401/元数据与白名单 400）
 │   ├── h3_interop_smoke.sh            # H3 跟第三方服务端（aioquic）的互操作冒烟（非门禁）
 │   └── h3_aioquic_server.py           # 上述冒烟用的 aioquic HTTP/3 服务端（逐条打印解出的请求头）
 │
@@ -96,12 +103,12 @@ zlbench/
 | **纯 Native 架构** | 100% 纯 Zig 0.16 零分配事件驱动模型 | 单文件自包含可执行（静态链接 OpenSSL），运行期无 Python 环境要求、无 wrk/h2load 依赖、无外部 Shell 胶水 |
 | **全协议栈原生支持** | HTTP/1.1、HTTP/2、**HTTP/3 (QUIC) [实验性]**、**WebSocket (RFC 6455)**、**gRPC (真实 HTTP/2 帧层 + 5 字节 Envelope + Protobuf)** | 原生零拷贝帧编解码与多路复用；H1/H2 端到端已由 nginx 集成门禁验证。**HTTP/3 为实验性能力**：手写 QPACK（静态表）客户端已在受限范围内与第三方实现（aioquic/pylsqpack）完成互操作冒烟（`scripts/h3_interop_smoke.sh`，不纳入硬门禁），能力面主张仅限该脚本范围，见「已知限制」 |
 | **IPv4 / IPv6 原生双栈** | `address.zig` 支持 `[::1]` 语法、`AF_INET6` 原生套接字、DNS 双栈解析 | 支持 `-6`/`--ipv6` 或 `-4`/`--ipv4` 强制协议栈偏好 |
-| **有状态会话事务链** | 动态模板引擎（UUID v4、递增计数器、毫秒时间戳）+ 上下文变量提取 | 支持多步事务链（登录 $\to$ 提取 Token $\to$ 加购 $\to$ 结算）高保真业务仿真 |
+| **有状态会话事务链（原型）** | 动态模板引擎（UUID v4、递增计数器、毫秒时间戳）+ 上下文变量提取 | **[EXPERIMENTAL]** 步骤解析与 JSON 字段提取已在 `scenarios/transaction.zig` 就绪，但**多步串联尚未接入执行引擎**：`zlbench transaction` 当前等价于单请求 `run`，传入 `{"steps":...}` 会被 fail-closed 拒绝（退出码 2），不会把单请求指标冒充事务链指标 |
 | **超大规模 Agent 模式** | `agent.zig` 轻量 Daemon Agent + T0 纳秒发射屏障对齐 | 彻底消除跨网络 SSH 启动抖动，支持 500+ 发压机分布式毫秒级微秒级齐发 |
 | **自适应拐点探测** | `adaptive` 闭环引擎，AIMD 加压逼近 Knee-Point 与 70% 安全容量 | SLA 悬崖毫秒级主动熔断保护，杜绝打崩被测生产集群 |
 | **商业级报表生态** | 原生内嵌暗色玻璃拟态 HTML 报表、OpenMetrics、Grafana JSON、Markdown | **零网络/零 CDN 依赖**，内嵌原生交互式 SVG 延迟 CDF 曲线 |
 | **WebUI 实时大屏** | 单二进制直接内置 HTTP 服务与 60FPS Canvas 实时波形 | 支持在线下发压测、终止、指标监控与实时日志追溯 |
-| **CI/CD 自动化门禁** | 同步阻塞 API (`POST /api/v1/benchmark`) 与异步作业队列 (`/api/v1/jobs`) | SLA 达标返回 200，SLA 违规返回 412 (Fail-Closed，阻断 PR 构建)。设置 `ZLBENCH_API_TOKEN` 后所有 `POST /api/*` 需 `Authorization: Bearer <token>`；未设置则启动显著告警且 API 完全开放（仅限可信内网） |
+| **CI/CD 自动化门禁** | 同步阻塞 API (`POST /api/v1/benchmark`) 与异步作业队列 (`/api/v1/jobs`) | SLA 达标返回 200，SLA 违规返回 412 (Fail-Closed，阻断 PR 构建)。设置 `ZLBENCH_API_TOKEN` 后所有 `POST /api/*` 需 `Authorization: Bearer <token>`（常量时间比较）；**默认只监听 `127.0.0.1`**，绑定非回环地址却未设置令牌时**拒绝启动（退出码 2）**，不再是"告警后裸奔" |
 
 ---
 
@@ -115,8 +122,8 @@ zig build
 # 高性能发布构建 (极力推荐)
 zig build -Doptimize=ReleaseFast
 
-# 验证测试 (81/81 全量单元/集成测试)
-zig build test
+# 验证测试（全量单元/集成，当前 148 个）
+zig build test --summary all
 ```
 
 ### 2. 常用命令速查
@@ -129,7 +136,11 @@ zig build test
 ./zlbench run -D -c 6000 http://192.168.2.148:8080/
 
 # 3. 自动化并发阶梯扫描与 SLA 门禁 (5k, 10k, 20k)
+#    每档默认 repeat=3，输出 mean ± 95%CI，相邻档 CI 重叠时判定为噪声平台（不谎报拐点）
 ./zlbench ladder -D -g 5000,10000,20000 http://192.168.2.148:8080/
+
+# 3b. 单机压测并导出区间时序（每秒 QPS/P50/P99/RSS/fd/CPU），供画图或对账
+./zlbench run -c 512 -d 60s --timeseries run.csv http://192.168.2.148:8080/
 
 # 4. 动态自适应容量拐点发现与安全熔断
 ./zlbench adaptive -D --max-conns 50000 http://192.168.2.148:8080/
@@ -145,10 +156,11 @@ zig build test
 ./zlbench doctor -D
 
 # 8. 启动 WebUI 实时控制台与 CI/CD API (默认端口 8091)
-#    默认监听全部接口 (0.0.0.0/:: 双栈)，启动横幅会打印真实绑定地址并告警；
-#    仅本机使用请加 --host 127.0.0.1，跨机/CI 访问务必设置 ZLBENCH_API_TOKEN 并配置防火墙。
+#    默认只监听回环 127.0.0.1 —— 无令牌时不可能把压测执行器暴露到网络。
+#    跨机/CI 访问：先 export ZLBENCH_API_TOKEN=<token>，再显式 --host <内网IP>。
 ./zlbench ui --port 8091
-#    仅本机：./zlbench ui --port 8091 --host 127.0.0.1
+#    跨机（必须带令牌，否则直接拒绝启动）：
+#    ZLBENCH_API_TOKEN=<token> ./zlbench ui --port 8091 --host 0.0.0.0
 ```
 
 ---
@@ -222,12 +234,18 @@ performance-gate:
   对 `https`/`wss`/`grpcs` 目标传入 `--verify-tls` 即启用**证书链校验 + 系统根证书 + 主机名匹配**；
   未启用时运行前会打印明确告警。**HTTP/3 例外**：H3 走手写 TLS（仅密钥派生 + Finished 校验），
   不具备任何证书校验能力，因此 `--h3 --verify-tls` 被 fail-closed 拒绝，而不是被静默忽略。
-- **CI/CD REST API 鉴权**：设置环境变量 `ZLBENCH_API_TOKEN` 后，所有写操作端点要求
-  `Authorization: Bearer <token>`（或 `X-API-Token`）精确匹配；未配置令牌时 API 无鉴权，
-  仅应在可信内网/本地运行（启动横幅会告警）。
-- **控制面绑定口径**：`zlbench ui` 与 `zlbench agent` 默认监听全部接口（`0.0.0.0`/`::` 双栈），
-  启动横幅打印**真实绑定地址**，绑全接口时输出显式安全告警（不再把 `0.0.0.0` 显示成本机回环）。
-  `--host <ip>` 同时作用于 ui 与 agent（此前 agent 忽略该参数）；仅本机使用请绑定 `127.0.0.1`。
+- **控制面绑定口径（默认回环 + fail-closed）**：`zlbench ui` 与 `zlbench agent` **默认只监听
+  `127.0.0.1`**。显式 `--host` 绑定非回环地址却未设置 `ZLBENCH_API_TOKEN` 时，**启动即拒绝
+  （退出码 2）** 并打印补偿动作 —— 把一台能对外发压的机器裸露给整个网络，代价远高于一次启动失败。
+  `--host` 同时作用于 ui 与 agent。
+- **CI/CD REST API 鉴权**：设置 `ZLBENCH_API_TOKEN` 后，所有写操作端点要求
+  `Authorization: Bearer <token>`（或 `X-API-Token`），比较为**常量时间**（`security/guard.zig::tokenEquals`），
+  避免逐字节爆破的时序侧信道；未配置令牌时仅回环可达。
+- **压测目标白名单（SSRF 防护）**：`ZLBENCH_TARGET_ALLOWLIST`（逗号分隔，支持 `host`、`host:port`、
+  `10.*` 前缀通配、`*`）收敛可派发目标；无论白名单如何配置，**云元数据与链路本地地址
+  （`169.254.0.0/16`、`fe80::/10`、`metadata.google.internal` 等）永远拒绝**。UI 与 Agent 的
+  派发路径都过同一道校验，拒绝原因原样回传（`target rejected: ...`），CI 日志可直接定位配置错误。
+  该门禁由 `scripts/test_controlplane_security.sh` 覆盖（14 项断言，fail-closed）。
 - **分布式编排命令注入防护**：`cluster` _ssh/scp_ 下发前对目标 URL 做白名单校验
   (`isSafeUrlForShell`)，拒绝含 shell 元字符的输入，fail-closed 阻断注入。
 - **IPv6 双栈**：全引擎（H1/H2/H3/WebSocket/gRPC + capacity/chaos）已统一
@@ -240,6 +258,24 @@ performance-gate:
   因此 H3 仍不纳入硬门禁（单次冒烟不足以拦住稳定回归）。生产关键路径请选用 H1/H2。
 - **分布式加权聚合口径**：多 Agent 指标聚合为各节点窗口内 QPS/分位数的加权合并，
   为近似估计（非全局精确重算），已在 `cluster.zig` 源码注释明示。
+
+---
+
+## 测量严谨性（可复现 / 可判定）
+
+压测结论只有在"环境可复现、噪声可量化、天花板可识别"时才成立，ZLBench 把这三件事写进产物而不是文档里：
+
+| 能力 | 实现 | 为什么必须有 |
+|:---|:---|:---|
+| **run_id 与环境元数据** | `stats/environ.zig`：git sha（build 期注入，支持 `-Dgit-sha=`）、CPU 型号/核数、内核版本、关键 sysctl、随机种子 | "升级后 P99 变差"能直接定位到具体提交与机器差异，而不是靠回忆 |
+| **区间时序导出** | `--timeseries <file.csv\|.jsonl>`：每秒一行 `qps/requests/errors/bytes/p50/p99/rss_kb/fds/cpu_pct` | 只有一个总平均值会掩盖抖动（前半段 60k、后半段 20k 的平均值看起来还行）；HTML 报表同时绘制吞吐与区间 P99 折线 |
+| **区间分位（非累积分位）** | `metrics.HistogramSnapshot`（3 槽轮转 + seq 校验）逐 worker 发布直方图快照，相邻快照做逐桶饱和相减；首个区间以空基线计算 | 累积分位会把前 10 秒的坏数据永久稀释进后面每一行，失去"何时开始劣化"的信息 |
+| **客户端饱和检测** | `stats/saturation.zig`：CPU 连续 2 个区间 ≥98%×核数、softnet drop ≥1000/s、TCP 重传 ≥0.5%、fd ≥95% rlimit 任一 critical | 先撞墙的往往是发压机自己。发压机饱和时测得的是"压机天花板"，因此直接推翻该样例有效性（`valid=false` + `validity_reason=client_*_saturated`），而不是给个漂亮数字 |
+| **重复与置信区间** | `ladder` 默认 `repeat=3`，小样本用 t 分布（n=2→12.706, n=3→4.303, …）算 `mean ± 95%CI`；相邻档判定为 `improvement / plateau / regression / undetermined` | 单次测量无法区分"真的提升 3%"和"跑动噪声"。判定顺序：CI 分离 → 方向；否则相对增益 ≥5% → improvement，≤-5% → regression，其余 → plateau；**CI 半宽 >25% 均值时一律 `undetermined`/`inconclusive`**（n=2 时 78% 的增长也判不了，绝不硬报拐点） |
+| **Prometheus 直方图** | `report --prom` 输出 `zlbench_latency_ms_bucket{le=...}` / `_sum` / `_count`（累积桶） | 只有分位数标量时无法在 Prometheus 侧做跨实例聚合，也无法用 `histogram_quantile()` 复核 |
+
+> 口径边界：分布式模式各节点只做本地区间采样，`--timeseries` 与客户端饱和检测在分布式下自动跳过并告警
+> （宁缺毋滥，不输出假曲线/假判定）；分布式聚合分位为加权近似，见「已知限制」。
 
 ---
 

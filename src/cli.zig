@@ -181,7 +181,12 @@ pub const Config = struct {
     threads: usize = 4,
     duration_s: f64 = 10.0,
     warmup_s: f64 = 0.0,
+    /// 是否显式指定 --warmup；未指定时由引擎按 20% 时长自动预热。
+    warmup_explicit: bool = false,
     timeout_s: f64 = 10.0,
+    /// 集群启动栅栏：所有节点对齐到该墙钟时刻（CLOCK_REALTIME 纳秒）再开跑。
+    /// 0 表示不对齐（单机默认）。
+    start_at_ns: u64 = 0,
     bind_ip: ?[]const u8 = null,
     pipeline: usize = 1,
     proto: Protocol = .auto,
@@ -200,8 +205,17 @@ pub const Config = struct {
     tolerate_errors: bool = false,
     verify_tls: bool = false,
 
-    // P2-6: Soak 场景连接复用——保持连接不关闭，模拟真实长连接稳定性
-    keepalive_mode: bool = false,
+    // 阶梯重复次数 / 失败后是否继续（None = 用 TOML 真源）
+    repeat: ?usize = null,
+    keep_going: bool = false,
+    // 自适应搜索步数上限（None = 用 TOML 真源）
+    max_steps: ?usize = null,
+    /// 内核 socket 收发缓冲（KB）。0 = 按协议默认（H1 512KB / H2 1MB / H3 4MB），
+    /// 高 BDP 链路或突发型流量可用 --sock-buf 显式放大。
+    sock_buf_kb: u32 = 0,
+    /// 随机化种子（0 = 运行时按墙钟生成）。记录进 environment 段，
+    /// 保证「同参数可复现」时有据可查。
+    seed: u64 = 0,
 
     // 场景参数扩展
     gradients: ?[]const usize = null,
@@ -227,6 +241,12 @@ pub const Config = struct {
     html_output: ?[]const u8 = null,
     prom_output: ?[]const u8 = null,
     markdown_output: ?[]const u8 = null,
+    /// CI 友好输出：CSV（数据分析）与 JUnit XML（Jenkins/GitLab 测试报告）
+    csv_output: ?[]const u8 = null,
+    junit_output: ?[]const u8 = null,
+    /// 区间时序导出（P3-2）：`.jsonl` 走 JSONL，其余按 CSV。
+    /// 按秒记录 qps/requests/errors/p50/p99/rss/fds/cpu，用于定位拐点。
+    timeseries_output: ?[]const u8 = null,
     grafana_dashboard: bool = false,
     report_input_json: ?[]const u8 = null,
 
@@ -239,11 +259,13 @@ pub const Config = struct {
 
     // WebUI 实时交互控制台参数 (Option F)
     ui_port: u16 = 8091,
-    ui_bind_ip: []const u8 = "0.0.0.0",
+    /// b5f: 默认只听回环。对外暴露必须显式 --host，且强制要求 ZLBENCH_API_TOKEN。
+    ui_bind_ip: []const u8 = "127.0.0.1",
 
     // Enterprise Agent Daemon 参数 (v1.0.0)
     agent_port: u16 = 9091,
-    agent_bind_ip: []const u8 = "0.0.0.0",
+    /// b5f: 同 ui —— 默认回环，跨机调度需显式 --host 0.0.0.0 + 令牌。
+    agent_bind_ip: []const u8 = "127.0.0.1",
 
     // 追踪显式命令行覆盖标记
     duration_explicit: bool = false,
@@ -391,6 +413,20 @@ pub const Config = struct {
                 i += 1;
                 if (i >= args.len) return error.MissingArgumentValue;
                 config.interval_s = try parseDuration(args[i]);
+            } else if (std.mem.eql(u8, arg, "--repeat")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.repeat = @max(1, try std.fmt.parseInt(usize, args[i], 10));
+            } else if (std.mem.eql(u8, arg, "--keep-going")) {
+                config.keep_going = true;
+            } else if (std.mem.eql(u8, arg, "--max-steps")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.max_steps = @max(1, try std.fmt.parseInt(usize, args[i], 10));
+            } else if (std.mem.eql(u8, arg, "--sock-buf")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.sock_buf_kb = try std.fmt.parseInt(u32, args[i], 10);
             } else if (std.mem.eql(u8, arg, "-c") or std.mem.eql(u8, arg, "--connections")) {
                 i += 1;
                 if (i >= args.len) return error.MissingArgumentValue;
@@ -426,6 +462,11 @@ pub const Config = struct {
                 i += 1;
                 if (i >= args.len) return error.MissingArgumentValue;
                 config.warmup_s = try parseDuration(args[i]);
+                config.warmup_explicit = true;
+            } else if (std.mem.eql(u8, arg, "--start-at-ns")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.start_at_ns = try std.fmt.parseInt(u64, args[i], 10);
             } else if (std.mem.eql(u8, arg, "--timeout")) {
                 i += 1;
                 if (i >= args.len) return error.MissingArgumentValue;
@@ -522,6 +563,22 @@ pub const Config = struct {
                 i += 1;
                 if (i >= args.len) return error.MissingArgumentValue;
                 config.markdown_output = args[i];
+            } else if (std.mem.eql(u8, arg, "--csv")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.csv_output = args[i];
+            } else if (std.mem.eql(u8, arg, "--junit")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.junit_output = args[i];
+            } else if (std.mem.eql(u8, arg, "--timeseries")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.timeseries_output = args[i];
+            } else if (std.mem.eql(u8, arg, "--seed")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.seed = try std.fmt.parseInt(u64, args[i], 10);
             } else if (std.mem.eql(u8, arg, "--grafana-dashboard")) {
                 config.grafana_dashboard = true;
             } else if (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--output")) {
@@ -734,6 +791,7 @@ pub const Config = struct {
             \\  capacity  C10k~C100k+ connection capacity and lifecycle scenarios
             \\  chaos     Connection abrupt reset and idle-burst chaos injection
             \\  report    Generate HTML, Prometheus OpenMetrics, Markdown or Grafana JSON
+            \\  transaction  [EXPERIMENTAL] Single-request run; multi-step chaining is NOT wired yet
             \\
             \\Common Options:
             \\  -D, --distributed          Orchestrate load run across all cluster nodes & VIPs
@@ -747,7 +805,7 @@ pub const Config = struct {
             \\      --warmup <time>       Warmup duration before timed measurement (default: 0)
             \\      --timeout <time>      Per-connection inactivity timeout (default: 10s)
             \\  -b, --bind <ip>            Source IPv4 address to bind (for multi-IP routing)
-            \\      --host <ip>            Control-plane bind address for ui/agent (default: all interfaces)
+            \\      --host <ip>            Control-plane bind address for ui/agent (default: 127.0.0.1; external binds require ZLBENCH_API_TOKEN)
             \\      --cpu-offset <int>     Starting CPU core ID for worker affinity (default: 0)
             \\  -H, --header <string>      Custom header (e.g. "Authorization: Bearer ...")
             \\  -X, --method <METHOD>      HTTP method, e.g. GET, POST, PUT (default: GET)
@@ -759,6 +817,8 @@ pub const Config = struct {
             \\      --latency              Print detailed percentile latency table
             \\      --tolerate-errors      Keep counting but relax fail-closed gating
             \\      --json                 Output machine-readable JSON metrics report
+            \\      --timeseries <path>    Per-interval timeseries export (.csv / .jsonl: qps,p50,p99,rss,fds,cpu)
+            \\      --sock-buf <KB>        Socket buffer size in KB (0 = kernel autotune; raise for high-BDP links)
             \\  -h, --help                 Display this help message
             \\  -v, --version              Display version
             \\
@@ -768,6 +828,7 @@ pub const Config = struct {
             \\  zlbench ladder -D -g 5000,10000,20000 http://192.168.2.148:8080/
             \\  zlbench cluster status
             \\  zlbench cluster deploy
+            \\  zlbench run -d 30s --timeseries run.csv http://127.0.0.1:8080/
             \\  zlbench init -o zlbench.toml
             \\
         ;
@@ -793,6 +854,8 @@ pub const Config = struct {
             \\  -p, --proto <h1|h2|h3>     Protocol choice (h1, h2, h3, auto)
             \\  -C, --config <file>        Config file path (default: zlbench.toml)
             \\      --latency              Print latency table per step
+            \\      --repeat <int>         Repeat each step N times (default 3; min/max/stddev + 95% CI)
+            \\      --keep-going           Keep running higher steps after an SLA failure
             \\      --json                 Output complete ladder report in JSON
             \\      --tolerate-errors      Relax fail-closed gating on errors
             \\  -h, --help                 Show this help message
@@ -814,6 +877,7 @@ pub const Config = struct {
             \\  -d, --duration <time>      Total soak duration (e.g. 1h, 24h, 30m)
             \\      --interval <time>      Periodic sample interval (default: 60s)
             \\      --cooldown <time>      Cooldown duration
+            \\      --max-steps <int>      Adaptive search step limit (adaptive only)
             \\  -t, --threads <int>        Worker threads count
             \\  -s, --streams <int>        Streams per connection (H2 & H3)
             \\  -b, --bind <ip>            Source IPv4 address to bind
@@ -978,7 +1042,7 @@ pub const Config = struct {
             \\
             \\Options:
             \\      --port <int>             HTTP listen port (default: 8091)
-            \\      --host <ip>              HTTP listen host address (default: 0.0.0.0)
+            \\      --host <ip>              HTTP listen host address (default: 127.0.0.1; external binds require ZLBENCH_API_TOKEN)
             \\  -C, --config <file>          Default config file to load (default: zlbench.toml)
             \\  -h, --help                   Show this help message
             \\
@@ -995,7 +1059,7 @@ pub const Config = struct {
             \\
             \\Options:
             \\      --port <int>             Agent RPC listen port (default: 9091)
-            \\      --host <ip>              Agent RPC listen host (default: 0.0.0.0)
+            \\      --host <ip>              Agent RPC listen host (default: 127.0.0.1; external binds require ZLBENCH_API_TOKEN)
             \\  -h, --help                   Show this help message
             \\
         ;

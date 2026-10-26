@@ -2,6 +2,7 @@ const std = @import("std");
 const time = @import("../stats/time.zig");
 const cli = @import("../cli.zig");
 const metrics_mod = @import("../stats/metrics.zig");
+const security = @import("../security/guard.zig");
 
 pub const c = @cImport({
     @cInclude("sys/socket.h");
@@ -33,6 +34,10 @@ pub const AgentState = struct {
     concurrency: usize = 0,
     duration_s: f64 = 0,
     qps: f64 = 0.0,
+    /// 最近一次任务的完整 run JSON 报告（含 latency_buckets / latency_stats）。
+    /// 只回传 p50/p99 会让编排侧退化到"4 点重建分布"，分位必然失真。
+    report_buf: [16384]u8 = undefined,
+    report_len: usize = 0,
     p50_ms: f64 = 0.0,
     p99_ms: f64 = 0.0,
     errors: u64 = 0,
@@ -68,6 +73,17 @@ pub fn startAgentDaemon(allocator: std.mem.Allocator, bind_ip: []const u8, port:
     }
     // --host 同时作用于 ui/agent：agent_bind_ip 此前是死配置（永远绑 ::），此处补齐口径。
     const bind_all = std.mem.eql(u8, bind_ip, "0.0.0.0") or std.mem.eql(u8, bind_ip, "::") or bind_ip.len == 0;
+
+    // b5f: 非回环绑定 + 无令牌 = 任何人都能远程驱动这台机器对外发压（也可当内网跳板）。
+    // 跨机调度的正常姿势是 export ZLBENCH_API_TOKEN 后再 --host <内网IP>，因此直接拒绝启动。
+    if (!security.isLoopbackBind(bind_ip) and global_agent_state.api_token == null) {
+        std.debug.print(
+            "Security:           [FATAL] agent 绑定 {s} 但 ZLBENCH_API_TOKEN 未设置 —— 拒绝启动。\n" ++
+                "                    仅本机测试：--host 127.0.0.1；跨机调度：export ZLBENCH_API_TOKEN=<token> 后再 --host <内网IP>\n",
+            .{if (bind_ip.len == 0) "::" else bind_ip},
+        );
+        return error.MissingApiToken;
+    }
 
     const sock_fd = c.socket(c.AF_INET6, c.SOCK_STREAM, 0);
     if (sock_fd < 0) return error.SocketCreationFailed;
@@ -131,6 +147,17 @@ pub fn startAgentDaemon(allocator: std.mem.Allocator, bind_ip: []const u8, port:
         \\===================================================================
         \\
     , .{ bind_desc, port });
+    if (global_agent_state.api_token != null) {
+        std.debug.print("Security:           Bearer token auth ENABLED\n", .{});
+    } else {
+        std.debug.print("Security:           token auth OFF (loopback-only bind)\n", .{});
+    }
+    const allowlist = security.envAllowlist();
+    if (allowlist.len == 0) {
+        std.debug.print("Security:           target allowlist: OFF (set ZLBENCH_TARGET_ALLOWLIST to restrict dispatch targets)\n", .{});
+    } else {
+        std.debug.print("Security:           target allowlist: {s}\n", .{allowlist});
+    }
     if (bind_all) {
         std.debug.print("Security:           [WARNING] Agent RPC 监听全部接口 (::/0.0.0.0)，网络内可达；" ++
             "受控网络外请加 --host <内网IP> 并用防火墙限制端口\n", .{});
@@ -164,6 +191,9 @@ const TaskSpec = struct {
     streams: usize = 1,
     proto: []const u8 = "",
     t0_ns: u64 = 0,
+    /// 其余 CLI 参数统一透传（--method/--data/--rate/--pipeline/--header/...），
+    /// 避免 Agent 侧字段白名单化导致分布式参数静默丢失。
+    extra_args: []const []const u8 = &.{},
 };
 
 /// 解析 dispatch body（std.json，fail-closed：非法 JSON 或缺 target_url 返回 null）
@@ -196,6 +226,19 @@ fn parseTaskSpec(allocator: std.mem.Allocator, req: []const u8) ?TaskSpec {
     spec.streams = numField(obj, "streams", spec.streams);
     spec.duration_s = numFloatField(obj, "duration_s", spec.duration_s);
     spec.t0_ns = numField(obj, "t0_ns", @as(usize, 0));
+
+    if (obj.get("extra_args")) |v| {
+        if (v == .array and v.array.items.len > 0) {
+            const items = allocator.alloc([]const u8, v.array.items.len) catch return null;
+            var n: usize = 0;
+            for (v.array.items) |item| {
+                if (item != .string) continue;
+                items[n] = allocator.dupe(u8, item.string) catch return null;
+                n += 1;
+            }
+            spec.extra_args = items[0..n];
+        }
+    }
     return spec;
 }
 
@@ -246,24 +289,28 @@ fn handleAgentRpc(allocator: std.mem.Allocator, fd: c_int) !void {
             global_agent_state.acquire();
             defer global_agent_state.release();
 
-            var resp_buf: [512]u8 = undefined;
-            const resp_json = try std.fmt.bufPrint(&resp_buf,
-                \\{{
-                \\  "status": "{s}",
-                \\  "running": {any},
-                \\  "qps": {d:.1},
-                \\  "p50_ms": {d:.2},
-                \\  "p99_ms": {d:.2},
-                \\  "errors": {d}
-                \\}}
-            , .{
-                @tagName(global_agent_state.status),
-                global_agent_state.running,
-                global_agent_state.qps,
-                global_agent_state.p50_ms,
-                global_agent_state.p99_ms,
-                global_agent_state.errors,
-            });
+            // 已完成任务把子进程的完整 JSON 报告一并回传：分布式聚合需要
+            // latency_buckets/latency_stats 才能算出真实分位。
+            const resp_json = if (global_agent_state.report_len > 0)
+                try std.fmt.allocPrint(allocator, "{{\"status\":\"{s}\",\"running\":{any},\"qps\":{d:.1},\"p50_ms\":{d:.2},\"p99_ms\":{d:.2},\"errors\":{d},\"report\":{s}}}", .{
+                    @tagName(global_agent_state.status),
+                    global_agent_state.running,
+                    global_agent_state.qps,
+                    global_agent_state.p50_ms,
+                    global_agent_state.p99_ms,
+                    global_agent_state.errors,
+                    global_agent_state.report_buf[0..global_agent_state.report_len],
+                })
+            else
+                try std.fmt.allocPrint(allocator, "{{\"status\":\"{s}\",\"running\":{any},\"qps\":{d:.1},\"p50_ms\":{d:.2},\"p99_ms\":{d:.2},\"errors\":{d}}}", .{
+                    @tagName(global_agent_state.status),
+                    global_agent_state.running,
+                    global_agent_state.qps,
+                    global_agent_state.p50_ms,
+                    global_agent_state.p99_ms,
+                    global_agent_state.errors,
+                });
+            defer allocator.free(resp_json);
             return sendAgentJson(fd, 200, resp_json);
         }
     } else if (std.mem.eql(u8, method, "POST")) {
@@ -274,8 +321,8 @@ fn handleAgentRpc(allocator: std.mem.Allocator, fd: c_int) !void {
             if (std.mem.indexOf(u8, req, auth_header)) |ah_idx| {
                 const tok_start = ah_idx + auth_header.len;
                 const tok_end = std.mem.indexOfScalar(u8, req[tok_start..], '\r') orelse tok_start;
-                const provided = req[tok_start..tok_start + @min(tok_end, req.len - tok_start)];
-                if (!std.mem.eql(u8, provided, expected)) {
+                const provided = req[tok_start .. tok_start + @min(tok_end, req.len - tok_start)];
+                if (!security.tokenEquals(expected, provided)) {
                     return sendAgentJson(fd, 401, "{\"status\":\"error\",\"message\":\"invalid api token\"}");
                 }
             } else {
@@ -308,6 +355,17 @@ fn handleDispatch(allocator: std.mem.Allocator, fd: c_int, req: []const u8) !voi
         return sendAgentJson(fd, 400, "{\"status\":\"error\",\"message\":\"invalid task spec (need JSON body with target_url)\"}");
     };
 
+    // b5f: 派发目标同样过白名单 + 元数据地址拦截（agent 可能部署在云上，SSRF 后果更严重）
+    switch (security.checkTarget(spec.target_url, security.envAllowlist())) {
+        .allowed => {},
+        else => |bad| {
+            var ebuf: [256]u8 = undefined;
+            const emsg = std.fmt.bufPrint(&ebuf, "{{\"status\":\"error\",\"message\":\"target rejected: {s}\"}}", .{security.verdictName(bad)}) catch
+                "{\"status\":\"error\",\"message\":\"target rejected\"}";
+            return sendAgentJson(fd, 400, emsg);
+        },
+    }
+
     // 单任务并发闸门：已有任务在跑则拒绝
     global_agent_state.acquire();
     if (global_agent_state.running) {
@@ -324,6 +382,7 @@ fn handleDispatch(allocator: std.mem.Allocator, fd: c_int, req: []const u8) !voi
     global_agent_state.p50_ms = 0.0;
     global_agent_state.p99_ms = 0.0;
     global_agent_state.errors = 0;
+    global_agent_state.report_len = 0;
     global_agent_state.release();
     g_stop_requested.store(false, .release);
 
@@ -334,7 +393,32 @@ fn handleDispatch(allocator: std.mem.Allocator, fd: c_int, req: []const u8) !voi
         return sendAgentJson(fd, 500, "{\"status\":\"error\",\"message\":\"oom\"}");
     };
 
-    _ = std.Thread.spawn(.{}, runAgentTaskThread, .{ allocator, owned_url, owned_proto, spec }) catch {
+    // extra_args 来自 arena（本帧结束即失效），必须复制到长生命周期堆
+    var owned_spec = spec;
+    var owned_extra: []const []const u8 = &.{};
+    if (spec.extra_args.len > 0) {
+        const args = allocator.alloc([]const u8, spec.extra_args.len) catch {
+            allocator.free(owned_url);
+            allocator.free(owned_proto);
+            return sendAgentJson(fd, 500, "{\"status\":\"error\",\"message\":\"oom\"}");
+        };
+        var copied: usize = 0;
+        while (copied < spec.extra_args.len) : (copied += 1) {
+            args[copied] = allocator.dupe(u8, spec.extra_args[copied]) catch {
+                for (args[0..copied]) |a| allocator.free(a);
+                allocator.free(args);
+                allocator.free(owned_url);
+                allocator.free(owned_proto);
+                return sendAgentJson(fd, 500, "{\"status\":\"error\",\"message\":\"oom\"}");
+            };
+        }
+        owned_extra = args;
+    }
+    owned_spec.extra_args = owned_extra;
+
+    _ = std.Thread.spawn(.{}, runAgentTaskThread, .{ allocator, owned_url, owned_proto, owned_spec }) catch {
+        for (owned_extra) |a| allocator.free(a);
+        if (owned_extra.len > 0) allocator.free(owned_extra);
         allocator.free(owned_url);
         allocator.free(owned_proto);
         global_agent_state.acquire();
@@ -352,10 +436,15 @@ fn handleDispatch(allocator: std.mem.Allocator, fd: c_int, req: []const u8) !voi
 fn runAgentTaskThread(allocator: std.mem.Allocator, url: []const u8, proto: []const u8, spec: TaskSpec) void {
     defer allocator.free(url);
     defer allocator.free(proto);
+    defer {
+        for (spec.extra_args) |a| allocator.free(a);
+        if (spec.extra_args.len > 0) allocator.free(spec.extra_args);
+    }
 
-    // T0 栅栏：sleep-until（带上限保护，t0 过远视为配置错误直接放弃）
+    // T0 栅栏：sleep-until（带上限保护，t0 过远视为配置错误直接放弃）。
+    // 必须用墙钟：t0_ns 由编排节点下发，CLOCK_MONOTONIC 的基准跨机器不可比。
     if (spec.t0_ns > 0) {
-        const now = time.nanoTimestamp();
+        const now = time.wallNs();
         if (spec.t0_ns > now) {
             const delta = spec.t0_ns - now;
             const max_wait_ns: u64 = 60_000_000_000; // 60s 上限
@@ -386,7 +475,7 @@ fn runAgentTaskThread(allocator: std.mem.Allocator, url: []const u8, proto: []co
     };
     defer allocator.free(self_exe);
 
-    var argv_buf: [16][]const u8 = undefined;
+    var argv_buf: [64][]const u8 = undefined;
     var i: usize = 0;
     argv_buf[i] = self_exe;
     i += 1;
@@ -430,6 +519,14 @@ fn runAgentTaskThread(allocator: std.mem.Allocator, url: []const u8, proto: []co
         argv_buf[i] = proto;
         i += 1;
         _ = p_str;
+    }
+    if (i + spec.extra_args.len + 1 > argv_buf.len) {
+        markFailed(allocator);
+        return;
+    }
+    for (spec.extra_args) |a| {
+        argv_buf[i] = a;
+        i += 1;
     }
     argv_buf[i] = "--json";
     i += 1;
@@ -496,6 +593,14 @@ fn runAgentTaskThread(allocator: std.mem.Allocator, url: []const u8, proto: []co
     global_agent_state.p50_ms = p50;
     global_agent_state.p99_ms = p99;
     global_agent_state.errors = err_total;
+    global_agent_state.report_len = blk: {
+        const json_end = std.mem.lastIndexOfScalar(u8, result.stdout, '}') orelse break :blk 0;
+        if (json_end < json_start) break :blk 0;
+        const report = result.stdout[json_start .. json_end + 1];
+        const n = @min(report.len, global_agent_state.report_buf.len);
+        @memcpy(global_agent_state.report_buf[0..n], report[0..n]);
+        break :blk n;
+    };
     global_agent_state.release();
 }
 

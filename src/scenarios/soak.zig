@@ -6,22 +6,171 @@ pub const cluster = @import("../orchestrator/cluster.zig");
 pub const config_mod = @import("../config/config.zig");
 pub const ZlbenchConfig = config_mod.ZlbenchConfig;
 pub const time = @import("../stats/time.zig");
+pub const environ = @import("../stats/environ.zig");
+pub const procsample = @import("../stats/procsample.zig");
+pub const timeseries = @import("../report/timeseries.zig");
+pub const saturation = @import("../stats/saturation.zig");
 
+/// 单个稳定性采样窗口。
+///
+/// 采样口径（重要）：
+/// * `qps/requests/errors/error_rate_pct` 是【区间增量】——来自 runner 的原子
+///   进度计数器，压测进行中读取无锁无竞争。
+/// * 延迟分位只出现在 `SoakRunTotal`，是整个测量窗口的聚合直方图结果；区间内
+///   不解并发直方图，避免与数据面单写者竞争（宁缺毋滥，不给假分位）。
 pub const SoakSample = struct {
     sample_idx: usize,
     elapsed_s: f64,
+    interval_s: f64,
+    qps: f64,
+    requests: u64,
+    errors: u64,
+    error_rate_pct: f64,
+    rss_kb: u64,
+    open_fds: u64,
+    /// 本区间延迟分位（0 = 本区间未采集到，例如分布式/ws/grpc 路径）
+    p50_ms: f64 = 0,
+    p99_ms: f64 = 0,
+    /// 发压进程 CPU 占用（100 = 占满 1 核）
+    cpu_pct: f64 = 0,
+};
+
+/// 整轮汇总（含聚合直方图分位值）
+pub const SoakRunTotal = struct {
+    requests: u64,
+    errors: u64,
+    error_rate_pct: f64,
     qps: f64,
     p50_ms: f64,
+    p90_ms: f64,
     p99_ms: f64,
-    errors: u64,
+    valid: bool,
+    validity_reason: []const u8,
+};
+
+/// 区间采样累加器：作为 runner.SampleHook.ctx 传入。
+const Sampler = struct {
+    allocator: std.mem.Allocator,
+    samples: std.ArrayListUnmanaged(SoakSample) = .empty,
+    min_qps: f64 = 0.0,
+    max_error_rate_pct: f64 = 0.0,
+    total_samples: usize = 0,
+    live: bool = false,
+    sla_failures: usize = 0,
+    first_rss_kb: u64 = 0,
+    max_rss_kb: u64 = 0,
+    first_fds: u64 = 0,
+    max_fds: u64 = 0,
+    /// 可选的时序落盘目标（--timeseries）；写失败不打断长稳
+    sink: ?*timeseries.Sink = null,
+    /// 客户端饱和监控（长稳最需要：几小时后到底是 SUT 退化还是发压机累了）
+    monitor: ?*saturation.Monitor = null,
+
+    fn record(self: *Sampler, s: runner.ProgressSample) void {
+        // runner 已在同一 tick 采过 /proc，直接用；只有走分布式/ws/grpc 兜底路径
+        // （没有区间采样）时才自己读一次。
+        const rss_kb = if (s.rss_kb > 0) s.rss_kb else procsample.readRssKb();
+        const fds = if (s.fds > 0) s.fds else procsample.countOpenFds();
+        const p50_ms = @as(f64, @floatFromInt(s.p50_ns)) / 1_000_000.0;
+        const p99_ms = @as(f64, @floatFromInt(s.p99_ns)) / 1_000_000.0;
+        const terminal = s.delta_requests + s.delta_errors;
+        const err_pct = if (terminal > 0)
+            (@as(f64, @floatFromInt(s.delta_errors)) * 100.0) / @as(f64, @floatFromInt(terminal))
+        else
+            0.0;
+        const qps = if (s.interval_s > 0)
+            @as(f64, @floatFromInt(s.delta_requests)) / s.interval_s
+        else
+            0.0;
+
+        if (rss_kb > 0) {
+            if (self.first_rss_kb == 0) self.first_rss_kb = rss_kb;
+            if (rss_kb > self.max_rss_kb) self.max_rss_kb = rss_kb;
+        }
+        if (fds > 0) {
+            if (self.first_fds == 0) self.first_fds = fds;
+            if (fds > self.max_fds) self.max_fds = fds;
+        }
+
+        const sla_pass = qps >= self.min_qps and err_pct <= self.max_error_rate_pct;
+        if (!sla_pass) self.sla_failures += 1;
+
+        self.samples.append(self.allocator, .{
+            .sample_idx = self.samples.items.len + 1,
+            .elapsed_s = s.elapsed_s,
+            .interval_s = s.interval_s,
+            .qps = qps,
+            .requests = s.delta_requests,
+            .errors = s.delta_errors,
+            .error_rate_pct = err_pct,
+            .rss_kb = rss_kb,
+            .open_fds = fds,
+            .p50_ms = p50_ms,
+            .p99_ms = p99_ms,
+            .cpu_pct = s.cpu_pct,
+        }) catch return;
+
+        if (self.monitor) |m| m.observe(.{
+            .interval_s = s.interval_s,
+            .delta_requests = s.delta_requests,
+            .cpu_pct = s.cpu_pct,
+            .rss_kb = rss_kb,
+            .fds = fds,
+            .softnet_drops = s.softnet_drops,
+            .retrans_segs = s.retrans_segs,
+        });
+
+        if (self.sink) |sink| {
+            sink.emit(.{
+                .t_s = s.elapsed_s,
+                .interval_s = s.interval_s,
+                .qps = qps,
+                .requests = s.delta_requests,
+                .errors = s.delta_errors,
+                .bytes = s.delta_bytes,
+                .p50_ns = s.p50_ns,
+                .p99_ns = s.p99_ns,
+                .rss_kb = rss_kb,
+                .fds = fds,
+                .cpu_pct = s.cpu_pct,
+            });
+        }
+
+        if (!self.live) return;
+        const growth_pct = if (self.first_rss_kb > 0)
+            (@as(f64, @floatFromInt(rss_kb)) - @as(f64, @floatFromInt(self.first_rss_kb))) * 100.0 /
+                @as(f64, @floatFromInt(self.first_rss_kb))
+        else
+            0.0;
+        std.debug.print("[Sample {d:>3}/{d}] Elapsed {d:>8.1}s | QPS {d:>9.1} | P99 {d:>7.2}ms | Reqs {d:>9} | Errs {d} ({d:.2}%) | RSS {d} MB (drift {d:.1}%) | FDs {d} | CPU {d:.0}% | {s}\n", .{
+            self.samples.items.len,
+            self.total_samples,
+            s.elapsed_s,
+            qps,
+            p99_ms,
+            s.delta_requests,
+            s.delta_errors,
+            err_pct,
+            rss_kb / 1024,
+            growth_pct,
+            fds,
+            s.cpu_pct,
+            if (sla_pass) "PASS" else "FAIL",
+        });
+    }
+
+    fn onSample(ctx: *anyopaque, s: runner.ProgressSample) void {
+        const self: *Sampler = @ptrCast(@alignCast(ctx));
+        self.record(s);
+    }
 };
 
 pub fn runSoak(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli_cfg: cli.Config) !void {
     const duration_s = zl_cfg.soak.duration_s;
-    const interval_s = zl_cfg.soak.interval_s;
+    const interval_s = @max(1.0, zl_cfg.soak.interval_s);
     const conns = zl_cfg.soak.concurrency;
-
     const total_samples = @max(1, @as(usize, @intFromFloat(duration_s / interval_s)));
+    const max_rss_growth_pct = zl_cfg.soak.max_rss_growth_pct;
 
     if (!base_cli_cfg.json_output) {
         std.debug.print("===================================================================\n", .{});
@@ -35,112 +184,173 @@ pub fn runSoak(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli_cfg
         });
         std.debug.print("Total Duration: {d:.1}s ({d:.2} hours, {d} samples)\n", .{ duration_s, duration_s / 3600.0, total_samples });
         std.debug.print("Sample Period:  {d:.1}s\n", .{interval_s});
-        std.debug.print("Concurrency:    {d} steady connections\n", .{conns});
+        std.debug.print("Concurrency:    {d} steady connections (held for the whole duration)\n", .{conns});
+        if (base_cli_cfg.distributed) {
+            std.debug.print("Sampling:       single continuous run per node (interval breakdown unavailable)\n", .{});
+        } else {
+            std.debug.print("Sampling:       single continuous run, interval counters from atomic progress rings\n", .{});
+        }
         std.debug.print("SLA Thresholds: Min QPS >= {d:.1}, Max P99 <= {d:.1}ms, Max Error <= {d:.2}%\n", .{
             zl_cfg.sla.min_qps,
             zl_cfg.sla.max_p99_ms,
             zl_cfg.sla.max_error_rate,
         });
+        if (max_rss_growth_pct > 0.0) {
+            std.debug.print("RSS Gate:       Max growth <= {d:.1}% (over first sample)\n", .{max_rss_growth_pct});
+        }
         std.debug.print("===================================================================\n\n", .{});
     }
 
-    var samples: std.ArrayListUnmanaged(SoakSample) = .empty;
-    defer samples.deinit(allocator);
-
-    var all_passed = true;
-    var cumulative_errors: u64 = 0;
-    var cumulative_requests: u64 = 0;
-
-    for (0..total_samples) |i| {
-        var sample_cfg = base_cli_cfg;
-        sample_cfg.connections = conns;
-        sample_cfg.duration_s = interval_s;
-        // P2-6: 连接复用——Soak 场景下保持连接不关闭，模拟真实长连接稳定性
-        // 设置 keepalive_mode 标志，让引擎在压测结束后不主动关闭连接
-        sample_cfg.keepalive_mode = true;
-
-        const agg = if (base_cli_cfg.distributed)
-            try cluster.runDistributed(allocator, zl_cfg, sample_cfg, true)
-        else
-            try runner.runEngine(allocator, sample_cfg, true);
-
-        const p50_ms = @as(f64, @floatFromInt(agg.latency.percentile(50.0))) / 1_000_000.0;
-        const p99_ms = @as(f64, @floatFromInt(agg.latency.percentile(99.0))) / 1_000_000.0;
-        const error_count = agg.requests_failed;
-        const total_requests = agg.requests_completed + agg.requests_failed;
-        cumulative_requests += total_requests;
-        cumulative_errors += error_count;
-
-        const error_rate_pct = if (total_requests > 0)
-            (@as(f64, @floatFromInt(error_count)) * 100.0) / @as(f64, @floatFromInt(total_requests))
-        else
-            0.0;
-
-        const sla_pass = agg.valid and
-            agg.qps >= zl_cfg.sla.min_qps and
-            p99_ms <= zl_cfg.sla.max_p99_ms and
-            error_rate_pct <= zl_cfg.sla.max_error_rate;
-
-        if (!sla_pass) all_passed = false;
-
-        const sample = SoakSample{
-            .sample_idx = i + 1,
-            .elapsed_s = @as(f64, @floatFromInt(i + 1)) * interval_s,
-            .qps = agg.qps,
-            .p50_ms = p50_ms,
-            .p99_ms = p99_ms,
-            .errors = error_count,
-        };
-        try samples.append(allocator, sample);
-
-        if (!base_cli_cfg.json_output) {
-            std.debug.print("[Sample {d:>3}/{d}] Elapsed: {d:>6.1}s | QPS: {d:>9.2} | P50: {d:>6.2}ms | P99: {d:>7.2}ms | Errs: {d:>3} | SLA: {s}\n", .{
-                i + 1,
-                total_samples,
-                sample.elapsed_s,
-                agg.qps,
-                p50_ms,
-                p99_ms,
-                error_count,
-                if (sla_pass) "PASS" else "FAIL",
-            });
+    // P3-2: 长稳是"时序曲线"最有价值的场景（数小时里哪一段开始劣化）。
+    // 分布式模式下没有本地区间采样，跳过并告警。
+    var ts_sink: ?timeseries.Sink = null;
+    if (base_cli_cfg.timeseries_output) |path| {
+        if (base_cli_cfg.distributed) {
+            std.debug.print("warning: --timeseries is ignored in distributed mode (interval sampling is local-only)\n", .{});
+        } else {
+            ts_sink = try timeseries.Sink.open(allocator, path);
         }
     }
+    defer if (ts_sink) |*s| s.close();
 
-    const overall_error_rate = if (cumulative_requests > 0)
-        (@as(f64, @floatFromInt(cumulative_errors)) * 100.0) / @as(f64, @floatFromInt(cumulative_requests))
-    else
-        0.0;
+    var sat_monitor = saturation.Monitor.init();
+    var sampler = Sampler{
+        .allocator = allocator,
+        .min_qps = zl_cfg.sla.min_qps,
+        .max_error_rate_pct = zl_cfg.sla.max_error_rate,
+        .total_samples = total_samples,
+        .live = !base_cli_cfg.json_output,
+        .sink = if (ts_sink != null) &ts_sink.? else null,
+        .monitor = if (base_cli_cfg.distributed) null else &sat_monitor,
+    };
+    defer sampler.samples.deinit(allocator);
 
-    if (overall_error_rate > zl_cfg.sla.max_error_rate) all_passed = false;
+    // 一次连续 run：worker 与 TCP/TLS 连接在整个 duration 内常驻，
+    // 不再按区间重建（重建会把每次握手/慢启动成本重复计入每档区间）。
+    var run_cfg = base_cli_cfg;
+    run_cfg.connections = conns;
+    run_cfg.duration_s = duration_s;
+
+    var sampled_in_run = true;
+    const agg = if (base_cli_cfg.distributed) blk: {
+        sampled_in_run = false;
+        break :blk try cluster.runDistributed(allocator, zl_cfg, run_cfg, true);
+    } else blk: {
+        // ws/grpc 走独立执行器，不支持区间回调：退化为单样本（见下方补齐）。
+        if (run_cfg.proto == .ws or run_cfg.proto == .grpc) sampled_in_run = false;
+        break :blk try runner.runEngineWithHook(allocator, run_cfg, true, .{
+            .ctx = @ptrCast(&sampler),
+            .interval_s = interval_s,
+            .on_sample = Sampler.onSample,
+        });
+    };
+
+    // 错误总数必须覆盖全部失败类别：requests_failed 只统计"请求已发出但失败"，
+    // 建连失败 / 超时 / 读写错误原先被 soak 漏掉，导致长稳里"零错误"假通过。
+    const run_errors = agg.requests_failed + agg.errors_connect + agg.errors_timeout + agg.errors_read_write;
+    const terminal = agg.requests_completed + run_errors;
+    const run_total = SoakRunTotal{
+        .requests = agg.requests_completed,
+        .errors = run_errors,
+        .error_rate_pct = if (terminal > 0)
+            (@as(f64, @floatFromInt(run_errors)) * 100.0) / @as(f64, @floatFromInt(terminal))
+        else
+            0.0,
+        .qps = agg.qps,
+        .p50_ms = @as(f64, @floatFromInt(agg.latency.percentile(50.0))) / 1_000_000.0,
+        .p90_ms = @as(f64, @floatFromInt(agg.latency.percentile(90.0))) / 1_000_000.0,
+        .p99_ms = @as(f64, @floatFromInt(agg.latency.percentile(99.0))) / 1_000_000.0,
+        .valid = agg.valid,
+        .validity_reason = agg.validity_reason,
+    };
+
+    if (sampler.samples.items.len == 0) {
+        // 分布式 / ws / grpc，或 duration < interval：输出一个覆盖整轮的样本，
+        // 而不是伪造区间曲线。
+        sampler.record(.{
+            .elapsed_s = duration_s,
+            .interval_s = duration_s,
+            .delta_requests = run_total.requests,
+            .delta_errors = run_total.errors,
+            .delta_bytes = agg.bytes_received,
+            .total_requests = run_total.requests,
+            .total_errors = run_total.errors,
+        });
+    }
+
+    var rss_growth_pct: f64 = 0.0;
+    if (sampler.first_rss_kb > 0 and sampler.max_rss_kb >= sampler.first_rss_kb) {
+        rss_growth_pct = (@as(f64, @floatFromInt(sampler.max_rss_kb)) - @as(f64, @floatFromInt(sampler.first_rss_kb))) *
+            100.0 / @as(f64, @floatFromInt(sampler.first_rss_kb));
+    }
+
+    var all_passed = run_total.valid and
+        run_total.qps >= zl_cfg.sla.min_qps and
+        run_total.p99_ms <= zl_cfg.sla.max_p99_ms and
+        run_total.error_rate_pct <= zl_cfg.sla.max_error_rate and
+        sampler.sla_failures == 0;
+    if (max_rss_growth_pct > 0.0 and rss_growth_pct > max_rss_growth_pct) all_passed = false;
+
+    // P2-3: 发压机自身饱和时，长稳的 QPS/p99 曲线反映的是客户端天花板
+    const sat_level = sat_monitor.level();
+    var client_buf: [192]u8 = undefined;
+    const client_txt = if (sat_monitor.samples == 0) "n/a" else sat_monitor.summary(&client_buf);
+    if (sat_level == .critical) all_passed = false;
+
+    const verdict = if (all_passed) "PASS" else "FAIL";
+    const sampling_mode = if (sampled_in_run) "interval" else "run_total";
+
+    const nodes_owned = if (base_cli_cfg.distributed) cluster.nodesDescription(allocator, &zl_cfg) catch null else null;
+    defer if (nodes_owned) |n| allocator.free(n);
+    const env = environ.Environment.capture(@tagName(base_cli_cfg.proto), nodes_owned orelse "local", base_cli_cfg.seed);
+    var env_json_buf: [1024]u8 = undefined;
+    const env_json = env.toJson(&env_json_buf);
 
     if (base_cli_cfg.json_output) {
-        metrics.printStdout("{{\n  \"scenario\": \"soak\",\n  \"duration_s\": {d:.1},\n  \"overall_sla\": \"{s}\",\n  \"cumulative_requests\": {d},\n  \"cumulative_errors\": {d},\n  \"overall_error_rate_pct\": {d:.2},\n  \"samples\": [\n", .{
+        metrics.printStdout("{{\n  \"scenario\": \"soak\",\n  \"environment\": {s},\n  \"duration_s\": {d:.1},\n  \"interval_s\": {d:.1},\n  \"concurrency\": {d},\n  \"sampling_mode\": \"{s}\",\n  \"overall_sla\": \"{s}\",\n  \"valid\": {s},\n  \"validity_reason\": \"{s}\",\n  \"cumulative_requests\": {d},\n  \"cumulative_errors\": {d},\n  \"overall_error_rate_pct\": {d:.2},\n  \"qps\": {d:.2},\n  \"p50_ms\": {d:.2},\n  \"p90_ms\": {d:.2},\n  \"p99_ms\": {d:.2},\n  \"rss_first_kb\": {d},\n  \"rss_max_kb\": {d},\n  \"rss_growth_pct\": {d:.2},\n  \"fd_first\": {d},\n  \"fd_max\": {d},\n  \"client_samples\": {d},\n  \"client_saturation\": \"{s}\",\n  \"client_cpu_pct_peak\": {d:.1},\n  \"client_softnet_drops\": {d},\n  \"client_retrans_segs\": {d},\n  \"client_rss_kb_peak\": {d},\n  \"client_fds_peak\": {d},\n  \"samples\": [\n", .{
+            env_json,
             duration_s,
-            if (all_passed) "PASS" else "FAIL",
-            cumulative_requests,
-            cumulative_errors,
-            overall_error_rate,
+            interval_s,
+            conns,
+            sampling_mode,
+            verdict,
+            if (run_total.valid) "true" else "false",
+            run_total.validity_reason,
+            run_total.requests,
+            run_total.errors,
+            run_total.error_rate_pct,
+            run_total.qps,
+            run_total.p50_ms,
+            run_total.p90_ms,
+            run_total.p99_ms,
+            sampler.first_rss_kb,
+            sampler.max_rss_kb,
+            rss_growth_pct,
+            sampler.first_fds,
+            sampler.max_fds,
+            sat_monitor.samples,
+            saturation.levelName(sat_level),
+            sat_monitor.cpu_pct_peak,
+            if (sat_monitor.last_drops > (sat_monitor.first_drops orelse 0)) sat_monitor.last_drops - (sat_monitor.first_drops orelse 0) else 0,
+            if (sat_monitor.last_retrans > (sat_monitor.first_retrans orelse 0)) sat_monitor.last_retrans - (sat_monitor.first_retrans orelse 0) else 0,
+            sat_monitor.rss_kb_peak,
+            sat_monitor.fds_peak,
         });
-        for (samples.items, 0..) |s, idx| {
-            metrics.printStdout(
-                \\    {{
-                \\      "sample": {d},
-                \\      "elapsed_s": {d:.1},
-                \\      "qps": {d:.2},
-                \\      "p50_ms": {d:.2},
-                \\      "p99_ms": {d:.2},
-                \\      "errors": {d}
-                \\    }}{s}
-                \\
-            , .{
+        for (sampler.samples.items, 0..) |s, idx| {
+            metrics.printStdout("    {{\n      \"sample\": {d},\n      \"elapsed_s\": {d:.1},\n      \"interval_s\": {d:.1},\n      \"qps\": {d:.2},\n      \"requests\": {d},\n      \"errors\": {d},\n      \"error_rate_pct\": {d:.2},\n      \"p50_ms\": {d:.3},\n      \"p99_ms\": {d:.3},\n      \"rss_kb\": {d},\n      \"open_fds\": {d},\n      \"cpu_pct\": {d:.1}\n    }}{s}\n", .{
                 s.sample_idx,
                 s.elapsed_s,
+                s.interval_s,
                 s.qps,
+                s.requests,
+                s.errors,
+                s.error_rate_pct,
                 s.p50_ms,
                 s.p99_ms,
-                s.errors,
-                if (idx + 1 < samples.items.len) "," else "",
+                s.rss_kb,
+                s.open_fds,
+                s.cpu_pct,
+                if (idx + 1 < sampler.samples.items.len) "," else "",
             });
         }
         metrics.printStdout("  ]\n}}\n", .{});
@@ -148,12 +358,59 @@ pub fn runSoak(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli_cfg
         std.debug.print("\n====================================================================================\n", .{});
         std.debug.print("ZLBench Soak Stability Summary\n", .{});
         std.debug.print("====================================================================================\n", .{});
-        std.debug.print("Total Duration:        {d:.1}s\n", .{duration_s});
-        std.debug.print("Total Requests:        {d}\n", .{cumulative_requests});
-        std.debug.print("Total Errors:          {d} ({d:.2}%)\n", .{ cumulative_errors, overall_error_rate });
-        std.debug.print("Overall SLA Verdict:   {s}\n", .{if (all_passed) "PASS" else "FAIL"});
+        std.debug.print("Total Duration:        {d:.1}s (sampling: {s})\n", .{ duration_s, sampling_mode });
+        std.debug.print("Total Requests:        {d}\n", .{run_total.requests});
+        std.debug.print("Total Errors:          {d} ({d:.2}%)\n", .{ run_total.errors, run_total.error_rate_pct });
+        std.debug.print("Run QPS:               {d:.2}\n", .{run_total.qps});
+        std.debug.print("Run Latency:           P50 {d:.2}ms | P90 {d:.2}ms | P99 {d:.2}ms\n", .{
+            run_total.p50_ms,
+            run_total.p90_ms,
+            run_total.p99_ms,
+        });
+        std.debug.print("Resource Drift:        RSS {d} KB -> {d} KB (drift {d:.2}%) | FDs {d} -> {d}\n", .{
+            sampler.first_rss_kb,
+            sampler.max_rss_kb,
+            rss_growth_pct,
+            sampler.first_fds,
+            sampler.max_fds,
+        });
+        std.debug.print("Interval SLA Failures: {d}/{d}\n", .{ sampler.sla_failures, sampler.samples.items.len });
+        std.debug.print("Client Saturation:     {s}\n", .{client_txt});
+        std.debug.print("Validity:              {s} ({s})\n", .{
+            if (run_total.valid) "valid" else "invalid",
+            run_total.validity_reason,
+        });
+        std.debug.print("Overall SLA Verdict:   {s}\n", .{verdict});
+        std.debug.print("Run ID / Build:        {s} / v{s}@{s}\n", .{ env.run_id.slice(), env.version.slice(), env.git_sha.slice() });
+        if (ts_sink) |*s| {
+            std.debug.print("Timeseries:            {s} ({d} rows, {d} write errors)\n", .{
+                base_cli_cfg.timeseries_output.?, s.rows, s.write_errors,
+            });
+        }
         std.debug.print("====================================================================================\n", .{});
     }
 
     if (!all_passed) std.process.exit(3);
+}
+
+test "soak sampler converts interval deltas into rate and error percentage" {
+    var sampler = Sampler{ .allocator = std.testing.allocator };
+    defer sampler.samples.deinit(std.testing.allocator);
+
+    sampler.record(.{
+        .elapsed_s = 5.0,
+        .interval_s = 2.0,
+        .delta_requests = 2000,
+        .delta_errors = 10,
+        .delta_bytes = 1_000_000,
+        .total_requests = 2000,
+        .total_errors = 10,
+    });
+
+    try std.testing.expectEqual(@as(usize, 1), sampler.samples.items.len);
+    const sample = sampler.samples.items[0];
+    try std.testing.expectApproxEqAbs(@as(f64, 1000.0), sample.qps, 1e-9);
+    try std.testing.expectApproxEqAbs((10.0 / 2010.0) * 100.0, sample.error_rate_pct, 1e-9);
+    try std.testing.expectEqual(@as(u64, 2000), sample.requests);
+    try std.testing.expectEqual(@as(u64, 10), sample.errors);
 }

@@ -10,14 +10,15 @@ pub const report = @import("report.zig");
 /// 导出单次 run 结果为 CSV 格式
 pub fn writeRunCsv(bw: *report.BufferWriter, meta: report.ReportMetadata, agg: *const metrics.AggregatedMetrics) !void {
     // CSV 表头
-    try bw.print("timestamp,target_url,proto,duration_s,concurrency,workers,qps,throughput_mb_s,requests_sent,requests_completed,requests_failed,status_2xx,status_3xx,status_4xx,status_5xx,errors_connect,errors_timeout,errors_read_write,latency_p50_ms,latency_p90_ms,latency_p99_ms,latency_max_ms,sla_verdict\n", .{});
+    try bw.print("timestamp,target_url,proto,duration_s,concurrency,workers,qps,throughput_mb_s,requests_sent,requests_completed,requests_failed,status_2xx,status_3xx,status_4xx,status_5xx,errors_connect,errors_timeout,errors_read_write,latency_p50_ms,latency_p90_ms,latency_p99_ms,latency_max_ms,sla_verdict,run_id,git_sha,sut_sha,host,kernel,cpu_model,cpu_count\n", .{});
 
     const p50_ms = @as(f64, @floatFromInt(agg.latency.percentile(50.0))) / 1_000_000.0;
     const p90_ms = @as(f64, @floatFromInt(agg.latency.percentile(90.0))) / 1_000_000.0;
     const p99_ms = @as(f64, @floatFromInt(agg.latency.percentile(99.0))) / 1_000_000.0;
     const max_ms = @as(f64, @floatFromInt(agg.latency.max_ns)) / 1_000_000.0;
 
-    try bw.print("{s},{s},{s},{d:.1},{d},{d},{d:.2},{d:.2},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d:.3},{d:.3},{d:.3},{d:.3},{s}\n", .{
+    const env = meta.environment;
+    try bw.print("{s},{s},{s},{d:.1},{d},{d},{d:.2},{d:.2},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d:.3},{d:.3},{d:.3},{d:.3},{s},{s},{s},{s},{s},{s},{s},{d}\n", .{
         meta.timestamp,
         meta.target_url,
         meta.proto,
@@ -41,6 +42,13 @@ pub fn writeRunCsv(bw: *report.BufferWriter, meta: report.ReportMetadata, agg: *
         p99_ms,
         max_ms,
         meta.sla_verdict,
+        if (env) |e| e.run_id.slice() else "",
+        if (env) |e| e.git_sha.slice() else "",
+        if (env) |e| e.sut_sha.slice() else "",
+        if (env) |e| e.host.slice() else "",
+        if (env) |e| e.kernel.slice() else "",
+        if (env) |e| e.cpu_model.slice() else "",
+        if (env) |e| e.cpu_count else 0,
     });
 }
 
@@ -125,7 +133,9 @@ pub fn writeRunJunitXml(bw: *report.BufferWriter, meta: report.ReportMetadata, a
 /// 导出阶梯压测结果为 JUnit XML 格式
 pub fn writeLadderJunitXml(bw: *report.BufferWriter, meta: report.ReportMetadata, steps: []const report.LadderStepData) !void {
     var failures: usize = 0;
-    for (steps) |s| if (!s.sla_pass) { failures += 1; };
+    for (steps) |s| if (!s.sla_pass) {
+        failures += 1;
+    };
 
     try bw.print("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n", .{});
     try bw.print("<testsuite name=\"zlbench-ladder\" tests=\"{d}\" failures=\"{d}\" errors=\"0\" time=\"{d:.1}\" timestamp=\"{s}\">\n", .{

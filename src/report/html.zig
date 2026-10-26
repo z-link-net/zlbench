@@ -367,6 +367,51 @@ pub fn writeRunHtml(writer: anytype, meta: report_mod.ReportMetadata, agg: *cons
         agg.errors_timeout,
     });
 
+    // Part 2.5: 可复现环境元数据（P3-1）
+    if (meta.environment) |env| {
+        try writer.print(
+            \\  <div class="card">
+            \\    <div class="card-title">Run Environment (reproducibility)</div>
+            \\    <table>
+            \\      <tbody>
+            \\        <tr><td><strong>Run ID</strong></td><td class="mono">{s}</td></tr>
+            \\        <tr><td><strong>Timestamp (UTC)</strong></td><td class="mono">{s}</td></tr>
+            \\        <tr><td><strong>zlbench</strong></td><td class="mono">v{s} @ {s}</td></tr>
+            \\        <tr><td><strong>SUT commit</strong></td><td class="mono">{s}</td></tr>
+            \\        <tr><td><strong>Host / Kernel</strong></td><td class="mono">{s} / {s}</td></tr>
+            \\        <tr><td><strong>CPU</strong></td><td class="mono">{s} ({d} cores)</td></tr>
+            \\        <tr><td><strong>Memory</strong></td><td class="mono">{d} GB</td></tr>
+            \\        <tr><td><strong>sysctl</strong></td><td class="mono">somaxconn={d} syn_backlog={d} netdev_backlog={d} rmem_max={d}KB wmem_max={d}KB port_range={s} tw_reuse={d}</td></tr>
+            \\        <tr><td><strong>Generators</strong></td><td class="mono">{s}</td></tr>
+            \\      </tbody>
+            \\    </table>
+            \\  </div>
+            \\
+        , .{
+            env.run_id.slice(),
+            env.timestamp_utc.slice(),
+            env.version.slice(),
+            env.git_sha.slice(),
+            if (env.sut_sha.slice().len > 0) env.sut_sha.slice() else "n/a",
+            env.host.slice(),
+            env.kernel.slice(),
+            env.cpu_model.slice(),
+            env.cpu_count,
+            env.mem_total_kb / (1024 * 1024),
+            env.somaxconn,
+            env.tcp_max_syn_backlog,
+            env.netdev_max_backlog,
+            env.rmem_max_kb,
+            env.wmem_max_kb,
+            env.ip_local_port_range.slice(),
+            env.tcp_tw_reuse,
+            env.nodes.slice(),
+        });
+    }
+
+    // Part 2.6: 区间时序折线（P3-2）
+    if (meta.timeline.len >= 2) try writeTimelineChart(writer, meta.timeline);
+
     // Part 3: Detailed Metrics Table & Footer
     try writer.print(
         \\  <div class="card">
@@ -415,6 +460,15 @@ pub fn writeRunHtml(writer: anytype, meta: report_mod.ReportMetadata, agg: *cons
         p999_ms,
         max_ms,
     });
+}
+
+/// 相邻档位显著性 → 图标（tooltip 里给原始判定词）
+fn trendGlyph(trend: []const u8) []const u8 {
+    if (std.mem.eql(u8, trend, "improvement")) return "📈";
+    if (std.mem.eql(u8, trend, "plateau")) return "➡️";
+    if (std.mem.eql(u8, trend, "regression")) return "📉";
+    if (std.mem.eql(u8, trend, "baseline")) return "—";
+    return "n/a";
 }
 
 pub fn writeLadderHtml(writer: anytype, meta: report_mod.ReportMetadata, steps: []const report_mod.LadderStepData) !void {
@@ -528,9 +582,11 @@ pub fn writeLadderHtml(writer: anytype, meta: report_mod.ReportMetadata, steps: 
         \\        <tr>
         \\          <th>Concurrency</th>
         \\          <th>Aggregated QPS</th>
+        \\          <th>±95% CI</th>
         \\          <th>P50 Latency</th>
         \\          <th>P90 Latency</th>
         \\          <th>P99 Latency</th>
+        \\          <th>vs Prev (95% CI)</th>
         \\          <th>Errors</th>
         \\          <th>Error Rate</th>
         \\          <th>SLA Gate</th>
@@ -545,13 +601,21 @@ pub fn writeLadderHtml(writer: anytype, meta: report_mod.ReportMetadata, steps: 
     });
 
     for (steps) |s| {
+        // repeats=1 时没有置信区间：明确写 n/a，不拿 0 冒充"零抖动"
+        var ci_buf: [48]u8 = undefined;
+        const ci_str = if (s.repeats >= 2)
+            std.fmt.bufPrint(&ci_buf, "±{d:.2}", .{s.qps_ci95}) catch "n/a"
+        else
+            "n/a";
         try writer.print(
             \\        <tr>
             \\          <td><strong>{d}</strong> conns</td>
             \\          <td class="mono" style="color: #38bdf8; font-weight: 700;">{d:.2} req/s</td>
+            \\          <td class="mono" style="color: #94a3b8;">{s}</td>
             \\          <td class="mono">{d:.2} ms</td>
             \\          <td class="mono">{d:.2} ms</td>
             \\          <td class="mono" style="color: #818cf8;">{d:.2} ms</td>
+            \\          <td class="mono" title="{s}">{s}</td>
             \\          <td class="mono">{d}</td>
             \\          <td class="mono">{d:.2}%</td>
             \\          <td><span class="{s}">{s}</span></td>
@@ -560,9 +624,12 @@ pub fn writeLadderHtml(writer: anytype, meta: report_mod.ReportMetadata, steps: 
         , .{
             s.concurrency,
             s.qps,
+            ci_str,
             s.p50_ms,
             s.p90_ms,
             s.p99_ms,
+            s.trend,
+            trendGlyph(s.trend),
             s.errors,
             s.error_rate_pct,
             if (s.sla_pass) "pass-text" else "fail-text",
@@ -583,4 +650,87 @@ pub fn writeLadderHtml(writer: anytype, meta: report_mod.ReportMetadata, steps: 
         \\</html>
         \\
     , .{});
+}
+
+/// 在折线 points 属性里追加一个坐标点。
+/// points 属性只认空白分隔，因此点与点之间用空格连接（不能用逗号）。
+fn appendPoint(buf: []u8, n: *usize, x: f64, y: f64) void {
+    const s = std.fmt.bufPrint(buf[n.*..], "{s}{d:.1},{d:.1}", .{ if (n.* > 0) " " else "", x, y }) catch return;
+    n.* += s.len;
+}
+
+/// 时序折线（P3-2）：吞吐与区间 P99 双曲线。
+///
+/// 不引外部 JS 图表库——报告要能单文件离线打开，内联 SVG 是唯一稳的选择。
+/// 超过 240 个采样点按步长抽稀：画布只有 700px，更密的点无法分辨，
+/// 只会把 HTML 撑大。末端点单独补一次，否则曲线会提前结束。
+fn writeTimelineChart(writer: anytype, rows: []const report_mod.timeseries.Row) !void {
+    const LEFT: f64 = 60;
+    const RIGHT: f64 = 650;
+    const TOP: f64 = 20;
+    const BOTTOM: f64 = 180;
+
+    var max_qps: f64 = 0;
+    var max_p99_ms: f64 = 0;
+    var t_end: f64 = 0;
+    for (rows) |r| {
+        if (r.qps > max_qps) max_qps = r.qps;
+        const p99 = @as(f64, @floatFromInt(r.p99_ns)) / 1_000_000.0;
+        if (p99 > max_p99_ms) max_p99_ms = p99;
+        if (r.t_s > t_end) t_end = r.t_s;
+    }
+    if (max_qps <= 0) max_qps = 1;
+    if (max_p99_ms <= 0) max_p99_ms = 1;
+    if (t_end <= 0) t_end = 1;
+
+    var qps_pts: [6144]u8 = undefined;
+    var p99_pts: [6144]u8 = undefined;
+    var qps_n: usize = 0;
+    var p99_n: usize = 0;
+
+    const stride = @max(@as(usize, 1), rows.len / 240);
+    var i: usize = 0;
+    while (i < rows.len) : (i += stride) {
+        const r = rows[i];
+        const x = LEFT + (RIGHT - LEFT) * (r.t_s / t_end);
+        const yq = BOTTOM - (BOTTOM - TOP) * (r.qps / max_qps);
+        appendPoint(&qps_pts, &qps_n, x, yq);
+        if (r.p99_ns > 0) {
+            const p99 = @as(f64, @floatFromInt(r.p99_ns)) / 1_000_000.0;
+            const yp = BOTTOM - (BOTTOM - TOP) * (p99 / max_p99_ms);
+            appendPoint(&p99_pts, &p99_n, x, yp);
+        }
+    }
+    {
+        const r = rows[rows.len - 1];
+        const x = LEFT + (RIGHT - LEFT) * (r.t_s / t_end);
+        appendPoint(&qps_pts, &qps_n, x, BOTTOM - (BOTTOM - TOP) * (r.qps / max_qps));
+        if (r.p99_ns > 0) {
+            const p99 = @as(f64, @floatFromInt(r.p99_ns)) / 1_000_000.0;
+            appendPoint(&p99_pts, &p99_n, x, BOTTOM - (BOTTOM - TOP) * (p99 / max_p99_ms));
+        }
+    }
+
+    try writer.print(
+        \\  <div class="card">
+        \\    <div class="card-title">
+        \\      <span>Throughput &amp; Interval P99 Timeline</span>
+        \\      <span style="font-size: 0.75rem; color: var(--text-muted);">{d} samples · QPS (blue) / P99 (purple)</span>
+        \\    </div>
+        \\    <svg class="chart-svg" viewBox="0 0 700 200">
+        \\      <line x1="60" y1="20" x2="650" y2="20" stroke="rgba(255,255,255,0.06)" stroke-dasharray="4"/>
+        \\      <line x1="60" y1="100" x2="650" y2="100" stroke="rgba(255,255,255,0.06)" stroke-dasharray="4"/>
+        \\      <line x1="60" y1="180" x2="650" y2="180" stroke="rgba(255,255,255,0.15)"/>
+        \\      <text x="54" y="24" fill="#64748b" font-size="10" text-anchor="end">{d:.0}</text>
+        \\      <text x="54" y="184" fill="#64748b" font-size="10" text-anchor="end">0</text>
+        \\      <polyline points="{s}" fill="none" stroke="#38bdf8" stroke-width="2.5" stroke-linejoin="round"/>
+        \\      <polyline points="{s}" fill="none" stroke="#c084fc" stroke-width="2" stroke-dasharray="5 4" stroke-linejoin="round"/>
+        \\      <text x="60" y="196" fill="#94a3b8" font-size="11" text-anchor="start">0s</text>
+        \\      <text x="650" y="196" fill="#94a3b8" font-size="11" text-anchor="end">{d:.1}s</text>
+        \\      <text x="60" y="14" fill="#38bdf8" font-size="11">peak QPS {d:.0}</text>
+        \\      <text x="650" y="14" fill="#c084fc" font-size="11" text-anchor="end">peak P99 {d:.2}ms</text>
+        \\    </svg>
+        \\  </div>
+        \\
+    , .{ rows.len, max_qps, qps_pts[0..qps_n], p99_pts[0..p99_n], t_end, max_qps, max_p99_ms });
 }

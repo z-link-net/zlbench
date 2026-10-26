@@ -22,6 +22,18 @@ const c = @cImport({
 const csys = @import("../engine/csys.zig");
 const ssl_c = csys.c;
 
+/// 建连失败 errno 归因槽位：容量测试最常见的四类根因 + 连接被拒 + 超时
+pub const ERRNO_SLOTS = 6;
+const ERRNO_CODES = [_]c_int{
+    c.EADDRNOTAVAIL, // 源 IP / 端口耗尽（TIME_WAIT 堆积、ephemeral 端口用尽）
+    c.EMFILE, // 本进程 fd 上限
+    c.ENFILE, // 系统 fd 上限
+    c.EADDRINUSE,
+    c.ECONNREFUSED, // accept 队列已满 / 服务未监听
+    c.ETIMEDOUT,
+};
+const ERRNO_NAMES = [_][]const u8{ "EADDRNOTAVAIL", "EMFILE", "ENFILE", "EADDRINUSE", "ECONNREFUSED", "ETIMEDOUT" };
+
 pub const CapacityResult = struct {
     scenario: u8, // 'A', 'B', 'C'
     scenario_name: []const u8,
@@ -29,6 +41,14 @@ pub const CapacityResult = struct {
     established_conns: usize,
     dropped_conns: usize,
     connect_rate: f64 = 0.0,
+    /// connect()/bind() 直接失败，或被 SO_ERROR 判死的连接数
+    connect_failures: u64 = 0,
+    /// 10s 建连窗口内仍未完成的连接数（按建连超时归因）
+    connect_pending_timeout: u64 = 0,
+    errno_counts: [ERRNO_SLOTS]u64 = [_]u64{0} ** ERRNO_SLOTS,
+    errno_other: u64 = 0,
+    /// 场景 C 的重连成功次数
+    reconnects: u64 = 0,
     p50_ms: f64 = 0.0,
     p90_ms: f64 = 0.0,
     p99_ms: f64 = 0.0,
@@ -51,10 +71,170 @@ const ConnState = struct {
     tls_handshake_done: bool = false,
 };
 
+const ConnectAttempt = struct {
+    /// <0 表示失败
+    fd: c_int,
+    err: c_int,
+    in_progress: bool,
+};
+
 fn setNonBlocking(fd: c_int) !void {
     const flags = c.fcntl(fd, c.F_GETFL, @as(c_int, 0));
     if (flags < 0) return error.FcntlFailed;
     if (c.fcntl(fd, c.F_SETFL, flags | c.O_NONBLOCK) < 0) return error.FcntlFailed;
+}
+
+fn noteErrno(res: *CapacityResult, code: c_int) void {
+    for (ERRNO_CODES, 0..) |known, i| {
+        if (code == known) {
+            res.errno_counts[i] += 1;
+            return;
+        }
+    }
+    res.errno_other += 1;
+}
+
+/// 把 errno 计数渲染成一行摘要（无失败时返回空串）
+fn errnoSummary(res: *const CapacityResult, buf: []u8) []const u8 {
+    var n: usize = 0;
+    for (ERRNO_CODES, 0..) |_, i| {
+        if (res.errno_counts[i] == 0) continue;
+        const w = std.fmt.bufPrint(buf[n..], "{s}{s}={d}", .{
+            if (n == 0) "" else " ",
+            ERRNO_NAMES[i],
+            res.errno_counts[i],
+        }) catch return buf[0..n];
+        n += w.len;
+    }
+    if (res.errno_other > 0) {
+        const w = std.fmt.bufPrint(buf[n..], "{s}other={d}", .{ if (n == 0) "" else " ", res.errno_other }) catch return buf[0..n];
+        n += w.len;
+    }
+    return buf[0..n];
+}
+
+fn closeSlot(epfd: c_int, conn: *ConnState) void {
+    if (conn.fd >= 0) {
+        _ = c.epoll_ctl(epfd, c.EPOLL_CTL_DEL, conn.fd, null);
+        _ = c.close(conn.fd);
+        conn.fd = -1;
+    }
+    if (conn.ssl) |s| ssl_c.SSL_free(s);
+    conn.ssl = null;
+    conn.connected = false;
+    conn.pending = false;
+    conn.tls_handshake_done = false;
+}
+
+/// 发起非阻塞连接：注册 EPOLLOUT，区分"进行中"与"硬失败"。
+/// 硬失败必须立刻返回 errno，不能当成 pending 挂到截止时间。
+fn beginConnect(
+    epfd: c_int,
+    target_sa: *const address.SockAddr,
+    bind_sa: ?*const address.SockAddr,
+    slot: usize,
+) ConnectAttempt {
+    const sock = c.socket(target_sa.sa.ss_family, c.SOCK_STREAM, 0);
+    if (sock < 0) return .{ .fd = -1, .err = std.c._errno().*, .in_progress = false };
+
+    const one: c_int = 1;
+    _ = c.setsockopt(sock, c.IPPROTO_TCP, c.TCP_NODELAY, &one, @sizeOf(c_int));
+
+    // 源地址绑定失败必须显式失败：静默忽略会让"多源 IP 打流"结果完全失真
+    if (bind_sa) |bsa| {
+        if (c.bind(sock, @ptrCast(&bsa.sa), bsa.len) != 0) {
+            const e = std.c._errno().*;
+            _ = c.close(sock);
+            return .{ .fd = -1, .err = e, .in_progress = false };
+        }
+    }
+
+    setNonBlocking(sock) catch {
+        _ = c.close(sock);
+        return .{ .fd = -1, .err = 0, .in_progress = false };
+    };
+
+    var ev = c.epoll_event{
+        .events = c.EPOLLOUT | c.EPOLLIN | c.EPOLLRDHUP | c.EPOLLERR,
+        .data = .{ .u64 = slot },
+    };
+    _ = c.epoll_ctl(epfd, c.EPOLL_CTL_ADD, sock, &ev);
+
+    const ret = c.connect(sock, @ptrCast(&target_sa.sa), target_sa.len);
+    if (ret == 0) return .{ .fd = sock, .err = 0, .in_progress = false };
+
+    const e = std.c._errno().*;
+    if (e == c.EINPROGRESS or e == c.EALREADY or e == c.EINTR) {
+        return .{ .fd = sock, .err = 0, .in_progress = true };
+    }
+
+    _ = c.epoll_ctl(epfd, c.EPOLL_CTL_DEL, sock, null);
+    _ = c.close(sock);
+    return .{ .fd = -1, .err = e, .in_progress = false };
+}
+
+fn attachTls(conn: *ConnState, ssl_ctx: ?*ssl_c.SSL_CTX, host: []const u8) void {
+    if (ssl_ctx) |ctx| {
+        const ssl_obj = ssl_c.SSL_new(ctx);
+        if (ssl_obj != null) {
+            _ = ssl_c.SSL_set_fd(ssl_obj.?, conn.fd);
+            _ = ssl_c.SSL_set_tlsext_host_name(ssl_obj.?, host.ptr);
+            conn.ssl = ssl_obj;
+            conn.tls_handshake_done = false;
+            return;
+        }
+    }
+    conn.tls_handshake_done = true;
+}
+
+/// 连接就绪后补 TLS 握手（非阻塞，未完成会在后续 epoll 中继续推进）
+fn finishConnect(conn: *ConnState, is_tls: bool, ssl_ctx: ?*ssl_c.SSL_CTX, host: []const u8) void {
+    if (!is_tls) {
+        conn.tls_handshake_done = true;
+        return;
+    }
+    attachTls(conn, ssl_ctx, host);
+    if (conn.ssl) |s| {
+        if (ssl_c.SSL_connect(s) == 1) conn.tls_handshake_done = true;
+    }
+}
+
+fn watchReadable(epfd: c_int, conn: *ConnState, slot: usize) void {
+    if (conn.fd < 0) return;
+    var ev = c.epoll_event{
+        .events = c.EPOLLIN | c.EPOLLRDHUP | c.EPOLLERR,
+        .data = .{ .u64 = slot },
+    };
+    _ = c.epoll_ctl(epfd, c.EPOLL_CTL_MOD, conn.fd, &ev);
+}
+
+/// 场景 C 的"断开即重连"。失败会计入 errno 归因，等下一次 tick 再试。
+fn startReconnect(
+    epfd: c_int,
+    target_sa: *const address.SockAddr,
+    bind_ptr: ?*const address.SockAddr,
+    slot: usize,
+    conn: *ConnState,
+    is_tls: bool,
+    ssl_ctx: ?*ssl_c.SSL_CTX,
+    host: []const u8,
+    res: *CapacityResult,
+) void {
+    const attempt = beginConnect(epfd, target_sa, bind_ptr, slot);
+    if (attempt.fd < 0) {
+        res.connect_failures += 1;
+        noteErrno(res, attempt.err);
+        return;
+    }
+    conn.fd = attempt.fd;
+    if (attempt.in_progress) {
+        if (is_tls) attachTls(conn, ssl_ctx, host) else conn.tls_handshake_done = true;
+        return;
+    }
+    conn.connected = true;
+    res.reconnects += 1;
+    finishConnect(conn, is_tls, ssl_ctx, host);
+    watchReadable(epfd, conn, slot);
 }
 
 /// 执行单机连接容量评测
@@ -70,12 +250,14 @@ pub fn runLocalCapacity(
     mode: u8, // 'A', 'B', 'C'
     is_tls: bool,
 ) !CapacityResult {
+    if (concurrency == 0) return error.InvalidConcurrency;
+
     var res = CapacityResult{
         .scenario = mode,
         .scenario_name = switch (mode) {
             'A' => "Scenario A (Idle Connections)",
             'B' => "Scenario B (Keep-Alive Heartbeat)",
-            'C' => "Scenario C (Full Saturation)",
+            'C' => "Scenario C (Full Saturation Churn)",
             else => "Scenario A",
         },
         .target_conns = concurrency,
@@ -102,12 +284,12 @@ pub fn runLocalCapacity(
 
     var conns = try allocator.alloc(ConnState, concurrency);
     defer allocator.free(conns);
+    for (conns) |*cs| cs.* = .{ .fd = -1 };
 
     // 解析目标地址（双栈字面量解析，fail-closed：非 IP 字面量/非法地址显式报错）
     const tip = if (target_ip.len > 0) target_ip else target_url.host;
     const target_sa = address.parseIpLiteral(tip, target_url.port) orelse return error.InvalidAddress;
 
-    // 解析源绑定地址
     // 源绑定地址：地址族必须与目标一致，否则跳过（不绑错族）
     var bind_sa: ?address.SockAddr = null;
     if (bind_ip_opt) |bip| {
@@ -117,71 +299,28 @@ pub fn runLocalCapacity(
             }
         }
     }
+    const bind_ptr: ?*const address.SockAddr = if (bind_sa != null) &bind_sa.? else null;
 
     const start_connect_ns = time.nanoTimestamp();
     var established: usize = 0;
 
     // 批量非阻塞发起连接
     for (0..concurrency) |i| {
-        const sock = c.socket(target_sa.sa.ss_family, c.SOCK_STREAM, 0);
-        if (sock < 0) {
-            conns[i] = .{ .fd = -1 };
+        const attempt = beginConnect(epfd, &target_sa, bind_ptr, i);
+        if (attempt.fd < 0) {
+            res.connect_failures += 1;
+            noteErrno(&res, attempt.err);
             continue;
         }
-
-        // TCP_NODELAY
-        const one: c_int = 1;
-        _ = c.setsockopt(sock, c.IPPROTO_TCP, c.TCP_NODELAY, &one, @sizeOf(c_int));
-
-        // 显式绑定源 IP
-        if (bind_sa) |*bsa| {
-            _ = c.bind(sock, @ptrCast(&bsa.sa), bsa.len);
-        }
-
-        setNonBlocking(sock) catch {
-            _ = c.close(sock);
-            conns[i] = .{ .fd = -1 };
+        conns[i].fd = attempt.fd;
+        if (attempt.in_progress) {
+            if (is_tls) attachTls(&conns[i], ssl_ctx, target_url.host) else conns[i].tls_handshake_done = true;
             continue;
-        };
-
-        var ev = c.epoll_event{
-            .events = c.EPOLLOUT | c.EPOLLIN | c.EPOLLRDHUP | c.EPOLLERR,
-            .data = .{ .u64 = i },
-        };
-        _ = c.epoll_ctl(epfd, c.EPOLL_CTL_ADD, sock, &ev);
-
-        const ret = c.connect(sock, @ptrCast(&target_sa.sa), target_sa.len);
-        if (ret == 0) {
-            conns[i] = .{ .fd = sock, .connected = true };
-            established += 1;
-            // P2-7: TLS 连接在 TCP 建连后需要额外握手
-            if (is_tls and ssl_ctx != null) {
-                const ssl_obj = ssl_c.SSL_new(ssl_ctx.?);
-                if (ssl_obj != null) {
-                    _ = ssl_c.SSL_set_fd(ssl_obj.?, sock);
-                    _ = ssl_c.SSL_set_tlsext_host_name(ssl_obj.?, target_url.host.ptr);
-                    conns[i].ssl = ssl_obj;
-                    // 非阻塞 TLS 握手会在后续 epoll 循环中完成
-                    conns[i].tls_handshake_done = false;
-                }
-            } else {
-                conns[i].tls_handshake_done = true;
-            }
-        } else {
-            conns[i] = .{ .fd = sock, .connected = false };
-            // P2-7: 非阻塞连接中也需要预建 SSL 对象
-            if (is_tls and ssl_ctx != null) {
-                const ssl_obj = ssl_c.SSL_new(ssl_ctx.?);
-                if (ssl_obj != null) {
-                    _ = ssl_c.SSL_set_fd(ssl_obj.?, sock);
-                    _ = ssl_c.SSL_set_tlsext_host_name(ssl_obj.?, target_url.host.ptr);
-                    conns[i].ssl = ssl_obj;
-                    conns[i].tls_handshake_done = false;
-                }
-            } else {
-                conns[i].tls_handshake_done = true;
-            }
         }
+        conns[i].connected = true;
+        established += 1;
+        finishConnect(&conns[i], is_tls, ssl_ctx, target_url.host);
+        watchReadable(epfd, &conns[i], i);
     }
 
     // 建立循环：等待所有连接就绪或超时（建连窗口最多 10 秒）
@@ -195,29 +334,32 @@ pub fn runLocalCapacity(
         for (0..@intCast(n)) |ev_idx| {
             const idx: usize = @intCast(events[ev_idx].data.u64);
             if (idx >= concurrency) continue;
-            if (conns[idx].connected) continue;
+            if (conns[idx].connected or conns[idx].fd < 0) continue;
 
             var sock_err: c_int = 0;
             var err_len: c.socklen_t = @sizeOf(c_int);
-            if (c.getsockopt(conns[idx].fd, c.SOL_SOCKET, c.SO_ERROR, &sock_err, &err_len) == 0 and sock_err == 0) {
-                conns[idx].connected = true;
-                established += 1;
-                // P2-7: TLS 握手初始化
-                if (is_tls and conns[idx].ssl != null) {
-                    // 尝试非阻塞 TLS 握手
-                    const r = ssl_c.SSL_connect(conns[idx].ssl.?);
-                    if (r == 1) {
-                        conns[idx].tls_handshake_done = true;
-                    }
-                    // r < 0 时需后续 epoll 驱动重试
-                }
-                // 建连成功后切换为监听输入与远端挂断
-                var ev = c.epoll_event{
-                    .events = c.EPOLLIN | c.EPOLLRDHUP | c.EPOLLERR,
-                    .data = .{ .u64 = idx },
-                };
-                _ = c.epoll_ctl(epfd, c.EPOLL_CTL_MOD, conns[idx].fd, &ev);
+            if (c.getsockopt(conns[idx].fd, c.SOL_SOCKET, c.SO_ERROR, &sock_err, &err_len) != 0) continue;
+
+            if (sock_err != 0) {
+                // 建连被否：记录根因并释放槽位，不再挂到截止时间
+                res.connect_failures += 1;
+                noteErrno(&res, sock_err);
+                closeSlot(epfd, &conns[idx]);
+                continue;
             }
+
+            conns[idx].connected = true;
+            established += 1;
+            finishConnect(&conns[idx], is_tls, ssl_ctx, target_url.host);
+            watchReadable(epfd, &conns[idx], idx);
+        }
+    }
+
+    // 10s 窗口内仍未完成的连接：显式关闭 + 归因为建连超时
+    for (conns) |*cs| {
+        if (cs.fd >= 0 and !cs.connected) {
+            res.connect_pending_timeout += 1;
+            closeSlot(epfd, cs);
         }
     }
 
@@ -225,10 +367,11 @@ pub fn runLocalCapacity(
     res.established_conns = established;
     res.connect_rate = if (conn_elapsed_s > 0) @as(f64, @floatFromInt(established)) / conn_elapsed_s else 0.0;
 
-    // 持有 / 心跳阶段
-    const hold_deadline_ns = time.nanoTimestamp() + @as(u64, @intFromFloat(duration_s * 1_000_000_000.0));
+    // 持有 / 心跳 / churn 阶段
+    const duration_ns: u64 = @intFromFloat(@max(duration_s, 0.0) * 1_000_000_000.0);
+    const hold_deadline_ns = time.nanoTimestamp() + duration_ns;
     var next_heartbeat_ns = time.nanoTimestamp();
-    const interval_ns = @as(u64, @intFromFloat(keepalive_interval_s * 1_000_000_000.0));
+    const interval_ns: u64 = @intFromFloat(@max(keepalive_interval_s, 0.1) * 1_000_000_000.0);
     var lat = metrics.LatencyHistogram{};
 
     var req_buf: [256]u8 = undefined;
@@ -241,43 +384,65 @@ pub fn runLocalCapacity(
     var dropped: usize = 0;
 
     while (time.nanoTimestamp() < hold_deadline_ns) {
-        // 如果是场景 B (Keep-Alive)，定时触发心跳
         const now = time.nanoTimestamp();
-        if (mode == 'B' and now >= next_heartbeat_ns) {
-            next_heartbeat_ns = now + interval_ns;
+
+        // 场景 B：周期心跳；场景 C：只要连接空闲就立刻发请求（饱和 churn），
+        // 不等待心跳周期，否则 churn 速率会被 interval 人为限死。
+        const fire = if (mode == 'C') true else (mode == 'B' and now >= next_heartbeat_ns);
+        if (mode == 'B' and now >= next_heartbeat_ns) next_heartbeat_ns = now + interval_ns;
+        if (fire) {
             for (0..concurrency) |i| {
-                if (conns[i].connected and !conns[i].pending and conns[i].tls_handshake_done) {
-                    conns[i].send_time_ns = now;
-                    conns[i].pending = true;
-                    res.heartbeats_sent += 1;
-                    // P2-7: TLS 连接用 SSL_write
-                    if (conns[i].ssl) |s| {
-                        _ = ssl_c.SSL_write(s, http_req.ptr, @intCast(http_req.len));
-                    } else {
-                        _ = c.send(conns[i].fd, http_req.ptr, http_req.len, 0);
-                    }
+                if (!conns[i].connected or conns[i].pending or !conns[i].tls_handshake_done) continue;
+                conns[i].send_time_ns = now;
+                conns[i].pending = true;
+                res.heartbeats_sent += 1;
+                const sent: isize = if (conns[i].ssl) |s|
+                    ssl_c.SSL_write(s, http_req.ptr, @intCast(http_req.len))
+                else
+                    c.send(conns[i].fd, http_req.ptr, http_req.len, c.MSG_NOSIGNAL);
+                if (sent <= 0) {
+                    conns[i].pending = false;
+                    res.heartbeats_failed += 1;
                 }
             }
         }
 
-        const n = c.epoll_wait(epfd, &events, 1024, 50);
+        const n = c.epoll_wait(epfd, &events, 1024, 20);
         if (n <= 0) continue;
 
         for (0..@intCast(n)) |ev_idx| {
             const ev = events[ev_idx];
             const idx: usize = @intCast(ev.data.u64);
             if (idx >= concurrency) continue;
+            if (conns[idx].fd < 0) continue;
+
+            // 场景 C 的重连完成路径
+            if (!conns[idx].connected) {
+                var sock_err: c_int = 0;
+                var err_len: c.socklen_t = @sizeOf(c_int);
+                if (c.getsockopt(conns[idx].fd, c.SOL_SOCKET, c.SO_ERROR, &sock_err, &err_len) != 0) continue;
+                if (sock_err != 0) {
+                    noteErrno(&res, sock_err);
+                    closeSlot(epfd, &conns[idx]);
+                    continue;
+                }
+                conns[idx].connected = true;
+                res.reconnects += 1;
+                finishConnect(&conns[idx], is_tls, ssl_ctx, target_url.host);
+                watchReadable(epfd, &conns[idx], idx);
+                continue;
+            }
 
             if ((ev.events & (c.EPOLLRDHUP | c.EPOLLERR | c.EPOLLHUP)) != 0) {
                 // 远端断开连接
-                if (conns[idx].connected) {
-                    conns[idx].connected = false;
-                    dropped += 1;
-                    if (conns[idx].ssl) |s| ssl_c.SSL_free(s);
-                    conns[idx].ssl = null;
-                    _ = c.epoll_ctl(epfd, c.EPOLL_CTL_DEL, conns[idx].fd, null);
-                    _ = c.close(conns[idx].fd);
-                    conns[idx].fd = -1;
+                dropped += 1;
+                if (conns[idx].pending) {
+                    conns[idx].pending = false;
+                    res.heartbeats_failed += 1;
+                }
+                closeSlot(epfd, &conns[idx]);
+                if (mode == 'C') {
+                    startReconnect(epfd, &target_sa, bind_ptr, idx, &conns[idx], is_tls, ssl_ctx, target_url.host, &res);
                 }
                 continue;
             }
@@ -290,22 +455,27 @@ pub fn runLocalCapacity(
                 else
                     c.recv(conns[idx].fd, &recv_buf, recv_buf.len, 0);
                 if (r > 0) {
-                    if (mode == 'B' and conns[idx].pending) {
+                    if (conns[idx].pending) {
                         const elapsed_ns = time.nanoTimestamp() - conns[idx].send_time_ns;
                         lat.record(elapsed_ns);
                         conns[idx].pending = false;
                         res.heartbeats_success += 1;
                     }
+                    if (mode == 'C') {
+                        // 完成一次「建连 → 请求 → 响应 → 断开」，立即发起下一次建连
+                        closeSlot(epfd, &conns[idx]);
+                        startReconnect(epfd, &target_sa, bind_ptr, idx, &conns[idx], is_tls, ssl_ctx, target_url.host, &res);
+                    }
                 } else if (r == 0) {
                     // EOF
-                    if (conns[idx].connected) {
-                        conns[idx].connected = false;
-                        dropped += 1;
-                        if (conns[idx].ssl) |s| ssl_c.SSL_free(s);
-                        conns[idx].ssl = null;
-                        _ = c.epoll_ctl(epfd, c.EPOLL_CTL_DEL, conns[idx].fd, null);
-                        _ = c.close(conns[idx].fd);
-                        conns[idx].fd = -1;
+                    dropped += 1;
+                    if (conns[idx].pending) {
+                        conns[idx].pending = false;
+                        res.heartbeats_failed += 1;
+                    }
+                    closeSlot(epfd, &conns[idx]);
+                    if (mode == 'C') {
+                        startReconnect(epfd, &target_sa, bind_ptr, idx, &conns[idx], is_tls, ssl_ctx, target_url.host, &res);
                     }
                 }
             }
@@ -315,16 +485,9 @@ pub fn runLocalCapacity(
     res.dropped_conns = dropped;
 
     // 清理所有 socket 句柄
-    for (0..concurrency) |i| {
-        if (conns[i].ssl) |s| {
-            _ = ssl_c.SSL_shutdown(s);
-            ssl_c.SSL_free(s);
-            conns[i].ssl = null;
-        }
-        if (conns[i].fd >= 0) {
-            _ = c.close(conns[i].fd);
-            conns[i].fd = -1;
-        }
+    for (conns) |*cs| {
+        if (cs.ssl) |s| _ = ssl_c.SSL_shutdown(s);
+        closeSlot(epfd, cs);
     }
 
     // 计算延迟分布与通过率
@@ -333,17 +496,31 @@ pub fn runLocalCapacity(
         res.p90_ms = @as(f64, @floatFromInt(lat.percentile(90.0))) / 1_000_000.0;
         res.p99_ms = @as(f64, @floatFromInt(lat.percentile(99.0))) / 1_000_000.0;
         res.max_ms = @as(f64, @floatFromInt(lat.max_ns)) / 1_000_000.0;
-        if (duration_s > 0) res.qps = @as(f64, @floatFromInt(res.heartbeats_success)) / duration_s;
     }
+    if (duration_s > 0) res.qps = @as(f64, @floatFromInt(res.heartbeats_success)) / duration_s;
 
-    // 门禁判定：场景 A: 建连成功率 >= 95%, 零提前断开；场景 B: P99 < 3000ms
+    // 门禁判定
     const est_pct = if (concurrency > 0) (@as(f64, @floatFromInt(established)) / @as(f64, @floatFromInt(concurrency))) * 100.0 else 0.0;
-    if (mode == 'A') {
-        res.success = (est_pct >= 95.0 and dropped == 0);
-    } else if (mode == 'B') {
-        res.success = (est_pct >= 95.0 and dropped == 0 and res.p99_ms <= 3000.0);
-    } else {
-        res.success = (est_pct >= 90.0);
+    switch (mode) {
+        'A' => {
+            // 静置档：建连成功率 >= 95% 且零提前断开
+            res.success = (est_pct >= 95.0 and dropped == 0);
+        },
+        'B' => {
+            // 心跳档：建连成功率 >= 95%、零断开、P99 <= 3000ms
+            res.success = (est_pct >= 95.0 and dropped == 0 and res.p99_ms <= 3000.0);
+        },
+        'C' => {
+            // 饱和 churn 档：建连 >= 90%、请求成功率 >= 99%、零建连硬失败
+            const ok_pct = if (res.heartbeats_sent > 0)
+                (@as(f64, @floatFromInt(res.heartbeats_success)) * 100.0) / @as(f64, @floatFromInt(res.heartbeats_sent))
+            else
+                0.0;
+            res.success = (est_pct >= 90.0 and ok_pct >= 99.0 and res.connect_failures == 0);
+        },
+        else => {
+            res.success = (est_pct >= 90.0);
+        },
     }
 
     res.sla_verdict = if (res.success) "PASS" else "FAIL";
@@ -355,11 +532,12 @@ pub fn printCapacityReport(results: []const CapacityResult) void {
     std.debug.print("====================================================================================\n", .{});
     std.debug.print("ZLBench Connection Capacity Scalability Report (C10K -> C100K+)\n", .{});
     std.debug.print("====================================================================================\n", .{});
-    std.debug.print("{s:<28} | {s:<10} | {s:<10} | {s:<10} | {s:<12} | {s:<6}\n", .{
+    std.debug.print("{s:<30} | {s:<10} | {s:<10} | {s:<8} | {s:<10} | {s:<12} | {s:<6}\n", .{
         "Capacity Scenario",
         "Target",
         "Established",
         "Dropped",
+        "ConnFail",
         "P99 Latency",
         "SLA",
     });
@@ -368,19 +546,40 @@ pub fn printCapacityReport(results: []const CapacityResult) void {
     var all_pass = true;
     for (results) |r| {
         if (!r.success) all_pass = false;
-        var p99_b: [32]u8 = undefined;
-        const p99_str = if (r.scenario == 'B')
+        var p99_b: [48]u8 = undefined;
+        const p99_str = if (r.scenario == 'B' or r.scenario == 'C')
             std.fmt.bufPrint(&p99_b, "{d:.1} ms", .{r.p99_ms}) catch "-"
         else
             "-";
 
-        std.debug.print("{s:<28} | {d:<10} | {d:<10} | {d:<10} | {s:<12} | {s:<6}\n", .{
+        std.debug.print("{s:<30} | {d:<10} | {d:<10} | {d:<8} | {d:<10} | {s:<12} | {s:<6}\n", .{
             r.scenario_name,
             r.target_conns,
             r.established_conns,
             r.dropped_conns,
+            r.connect_failures,
             p99_str,
             r.sla_verdict,
+        });
+    }
+
+    // 有建连失败时把 errno 归因打出来：端口耗尽 / fd 上限 / accept 队列满的处置完全不同
+    var printed_errno_header = false;
+    for (results) |r| {
+        if (r.connect_failures == 0 and r.connect_pending_timeout == 0 and r.errno_other == 0) continue;
+        if (!printed_errno_header) {
+            std.debug.print("------------------------------------------------------------------------------------\n", .{});
+            std.debug.print("Connect failure attribution (errno):\n", .{});
+            printed_errno_header = true;
+        }
+        var buf: [192]u8 = undefined;
+        const summary = errnoSummary(&r, &buf);
+        std.debug.print("  {s:<30} failures={d} pending_timeout={d} {s}{s}\n", .{
+            r.scenario_name,
+            r.connect_failures,
+            r.connect_pending_timeout,
+            if (summary.len > 0) "errno: " else "(no errno captured)",
+            summary,
         });
     }
 
@@ -392,17 +591,30 @@ pub fn printCapacityReport(results: []const CapacityResult) void {
 pub fn printCapacityJson(results: []const CapacityResult) !void {
     metrics.printStdout("{{\n  \"scenarios\": [\n", .{});
     for (results, 0..) |r, idx| {
-        metrics.printStdout("    {{\n", .{});
-        metrics.printStdout("      \"scenario\": \"{s}\",\n", .{r.scenario_name});
-        metrics.printStdout("      \"target_connections\": {d},\n", .{r.target_conns});
-        metrics.printStdout("      \"established_connections\": {d},\n", .{r.established_conns});
-        metrics.printStdout("      \"dropped_connections\": {d},\n", .{r.dropped_conns});
-        metrics.printStdout("      \"connect_rate\": {d:.2},\n", .{r.connect_rate});
-        metrics.printStdout("      \"p99_ms\": {d:.2},\n", .{r.p99_ms});
-        metrics.printStdout("      \"qps\": {d:.2},\n", .{r.qps});
-        metrics.printStdout("      \"success\": {s},\n", .{if (r.success) "true" else "false"});
-        metrics.printStdout("      \"sla\": \"{s}\"\n", .{r.sla_verdict});
-        metrics.printStdout("    }}{s}\n", .{if (idx + 1 < results.len) "," else ""});
+        var errno_buf: [192]u8 = undefined;
+        const errno_str = errnoSummary(&r, &errno_buf);
+        metrics.printStdout("    {{\n      \"scenario\": \"{s}\",\n      \"target_connections\": {d},\n      \"established_connections\": {d},\n      \"dropped_connections\": {d},\n      \"connect_failures\": {d},\n      \"connect_pending_timeout\": {d},\n      \"connect_errno\": \"{s}\",\n      \"reconnects\": {d},\n      \"connect_rate\": {d:.2},\n      \"p50_ms\": {d:.2},\n      \"p90_ms\": {d:.2},\n      \"p99_ms\": {d:.2},\n      \"max_ms\": {d:.2},\n      \"heartbeats_sent\": {d},\n      \"heartbeats_success\": {d},\n      \"heartbeats_failed\": {d},\n      \"qps\": {d:.2},\n      \"success\": {s},\n      \"sla\": \"{s}\"\n    }}{s}\n", .{
+            r.scenario_name,
+            r.target_conns,
+            r.established_conns,
+            r.dropped_conns,
+            r.connect_failures,
+            r.connect_pending_timeout,
+            errno_str,
+            r.reconnects,
+            r.connect_rate,
+            r.p50_ms,
+            r.p90_ms,
+            r.p99_ms,
+            r.max_ms,
+            r.heartbeats_sent,
+            r.heartbeats_success,
+            r.heartbeats_failed,
+            r.qps,
+            if (r.success) "true" else "false",
+            r.sla_verdict,
+            if (idx + 1 < results.len) "," else "",
+        });
     }
     metrics.printStdout("  ]\n}}\n", .{});
 }
@@ -429,12 +641,15 @@ const DistCapacityCtx = struct {
             .success = false,
         };
 
-        var cmd_b: [512]u8 = undefined;
+        var cmd_b: [768]u8 = undefined;
         const mode_char: [1]u8 = .{self.mode};
+        // 外层 timeout 兜底：远端进程卡住时不能让 SSH 线程无限挂起
+        const timeout_s: u64 = @as(u64, @intFromFloat(self.duration_s)) + 120;
         const remote_cmd = std.fmt.bufPrint(
             &cmd_b,
-            "{s} capacity -s {s} -c {d} -d {d:.1}s --interval {d:.1}s -b {s} --json '{s}'",
+            "timeout {d} {s} capacity -s {s} -c {d} -d {d:.1}s --interval {d:.1}s -b {s} --json '{s}'",
             .{
+                timeout_s,
                 self.zl_cfg.cluster.remote_bin,
                 &mode_char,
                 self.assigned_conns,
@@ -466,6 +681,12 @@ const DistCapacityCtx = struct {
         }
         if (first.object.get("dropped_connections")) |v| {
             if (v == .integer) self.result.dropped_conns = @intCast(v.integer);
+        }
+        if (first.object.get("connect_failures")) |v| {
+            if (v == .integer) self.result.connect_failures = @intCast(v.integer);
+        }
+        if (first.object.get("reconnects")) |v| {
+            if (v == .integer) self.result.reconnects = @intCast(v.integer);
         }
         if (first.object.get("p99_ms")) |v| {
             if (v == .float) self.result.p99_ms = v.float;
@@ -528,7 +749,7 @@ pub fn runDistributedCapacity(
         .scenario_name = switch (mode) {
             'A' => "Scenario A (Idle Connections)",
             'B' => "Scenario B (Keep-Alive Heartbeat)",
-            'C' => "Scenario C (Full Saturation)",
+            'C' => "Scenario C (Full Saturation Churn)",
             else => "Scenario A",
         },
         .target_conns = base_cli_cfg.connections,
@@ -543,7 +764,12 @@ pub fn runDistributedCapacity(
         const r = ctx.result;
         agg.established_conns += r.established_conns;
         agg.dropped_conns += r.dropped_conns;
+        agg.connect_failures += r.connect_failures;
+        agg.connect_pending_timeout += r.connect_pending_timeout;
+        agg.reconnects += r.reconnects;
         agg.connect_rate += r.connect_rate;
+        for (r.errno_counts, 0..) |v, i| agg.errno_counts[i] += v;
+        agg.errno_other += r.errno_other;
         if (r.p99_ms > max_p99) max_p99 = r.p99_ms;
         if (!r.success) agg.success = false;
     }

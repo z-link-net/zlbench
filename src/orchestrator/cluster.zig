@@ -8,6 +8,27 @@ pub const address = @import("../proto/address.zig");
 pub const ZlbenchConfig = config_mod.ZlbenchConfig;
 pub const Endpoint = config_mod.Endpoint;
 
+/// 生成 P3-1 报告用的发压节点描述：单机返回 "local"，分布式返回去重后的
+/// 逗号分隔 ssh_host 列表（同一主机的多个 VIP 只记一次）。
+/// 成功时返回值由调用方 free；失败返回 error，调用方退化为 "local"。
+pub fn nodesDescription(allocator: std.mem.Allocator, cfg: *const ZlbenchConfig) ![]const u8 {
+    const eps = try cfg.cluster.getEndpoints(allocator);
+    defer allocator.free(eps);
+    var list: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer list.deinit(allocator);
+    for (eps) |ep| {
+        if (ep.ssh_host.len == 0) continue;
+        if (list.items.len > 0 and std.mem.indexOf(u8, list.items, ep.ssh_host) != null) continue;
+        if (list.items.len > 0) try list.append(allocator, ',');
+        try list.appendSlice(allocator, ep.ssh_host);
+    }
+    if (list.items.len == 0) {
+        list.deinit(allocator);
+        return allocator.dupe(u8, "local");
+    }
+    return list.toOwnedSlice(allocator);
+}
+
 /// 判断 `ip -o addr show` 输出中是否真的存在该地址。
 /// 必须比较解析后的二进制地址：字符串子串会把 `10.0.0.1` 误判为已绑定
 /// （实际只绑了 `10.0.0.10`），也会因 IPv6 压缩/展开写法不同而漏判。
@@ -58,6 +79,17 @@ pub const NodeResult = struct {
     requests_sent: u64 = 0,
     requests_completed: u64 = 0,
     requests_failed: u64 = 0,
+    requests_aborted_at_stop: u64 = 0,
+    bytes_sent: u64 = 0,
+    bytes_received: u64 = 0,
+    // 远端直方图原始分布：桶必须参与合并，否则聚合分位只能落到 max_ns 兜底
+    latency_count: u64 = 0,
+    latency_sum_ns: u128 = 0,
+    latency_min_ns: u64 = 0,
+    latency_max_ns: u64 = 0,
+    latency_buckets: ?[]const u8 = null,
+    /// 远端自报的 valid；聚合阶段与本地守恒检查取 AND
+    remote_valid: bool = true,
     status_2xx: u64 = 0,
     status_3xx: u64 = 0,
     status_4xx: u64 = 0,
@@ -224,7 +256,42 @@ pub fn runClusterStatus(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig) !vo
     std.debug.print("====================================================================================\n", .{});
 }
 
-/// 同步本地二进制至集群发压机节点
+/// 解析 64 字符 sha256 hex 串（大小写归一为小写）。
+fn parseSha256Hex(text: []const u8) ?[64]u8 {
+    if (text.len < 64) return null;
+    var out: [64]u8 = undefined;
+    for (0..64) |i| {
+        const ch = text[i];
+        if (!std.ascii.isHex(ch)) return null;
+        out[i] = std.ascii.toLower(ch);
+    }
+    return out;
+}
+
+fn sha256OfLocal(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ?[64]u8 {
+    const res = std.process.run(allocator, io, .{
+        .argv = &.{ "/usr/bin/sha256sum", path },
+        .stdout_limit = .limited(4096),
+        .stderr_limit = .limited(4096),
+    }) catch return null;
+    defer allocator.free(res.stdout);
+    defer allocator.free(res.stderr);
+    if (res.term != .exited or res.term.exited != 0) return null;
+    return parseSha256Hex(res.stdout);
+}
+
+fn remoteSha256(allocator: std.mem.Allocator, bind_ip: ?[]const u8, host: []const u8) ?[64]u8 {
+    const res = execSsh(allocator, bind_ip, host, "sha256sum /usr/local/bin/zlbench 2>/dev/null || echo MISSING") catch return null;
+    defer allocator.free(res.stdout);
+    defer allocator.free(res.stderr);
+    return parseSha256Hex(res.stdout);
+}
+
+/// 同步本地二进制至集群发压机节点。
+///
+/// 必须做内容校验：`scp` 返回 0 不等于远端二进制正确（截断、残留旧版本、并发覆盖）。
+/// 分布式汇总会把所有节点当成同一版本，版本不一致时整份报告没有任何意义，
+/// 而"存在即跳过"式的分发恰恰最容易让门禁永久跑旧版本。
 pub fn runClusterDeploy(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, opt_local_bin: ?[]const u8) !void {
     var threaded = std.Io.Threaded.init(allocator, .{});
     defer threaded.deinit();
@@ -249,9 +316,30 @@ pub fn runClusterDeploy(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, opt
     } else zl_cfg.cluster.hosts;
     defer if (zl_cfg.cluster.generators.len > 0) allocator.free(hosts);
 
+    const local_hash: ?[64]u8 = sha256OfLocal(allocator, io, local_bin);
+    if (local_hash == null) {
+        std.debug.print("  [!] WARN: cannot compute local sha256; deploy cannot be content-verified\n", .{});
+    }
+
     std.debug.print(">>> Deploying '{s}' to {d} cluster nodes...\n", .{ local_bin, hosts.len });
 
+    var deployed: usize = 0;
+    var up_to_date: usize = 0;
+    var failed: usize = 0;
+
     for (hosts) |host| {
+        // 1) 内容比对：一致则不传输（但"跳过"只针对传输，不针对校验）
+        if (local_hash) |lh| {
+            if (remoteSha256(allocator, zl_cfg.cluster.bind_ip, host)) |rh| {
+                if (std.mem.eql(u8, &lh, &rh)) {
+                    std.debug.print("  [=] {s}: already up to date (sha256 verified)\n", .{host});
+                    up_to_date += 1;
+                    continue;
+                }
+            }
+        }
+
+        // 2) 传输
         var argv: std.ArrayListUnmanaged([]const u8) = .empty;
         defer argv.deinit(allocator);
 
@@ -277,18 +365,251 @@ pub fn runClusterDeploy(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, opt
         try argv.append(allocator, dest);
 
         const res = std.process.run(allocator, io, .{ .argv = argv.items }) catch |err| {
-            std.debug.print("  [✗] Failed to deploy to {s}: {}\n", .{ host, err });
+            std.debug.print("  [x] Failed to deploy to {s}: {}\n", .{ host, err });
+            failed += 1;
             continue;
         };
         defer allocator.free(res.stdout);
         defer allocator.free(res.stderr);
 
-        if (res.term == .exited and res.term.exited == 0) {
-            std.debug.print("  [✓] Successfully deployed to {s}:/usr/local/bin/zlbench\n", .{host});
+        if (res.term != .exited or res.term.exited != 0) {
+            std.debug.print("  [x] SCP to {s} failed (term: {any}, stderr: {s})\n", .{ host, res.term, res.stderr });
+            failed += 1;
+            continue;
+        }
+
+        // 3) 回读校验：拷贝成功不等于内容正确
+        if (local_hash) |lh| {
+            const rh = remoteSha256(allocator, zl_cfg.cluster.bind_ip, host) orelse {
+                std.debug.print("  [x] {s}: copied but remote sha256 unavailable — refusing to trust deploy\n", .{host});
+                failed += 1;
+                continue;
+            };
+            if (!std.mem.eql(u8, &lh, &rh)) {
+                std.debug.print("  [x] {s}: sha256 mismatch after copy (local != remote); deploy rejected\n", .{host});
+                failed += 1;
+                continue;
+            }
+            std.debug.print("  [+] {s}: deployed and content-verified (sha256 match)\n", .{host});
         } else {
-            std.debug.print("  [✗] SCP to {s} failed (term: {any}, stderr: {s})\n", .{ host, res.term, res.stderr });
+            std.debug.print("  [+] {s}: deployed (unverified)\n", .{host});
+        }
+        deployed += 1;
+    }
+
+    std.debug.print("Deploy summary: {d} deployed, {d} up-to-date, {d} failed\n", .{ deployed, up_to_date, failed });
+    if (failed > 0) return error.ClusterDeployFailed;
+}
+
+/// 分布式任务参数快照——SSH argv 与 Agent JSON 的**唯一真源**。
+/// 任何新增 CLI 参数都必须加到这里；否则分布式路径会静默丢参数。
+/// 历史缺陷正是如此：`--method/--data/--rate/--pipeline/--warmup` 没有转发，
+/// 导致分布式 POST 静默降级为 GET、限速完全失效，而报告看起来一切正常。
+const RemoteParams = struct {
+    url: []const u8,
+    conns: usize,
+    threads: usize,
+    streams: usize,
+    duration_s: f64,
+    warmup_s: f64,
+    timeout_s: f64,
+    proto: []const u8,
+    bind_ip: []const u8,
+    method: []const u8,
+    headers: []const []const u8,
+    data: ?[]const u8,
+    pipeline: usize,
+    rate: u32,
+    cpu_offset: usize,
+    payload_size: usize,
+    tolerate_errors: bool,
+    show_latency: bool,
+    verify_tls: bool,
+    tcp_fast_open: bool,
+    start_at_ns: u64,
+    sock_buf_kb: u32,
+
+    fn from(cfg: cli.Config, bind_ip: []const u8, conns: usize, threads: usize, start_at_ns: u64) RemoteParams {
+        return .{
+            .url = cfg.raw_url,
+            .conns = conns,
+            .threads = threads,
+            .streams = cfg.streams,
+            .duration_s = cfg.duration_s,
+            .warmup_s = cfg.warmup_s,
+            .timeout_s = cfg.timeout_s,
+            .proto = @tagName(cfg.proto),
+            .bind_ip = bind_ip,
+            .method = cfg.method,
+            .headers = cfg.headers,
+            .data = cfg.data,
+            .pipeline = cfg.pipeline,
+            .rate = cfg.rate_limit,
+            .cpu_offset = cfg.cpu_offset,
+            .payload_size = cfg.payload_size,
+            .tolerate_errors = cfg.tolerate_errors,
+            .show_latency = cfg.show_latency,
+            .verify_tls = cfg.verify_tls,
+            .tcp_fast_open = cfg.tcp_fast_open,
+            .start_at_ns = start_at_ns,
+            .sock_buf_kb = cfg.sock_buf_kb,
+        };
+    }
+};
+
+fn appendNum(buf: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !void {
+    const s = try std.fmt.allocPrint(allocator, fmt, args);
+    defer allocator.free(s);
+    try buf.appendSlice(allocator, s);
+}
+
+/// 单引号包裹 + `'` → `'\''`：headers/data 可能含任意字节，必须做 shell 转义，
+/// 不能依赖 URL 白名单（白名单只覆盖 URL）。
+fn appendShellArg(buf: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, s: []const u8) !void {
+    try buf.append(allocator, ' ');
+    try buf.append(allocator, '\'');
+    for (s) |ch| {
+        if (ch == '\'') {
+            try buf.appendSlice(allocator, "'\\''");
+        } else {
+            try buf.append(allocator, ch);
         }
     }
+    try buf.append(allocator, '\'');
+}
+
+fn appendJsonString(buf: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, s: []const u8) !void {
+    try buf.append(allocator, '"');
+    for (s) |ch| {
+        switch (ch) {
+            '"' => try buf.appendSlice(allocator, "\\\""),
+            '\\' => try buf.appendSlice(allocator, "\\\\"),
+            '\n' => try buf.appendSlice(allocator, "\\n"),
+            '\r' => try buf.appendSlice(allocator, "\\r"),
+            '\t' => try buf.appendSlice(allocator, "\\t"),
+            else => {
+                if (ch < 0x20) {
+                    try appendNum(buf, allocator, "\\u{x:0>4}", .{ch});
+                } else {
+                    try buf.append(allocator, ch);
+                }
+            },
+        }
+    }
+    try buf.append(allocator, '"');
+}
+
+fn appendJsonArg(buf: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, first: *bool, s: []const u8) !void {
+    if (!first.*) try buf.append(allocator, ',');
+    first.* = false;
+    try appendJsonString(buf, allocator, s);
+}
+
+/// 构造 SSH 远端命令行。外层 `timeout` 是必须的：sshd 挂死或远端卡住时
+/// 编排线程才有界返回，否则 join 会永久阻塞、超时分支不 join 则泄漏线程。
+fn buildRemoteCommand(allocator: std.mem.Allocator, p: RemoteParams, remote_bin: []const u8) ![]u8 {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(allocator);
+
+    const hard_timeout_s: u64 = @intFromFloat(@ceil(p.duration_s + p.warmup_s + NODE_TIMEOUT_GRACE_S + 5.0));
+    try appendNum(&buf, allocator, "timeout {d} {s} run", .{ hard_timeout_s, remote_bin });
+    try appendNum(&buf, allocator, " -c {d} -t {d} -s {d} -d {d:.3}s -p {s}", .{
+        p.conns, p.threads, p.streams, p.duration_s, p.proto,
+    });
+    try buf.appendSlice(allocator, " -b");
+    try appendShellArg(&buf, allocator, p.bind_ip);
+    if (p.warmup_s > 0.0) try appendNum(&buf, allocator, " --warmup {d:.3}s", .{p.warmup_s});
+    if (p.timeout_s != 10.0) try appendNum(&buf, allocator, " --timeout {d:.3}s", .{p.timeout_s});
+    if (p.method.len > 0) {
+        try buf.appendSlice(allocator, " --method");
+        try appendShellArg(&buf, allocator, p.method);
+    }
+    for (p.headers) |h| {
+        try buf.appendSlice(allocator, " --header");
+        try appendShellArg(&buf, allocator, h);
+    }
+    if (p.data) |d| {
+        try buf.appendSlice(allocator, " --data");
+        try appendShellArg(&buf, allocator, d);
+    }
+    if (p.pipeline > 1) try appendNum(&buf, allocator, " --pipeline {d}", .{p.pipeline});
+    if (p.rate > 0) try appendNum(&buf, allocator, " --rate {d}", .{p.rate});
+    if (p.cpu_offset > 0) try appendNum(&buf, allocator, " --cpu-offset {d}", .{p.cpu_offset});
+    if (p.payload_size > 0) try appendNum(&buf, allocator, " --payload-size {d}", .{p.payload_size});
+    if (p.tolerate_errors) try buf.appendSlice(allocator, " --tolerate-errors");
+    if (p.show_latency) try buf.appendSlice(allocator, " --latency");
+    if (p.verify_tls) try buf.appendSlice(allocator, " --verify-tls");
+    if (p.tcp_fast_open) try buf.appendSlice(allocator, " --tcp-fast-open");
+    if (p.sock_buf_kb > 0) try appendNum(&buf, allocator, " --sock-buf {d}", .{p.sock_buf_kb});
+    if (p.start_at_ns > 0) try appendNum(&buf, allocator, " --start-at-ns {d}", .{p.start_at_ns});
+    try buf.appendSlice(allocator, " --json");
+    try appendShellArg(&buf, allocator, p.url);
+    return buf.toOwnedSlice(allocator);
+}
+
+/// 构造 Agent dispatch body。基础字段显式给出，其余参数统一走 `extra_args`
+/// 透传，Agent 侧只把数组追加进 argv —— 避免字段白名单化后再次漂移。
+fn buildAgentBody(allocator: std.mem.Allocator, p: RemoteParams) ![]u8 {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    var tmp: [64]u8 = undefined;
+
+    try buf.appendSlice(allocator, "{\"target_url\":");
+    try appendJsonString(&buf, allocator, p.url);
+    try appendNum(&buf, allocator, ",\"concurrency\":{d},\"threads\":{d},\"streams\":{d},\"duration_s\":{d:.3},\"proto\":", .{
+        p.conns, p.threads, p.streams, p.duration_s,
+    });
+    try appendJsonString(&buf, allocator, p.proto);
+    if (p.start_at_ns > 0) try appendNum(&buf, allocator, ",\"t0_ns\":{d}", .{p.start_at_ns});
+
+    try buf.appendSlice(allocator, ",\"extra_args\":[");
+    var first = true;
+    if (p.warmup_s > 0.0) {
+        try appendJsonArg(&buf, allocator, &first, "--warmup");
+        try appendJsonArg(&buf, allocator, &first, std.fmt.bufPrint(&tmp, "{d:.3}s", .{p.warmup_s}) catch "0s");
+    }
+    if (p.timeout_s != 10.0) {
+        try appendJsonArg(&buf, allocator, &first, "--timeout");
+        try appendJsonArg(&buf, allocator, &first, std.fmt.bufPrint(&tmp, "{d:.3}s", .{p.timeout_s}) catch "10s");
+    }
+    if (p.method.len > 0) {
+        try appendJsonArg(&buf, allocator, &first, "--method");
+        try appendJsonArg(&buf, allocator, &first, p.method);
+    }
+    for (p.headers) |h| {
+        try appendJsonArg(&buf, allocator, &first, "--header");
+        try appendJsonArg(&buf, allocator, &first, h);
+    }
+    if (p.data) |d| {
+        try appendJsonArg(&buf, allocator, &first, "--data");
+        try appendJsonArg(&buf, allocator, &first, d);
+    }
+    if (p.pipeline > 1) {
+        try appendJsonArg(&buf, allocator, &first, "--pipeline");
+        try appendJsonArg(&buf, allocator, &first, std.fmt.bufPrint(&tmp, "{d}", .{p.pipeline}) catch "1");
+    }
+    if (p.rate > 0) {
+        try appendJsonArg(&buf, allocator, &first, "--rate");
+        try appendJsonArg(&buf, allocator, &first, std.fmt.bufPrint(&tmp, "{d}", .{p.rate}) catch "0");
+    }
+    if (p.cpu_offset > 0) {
+        try appendJsonArg(&buf, allocator, &first, "--cpu-offset");
+        try appendJsonArg(&buf, allocator, &first, std.fmt.bufPrint(&tmp, "{d}", .{p.cpu_offset}) catch "0");
+    }
+    if (p.payload_size > 0) {
+        try appendJsonArg(&buf, allocator, &first, "--payload-size");
+        try appendJsonArg(&buf, allocator, &first, std.fmt.bufPrint(&tmp, "{d}", .{p.payload_size}) catch "0");
+    }
+    if (p.tolerate_errors) try appendJsonArg(&buf, allocator, &first, "--tolerate-errors");
+    if (p.show_latency) try appendJsonArg(&buf, allocator, &first, "--latency");
+    if (p.verify_tls) try appendJsonArg(&buf, allocator, &first, "--verify-tls");
+    if (p.tcp_fast_open) try appendJsonArg(&buf, allocator, &first, "--tcp-fast-open");
+    if (p.sock_buf_kb > 0) {
+        try appendJsonArg(&buf, allocator, &first, "--sock-buf");
+        try appendJsonArg(&buf, allocator, &first, std.fmt.bufPrint(&tmp, "{d}", .{p.sock_buf_kb}) catch "0");
+    }
+    try buf.appendSlice(allocator, "]}");
+    return buf.toOwnedSlice(allocator);
 }
 
 /// 节点级超时：默认为压测时长 + 60秒宽限期（SSH 连接 + 远程启动 + 结果收集）
@@ -302,6 +623,8 @@ const WorkerCtx = struct {
     endpoint: Endpoint,
     assigned_conns: usize,
     result: NodeResult,
+    /// 集群统一开跑时刻（墙钟纳秒），0 表示不对齐
+    start_at_ns: u64 = 0,
     completed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     pub fn run(self: *WorkerCtx) void {
@@ -327,28 +650,24 @@ const WorkerCtx = struct {
 
         // SSH 模式（默认）
 
-        var cmd_buf: [1024]u8 = undefined;
-        const proto_str = @tagName(self.base_cli_cfg.proto);
         const assigned_threads = @max(1, @min(self.base_cli_cfg.threads, self.assigned_conns));
-        const remote_cmd = std.fmt.bufPrint(
-            &cmd_buf,
-            "{s} run -c {d} -t {d} -s {d} -d {d:.1}s -p {s} -b {s} {s} {s} {s} '{s}'",
-            .{
-                self.zl_cfg.cluster.remote_bin,
-                self.assigned_conns,
-                assigned_threads,
-                self.base_cli_cfg.streams,
-                self.base_cli_cfg.duration_s,
-                proto_str,
-                self.endpoint.bind_ip,
-                if (self.base_cli_cfg.tolerate_errors) "--tolerate-errors" else "",
-                if (self.base_cli_cfg.show_latency) "--latency" else "",
-                "--json",
-                self.base_cli_cfg.raw_url,
-            },
-        ) catch return;
+        const params = RemoteParams.from(
+            self.base_cli_cfg,
+            self.endpoint.bind_ip,
+            self.assigned_conns,
+            assigned_threads,
+            self.start_at_ns,
+        );
+        const remote_cmd = buildRemoteCommand(self.allocator, params, self.zl_cfg.cluster.remote_bin) catch {
+            self.result.error_msg = "remote command build failed";
+            return;
+        };
+        defer self.allocator.free(remote_cmd);
 
-        const res = execSsh(self.allocator, self.zl_cfg.cluster.bind_ip, self.endpoint.ssh_host, remote_cmd) catch return;
+        const res = execSsh(self.allocator, self.zl_cfg.cluster.bind_ip, self.endpoint.ssh_host, remote_cmd) catch {
+            self.result.error_msg = "ssh exec failed";
+            return;
+        };
         defer self.allocator.free(res.stdout);
         defer self.allocator.free(res.stderr);
 
@@ -359,9 +678,14 @@ const WorkerCtx = struct {
         var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, json_slice, .{}) catch return;
         defer parsed.deinit();
 
-        const root = parsed.value;
-        if (root != .object) return;
+        self.applyReport(parsed.value);
+        self.result.success = (res.term == .exited and res.term.exited == 0) and self.result.remote_valid;
+    }
 
+    /// 把一份 run JSON 报告套用到节点结果。SSH stdout 与 Agent `status.report`
+    /// 共用同一份解析，避免两条分发路径的字段集合各自演化后漂移。
+    fn applyReport(self: *WorkerCtx, root: std.json.Value) void {
+        if (root != .object) return;
         if (root.object.get("qps")) |q| {
             if (q == .float) self.result.qps = q.float;
             if (q == .integer) self.result.qps = @as(f64, @floatFromInt(q.integer));
@@ -400,6 +724,38 @@ const WorkerCtx = struct {
         if (root.object.get("errors_read_write")) |v| {
             if (v == .integer) self.result.errors_read_write = @intCast(v.integer);
         }
+        if (root.object.get("requests_aborted_at_stop")) |v| {
+            if (v == .integer) self.result.requests_aborted_at_stop = @intCast(v.integer);
+        }
+        if (root.object.get("bytes_sent")) |v| {
+            if (v == .integer) self.result.bytes_sent = @intCast(v.integer);
+        }
+        if (root.object.get("bytes_received")) |v| {
+            if (v == .integer) self.result.bytes_received = @intCast(v.integer);
+        }
+
+        // 直方图原始分布：必须 dupe（parsed 随后 deinit），缺失时聚合阶段 fail-closed
+        if (root.object.get("latency_buckets")) |v| {
+            if (v == .string and v.string.len > 0) {
+                self.result.latency_buckets = self.allocator.dupe(u8, v.string) catch null;
+            }
+        }
+        if (root.object.get("latency_stats")) |v| {
+            if (v == .object) {
+                if (v.object.get("count")) |c| {
+                    if (c == .integer) self.result.latency_count = @intCast(c.integer);
+                }
+                if (v.object.get("min_ns")) |c| {
+                    if (c == .integer) self.result.latency_min_ns = @intCast(c.integer);
+                }
+                if (v.object.get("max_ns")) |c| {
+                    if (c == .integer) self.result.latency_max_ns = @intCast(c.integer);
+                }
+                if (v.object.get("sum_ns")) |c| {
+                    if (c == .integer) self.result.latency_sum_ns = @intCast(c.integer);
+                }
+            }
+        }
 
         if (root.object.get("latency_ms")) |lat| {
             if (lat == .object) {
@@ -422,9 +778,8 @@ const WorkerCtx = struct {
             }
         }
 
-        self.result.success = (res.term == .exited and res.term.exited == 0);
         if (root.object.get("valid")) |v| {
-            if (v == .bool and !v.bool) self.result.success = false;
+            if (v == .bool and !v.bool) self.result.remote_valid = false;
         }
     }
 
@@ -464,26 +819,29 @@ const WorkerCtx = struct {
 
         if (c.connect(sock_fd, ai.ai_addr, ai.ai_addrlen) != 0) return;
 
-        // 构造 JSON body
-        var body_buf: [2048]u8 = undefined;
-        const proto_str = @tagName(self.base_cli_cfg.proto);
-        const body = std.fmt.bufPrint(&body_buf,
-            \\{{"target_url":"{s}","concurrency":{d},"threads":{d},"streams":{d},"duration_s":{d:.1},"proto":"{s}"}}
-        , .{
-            self.base_cli_cfg.raw_url,
+        // 构造 JSON body（与 SSH 模式共用 RemoteParams，避免两套参数白名单漂移）
+        const params = RemoteParams.from(
+            self.base_cli_cfg,
+            self.endpoint.bind_ip,
             self.assigned_conns,
             @max(1, @min(self.base_cli_cfg.threads, self.assigned_conns)),
-            self.base_cli_cfg.streams,
-            self.base_cli_cfg.duration_s,
-            proto_str,
-        }) catch return;
+            self.start_at_ns,
+        );
+        const body = buildAgentBody(self.allocator, params) catch {
+            self.result.error_msg = "agent body build failed";
+            return;
+        };
+        defer self.allocator.free(body);
 
-        // 发送 HTTP POST
-        var req_buf: [4096]u8 = undefined;
-        const http_req = std.fmt.bufPrint(&req_buf,
+        const http_req = std.fmt.allocPrint(
+            self.allocator,
             "POST /agent/v1/task/dispatch HTTP/1.1\r\nHost: {s}:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
             .{ self.endpoint.ssh_host, port, body.len, body },
-        ) catch return;
+        ) catch {
+            self.result.error_msg = "agent request build failed";
+            return;
+        };
+        defer self.allocator.free(http_req);
 
         _ = c.send(sock_fd, http_req.ptr, http_req.len, 0);
 
@@ -538,23 +896,11 @@ const WorkerCtx = struct {
             if (obj.get("status")) |s| {
                 if (s == .string) {
                     if (std.mem.eql(u8, s.string, "COMPLETED") or std.mem.eql(u8, s.string, "FAILED")) {
-                        // 提取指标
-                        if (obj.get("qps")) |q| {
-                            if (q == .float) self.result.qps = q.float;
-                            if (q == .integer) self.result.qps = @as(f64, @floatFromInt(q.integer));
-                        }
-                        if (obj.get("p50_ms")) |p| {
-                            if (p == .float) self.result.p50_ms = p.float;
-                            if (p == .integer) self.result.p50_ms = @as(f64, @floatFromInt(p.integer));
-                        }
-                        if (obj.get("p99_ms")) |p| {
-                            if (p == .float) self.result.p99_ms = p.float;
-                            if (p == .integer) self.result.p99_ms = @as(f64, @floatFromInt(p.integer));
-                        }
-                        if (obj.get("errors")) |e| {
-                            if (e == .integer) self.result.requests_failed = @intCast(e.integer);
-                        }
-                        self.result.success = std.mem.eql(u8, s.string, "COMPLETED");
+                        // 优先使用完整报告（含 latency_buckets/latency_stats）；
+                        // 旧版 Agent 不带 report 时只拿到 4 个标量，聚合阶段会
+                        // fail-closed（remote_latency_histogram_missing）而不是输出假分位。
+                        if (obj.get("report")) |rep| self.applyReport(rep);
+                        self.result.success = std.mem.eql(u8, s.string, "COMPLETED") and self.result.remote_valid;
                         return;
                     }
                 }
@@ -587,6 +933,14 @@ pub fn runDistributed(
     const conns_per_ep = base_cli_cfg.connections / endpoints.len;
     var remainder = base_cli_cfg.connections % endpoints.len;
 
+    // 分布式启动栅栏：所有节点对齐到同一墙钟时刻（CLOCK_REALTIME）开跑。
+    // 3s 余量覆盖 ssh 拉起抖动；依赖节点间 NTP 同步（压测集群前提）。
+    // 没有栅栏时 ssh 逐个拉起会让各节点测量窗口错开数秒，10s 级短测直接少算 10%~30%。
+    const barrier_ns: u64 = if (base_cli_cfg.start_at_ns > 0)
+        base_cli_cfg.start_at_ns
+    else
+        time.wallNs() + 3_000_000_000;
+
     var contexts = try allocator.alloc(WorkerCtx, endpoints.len);
     defer allocator.free(contexts);
 
@@ -603,64 +957,53 @@ pub fn runDistributed(
             .base_cli_cfg = base_cli_cfg,
             .endpoint = ep,
             .assigned_conns = assigned,
+            .start_at_ns = barrier_ns,
             .result = undefined,
         };
         threads[idx] = try std.Thread.spawn(.{}, WorkerCtx.run, .{&contexts[idx]});
     }
 
-    // P1-9: 节点级超时检测——压测时长 + 宽限期后仍未完成的节点标记为超时失败
-    const node_timeout_ns: u64 = @as(u64, @intFromFloat((base_cli_cfg.duration_s + NODE_TIMEOUT_GRACE_S) * 1_000_000_000.0));
+    // 所有节点线程都必须 join。SSH 命令外层已加 `timeout`，远端必然在有界时间内返回；
+    // 早期实现在全局超时后 break 却不 join：未结束的线程继续写 ctx.result，
+    // 既泄漏线程，又与下面的聚合读取构成数据竞争。
+    const node_timeout_ns: u64 = @as(u64, @intFromFloat((base_cli_cfg.duration_s + base_cli_cfg.warmup_s + NODE_TIMEOUT_GRACE_S) * 1_000_000_000.0));
     const start_ns = time.nanoTimestamp();
+    var budget_reported = false;
 
     for (threads, 0..) |t, idx| {
-        // 计算剩余超时时间
         const elapsed = time.nanoTimestamp() - start_ns;
-        if (elapsed >= node_timeout_ns) {
-            // 全局超时：剩余节点全部标记为超时失败
-            for (idx..endpoints.len) |i| {
-                if (!contexts[i].completed.load(.acquire)) {
-                    contexts[i].result = NodeResult{
-                        .endpoint = endpoints[i],
-                        .conns = contexts[i].assigned_conns,
-                        .success = false,
-                        .error_msg = "node timeout",
-                    };
-                    std.debug.print("  [!] Node {s} timed out after {d:.1}s\n", .{ endpoints[i].ssh_host, @as(f64, @floatFromInt(elapsed)) / 1_000_000_000.0 });
-                }
-            }
-            break;
+        if (elapsed >= node_timeout_ns and !budget_reported) {
+            budget_reported = true;
+            std.debug.print("  [!] Node budget {d:.1}s exceeded; still waiting for bounded remote timeout ({s})\n", .{
+                @as(f64, @floatFromInt(elapsed)) / 1_000_000_000.0,
+                endpoints[idx].ssh_host,
+            });
         }
         t.join();
     }
 
-    // 汇聚分布式指标
+    // 汇聚分布式指标。
+    // 关键：必须合并各节点的**真实直方图桶**，而不是用 p50/p90/p99/max 四个标量重建分布。
+    // 早期实现后者的结果是 agg.latency.count > 0 但 buckets 全空，
+    // percentile() 会穿过整个桶数组后落到 max_ns 兜底，使分布式报告的所有分位都等于 max。
     var agg = metrics.AggregatedMetrics{
         .total_workers = endpoints.len,
         .concurrency = base_cli_cfg.connections,
         .streams_per_conn = base_cli_cfg.streams,
         .duration_s = base_cli_cfg.duration_s,
-        .valid = true,
-        .validity_reason = "valid",
     };
 
-    var weighted_p50: f64 = 0.0;
-    var weighted_p90: f64 = 0.0;
-    var weighted_p99: f64 = 0.0;
-    var cluster_max: f64 = 0.0;
-    var all_success = true;
+    var any_node_failed = false;
+    var histogram_complete = true;
 
-    for (contexts) |ctx| {
-        const r = ctx.result;
-        if (!r.success) {
-            all_success = false;
-            agg.valid = false;
-            agg.validity_reason = "remote_node_failed";
-        }
-        agg.qps += r.qps;
-        agg.throughput_mb_s += r.mb_s;
+    for (contexts) |*ctx| {
+        const r = &ctx.result;
+        if (!r.success) any_node_failed = true;
+
         agg.requests_sent += r.requests_sent;
         agg.requests_completed += r.requests_completed;
         agg.requests_failed += r.requests_failed;
+        agg.requests_aborted_at_stop += r.requests_aborted_at_stop;
         agg.status_2xx += r.status_2xx;
         agg.status_3xx += r.status_3xx;
         agg.status_4xx += r.status_4xx;
@@ -669,97 +1012,34 @@ pub fn runDistributed(
         agg.errors_connect += r.errors_connect;
         agg.errors_timeout += r.errors_timeout;
         agg.errors_read_write += r.errors_read_write;
+        agg.bytes_sent += r.bytes_sent;
+        agg.bytes_received += r.bytes_received;
 
-        if (r.max_ms > cluster_max) cluster_max = r.max_ms;
+        if (r.latency_count == 0) continue;
+        if (r.latency_buckets) |text| {
+            agg.latency.loadSparseBuckets(text) catch {
+                histogram_complete = false;
+            };
+        } else {
+            // 旧版远端不输出桶：分位不可信，必须 fail-closed 而不是静默输出 max
+            histogram_complete = false;
+        }
+        agg.latency.count += r.latency_count;
+        agg.latency.sum_ns += r.latency_sum_ns;
+        if (r.latency_min_ns > 0 and r.latency_min_ns < agg.latency.min_ns) agg.latency.min_ns = r.latency_min_ns;
+        if (r.latency_max_ns > agg.latency.max_ns) agg.latency.max_ns = r.latency_max_ns;
     }
 
-    if (agg.requests_completed > 0) {
-        const total_comp_f = @as(f64, @floatFromInt(agg.requests_completed));
-        for (contexts) |ctx| {
-            const r = ctx.result;
-            const w = @as(f64, @floatFromInt(r.requests_completed)) / total_comp_f;
-            weighted_p50 += r.p50_ms * w;
-            weighted_p90 += r.p90_ms * w;
-            weighted_p99 += r.p99_ms * w;
-        }
-    }
+    if (agg.latency.min_ns == std.math.maxInt(u64)) agg.latency.min_ns = 0;
 
-    // P1-4: 使用 DDSketch 进行分布式百分位精确合并
-    // DDSketch 桶对桶相加，零信息丢失，百分位误差 ≤ α（默认 1%）
-    // 远优于原来仅用 p50/p90/p99/max 四段分桶的近似法
-    const max_ns = @as(u64, @intFromFloat(cluster_max * 1_000_000.0));
-
-    if (agg.requests_completed > 0) {
-        var sketch = ddsketch.DDSketch.initDefault();
-
-        // 按各节点的 p50/p90/p99/max 值将样本分布分配到 DDSketch 桶中
-        // DDSketch 的对数桶在合并时保留全局精确度
-        for (contexts) |ctx| {
-            const r = ctx.result;
-            if (r.requests_completed == 0) continue;
-
-            // 将每个节点的请求按 p50/p90/p99/max 分成 4 段
-            const n50 = r.requests_completed / 2;
-            const n90 = r.requests_completed * 4 / 10;
-            const n99 = r.requests_completed * 9 / 100;
-            const n_max = r.requests_completed - n50 - n90 - n99;
-
-            const r_p50_ns = @as(u64, @intFromFloat(r.p50_ms * 1_000_000.0));
-            const r_p90_ns = @as(u64, @intFromFloat(r.p90_ms * 1_000_000.0));
-            const r_p99_ns = @as(u64, @intFromFloat(r.p99_ms * 1_000_000.0));
-            const r_max_ns = @as(u64, @intFromFloat(r.max_ms * 1_000_000.0));
-
-            // 将各段样本作为 DDSketch 桶计数直接注入
-            // 利用 DDSketch 内部桶结构：找到对应索引并设置计数
-            if (n50 > 0) {
-                const idx = sketch.bucketIndex(r_p50_ns);
-                sketch.buckets[idx] += n50;
-                if (idx < sketch.min_idx) sketch.min_idx = idx;
-                if (idx > sketch.max_idx) sketch.max_idx = idx;
-                sketch.count += n50;
-                agg.latency.sum_ns += @as(u128, r_p50_ns) * n50;
-            }
-            if (n90 > 0) {
-                const idx = sketch.bucketIndex(r_p90_ns);
-                sketch.buckets[idx] += n90;
-                if (idx < sketch.min_idx) sketch.min_idx = idx;
-                if (idx > sketch.max_idx) sketch.max_idx = idx;
-                sketch.count += n90;
-                agg.latency.sum_ns += @as(u128, r_p90_ns) * n90;
-            }
-            if (n99 > 0) {
-                const idx = sketch.bucketIndex(r_p99_ns);
-                sketch.buckets[idx] += n99;
-                if (idx < sketch.min_idx) sketch.min_idx = idx;
-                if (idx > sketch.max_idx) sketch.max_idx = idx;
-                sketch.count += n99;
-                agg.latency.sum_ns += @as(u128, r_p99_ns) * n99;
-            }
-            if (n_max > 0) {
-                const idx = sketch.bucketIndex(r_max_ns);
-                sketch.buckets[idx] += n_max;
-                if (idx < sketch.min_idx) sketch.min_idx = idx;
-                if (idx > sketch.max_idx) sketch.max_idx = idx;
-                sketch.count += n_max;
-                agg.latency.sum_ns += @as(u128, r_max_ns) * n_max;
-            }
-        }
-
-        // 从 DDSketch 查询全局百分位
-        agg.latency.count = agg.requests_completed;
-        agg.latency.min_ns = 0;
-        agg.latency.max_ns = max_ns;
-        // 用 DDSketch 百分位回填 LatencyHistogram 字段（用于 JSON 输出）
-        // 注意：bucketIndex/valueFromBucketIndex 在 LatencyHistogram 和 DDSketch 中不同，
-        // 这里直接用 sketch 查询并将结果存入 agg.latency 的统计字段中
-        // agg.latency.percentile 会从 buckets 查询，但我们已经填了 DDSketch 桶而非 LatencyHistogram 桶
-        // 所以需要同时填入 LatencyHistogram.buckets 以保持 printJson 兼容
-        // P1-4: 更简单方案——用 DDSketch 查询百分位并更新 weighted_p50/p90/p99
-        if (sketch.count > 0) {
-            weighted_p50 = @as(f64, @floatFromInt(sketch.percentile(50.0))) / 1_000_000.0;
-            weighted_p90 = @as(f64, @floatFromInt(sketch.percentile(90.0))) / 1_000_000.0;
-            weighted_p99 = @as(f64, @floatFromInt(sketch.percentile(99.0))) / 1_000_000.0;
-        }
+    // 用合并后的计数器重跑守恒式与门禁，而不是硬编码 valid = true。
+    agg.finalize(base_cli_cfg.tolerate_errors);
+    if (!histogram_complete or !agg.latency.isSelfConsistent()) {
+        agg.valid = false;
+        agg.validity_reason = "remote_latency_histogram_missing";
+    } else if (any_node_failed) {
+        agg.valid = false;
+        agg.validity_reason = "remote_node_failed";
     }
 
     if (!quiet and !base_cli_cfg.json_output) {
@@ -790,12 +1070,20 @@ pub fn runDistributed(
             });
         }
         std.debug.print("------------------------------------------------------------------------------------\n", .{});
-        std.debug.print("Cluster Aggregated QPS: {d:.2} | P50: {d:.2}ms | P99: {d:.2}ms | Errors: {d}\n\n", .{
+        const cluster_p50_ms = @as(f64, @floatFromInt(agg.latency.percentile(50.0))) / 1_000_000.0;
+        const cluster_p99_ms = @as(f64, @floatFromInt(agg.latency.percentile(99.0))) / 1_000_000.0;
+        std.debug.print("Cluster Aggregated QPS: {d:.2} | P50: {d:.2}ms | P99: {d:.2}ms | Errors: {d}\n", .{
             agg.qps,
-            weighted_p50,
-            weighted_p99,
+            cluster_p50_ms,
+            cluster_p99_ms,
             agg.requests_failed,
         });
+        std.debug.print("Sample valid:   {} ({s})\n\n", .{ agg.valid, agg.validity_reason });
+    }
+
+    // NodeResult.latency_buckets 是 dupe 出来的，聚合完成后集中释放
+    for (contexts) |*ctx| {
+        if (ctx.result.latency_buckets) |b| allocator.free(b);
     }
 
     return agg;

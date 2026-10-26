@@ -65,6 +65,53 @@ pub fn writeRunMarkdown(writer: anytype, meta: report_mod.ReportMetadata, agg: *
         agg.total_workers,
         agg.duration_s,
     });
+
+    if (meta.environment) |env| {
+        try writer.print(
+            \\### 🖥️ Run Environment
+            \\
+            \\| Field | Value |
+            \\| :--- | :--- |
+            \\| **Run ID** | `{s}` |
+            \\| **Timestamp (UTC)** | `{s}` |
+            \\| **zlbench** | `v{s}` @ `{s}` |
+            \\| **SUT commit** | `{s}` |
+            \\| **Host / Kernel** | `{s}` / `{s}` |
+            \\| **CPU** | `{s}` ({d} cores) |
+            \\| **Memory** | `{d} GB` |
+            \\| **sysctl** | `somaxconn={d}` `syn_backlog={d}` `netdev_backlog={d}` `rmem_max={d}KB` `wmem_max={d}KB` `port_range={s}` `tw_reuse={d}` |
+            \\| **Generators** | `{s}` |
+            \\
+        , .{
+            env.run_id.slice(),
+            env.timestamp_utc.slice(),
+            env.version.slice(),
+            env.git_sha.slice(),
+            if (env.sut_sha.slice().len > 0) env.sut_sha.slice() else "n/a",
+            env.host.slice(),
+            env.kernel.slice(),
+            env.cpu_model.slice(),
+            env.cpu_count,
+            env.mem_total_kb / (1024 * 1024),
+            env.somaxconn,
+            env.tcp_max_syn_backlog,
+            env.netdev_max_backlog,
+            env.rmem_max_kb,
+            env.wmem_max_kb,
+            env.ip_local_port_range.slice(),
+            env.tcp_tw_reuse,
+            env.nodes.slice(),
+        });
+    }
+}
+
+/// ladder.zig 的 Trend 标签 → 报告人话
+fn trendLabel(trend: []const u8) []const u8 {
+    if (std.mem.eql(u8, trend, "improvement")) return "📈 improved";
+    if (std.mem.eql(u8, trend, "plateau")) return "➡️ plateau";
+    if (std.mem.eql(u8, trend, "regression")) return "📉 regressed";
+    if (std.mem.eql(u8, trend, "baseline")) return "—";
+    return "n/a";
 }
 
 pub fn writeLadderMarkdown(writer: anytype, meta: report_mod.ReportMetadata, steps: []const report_mod.LadderStepData) !void {
@@ -77,25 +124,64 @@ pub fn writeLadderMarkdown(writer: anytype, meta: report_mod.ReportMetadata, ste
         \\
         \\### 🪜 Concurrency Escalation Matrix
         \\
-        \\| Concurrency | QPS (req/s) | P50 Latency | P90 Latency | P99 Latency | Errors | Error Rate | SLA Gate |
-        \\| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+        \\| Concurrency | QPS (95% CI) | QPS Spread (n) | P50 Latency | P90 Latency | P99 Latency (worst) | vs Prev (95% CI) | Errors | Error Rate | SLA Gate |
+        \\| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
         \\
     , .{ meta.target_url, meta.proto, badge });
 
+    // 拐点：首个"相对上一档没有显著提升"的档位（与 ladder.zig 的判定同源，
+    // 这里只做展示，不重复计算置信区间）
+    var knee_conns: ?usize = null;
     for (steps) |s| {
+        if (std.mem.eql(u8, s.trend, "plateau") or std.mem.eql(u8, s.trend, "regression")) {
+            knee_conns = s.concurrency;
+            break;
+        }
+    }
+
+    for (steps) |s| {
+        var ci_buf: [48]u8 = undefined;
+        const ci_str = if (s.repeats >= 2)
+            std.fmt.bufPrint(&ci_buf, "±{d:.2}", .{s.qps_ci95}) catch "n/a"
+        else
+            "n/a (n=1)";
         try writer.print(
-            \\| **{d}** | **{d:.2}** | `{d:.2} ms` | `{d:.2} ms` | `{d:.2} ms` | `{d}` | `{d:.2}%` | {s} |
+            \\| **{d}** | **{d:.2}** {s} | `{d:.2}..{d:.2}` (n={d}, sd {d:.2}) | `{d:.2} ms` | `{d:.2} ms` | `{d:.2} ms` ({d:.2} ms) | {s} | `{d}` | `{d:.2}%` | {s} |
             \\
         , .{
             s.concurrency,
             s.qps,
+            ci_str,
+            s.qps_min,
+            s.qps_max,
+            s.repeats,
+            s.qps_stddev,
             s.p50_ms,
             s.p90_ms,
             s.p99_ms,
+            s.p99_worst_ms,
+            trendLabel(s.trend),
             s.errors,
             s.error_rate_pct,
             if (s.sla_pass) "🟢 PASS" else "🔴 FAIL",
         });
+    }
+
+    if (knee_conns) |kc| {
+        try writer.print(
+            \\**Capacity knee**: throughput stops scaling beyond **{d} conns** (adjacent 95% CI overlap).
+            \\
+        , .{kc});
+    } else if (steps.len > 0 and steps[0].repeats >= 2) {
+        try writer.print(
+            \\**Capacity knee**: none within the tested range (every step improved beyond the 95% CI).
+            \\
+        , .{});
+    } else {
+        try writer.print(
+            \\**Capacity knee**: undetermined — `repeat = 1` gives no confidence interval.
+            \\
+        , .{});
     }
 
     try writer.print(

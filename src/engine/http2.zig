@@ -40,6 +40,8 @@ pub const Http2Conn = struct {
     target_addr: c.sockaddr_storage,
     target_addr_len: c.socklen_t,
     bind_ip: ?[]const u8 = null,
+    /// 内核 socket 收发缓冲（0 = 协议默认）。由 worker 按 --sock-buf 注入。
+    sock_buf_bytes: c_int = 0,
     host: []const u8,
     path: []const u8,
 
@@ -59,7 +61,8 @@ pub const Http2Conn = struct {
     send_len: usize = 0,
     send_pos: usize = 0,
 
-    recv_buf: [65536]u8 = undefined,
+    /// 帧接收缓冲：堆上按需增长（8KB 起 / 64KB 封顶），见 conn_fsm.growBuf。
+    recv_buf: []u8 = &.{},
     recv_len: usize = 0,
 
     // HEADERS/CONTINUATION 跨帧拼接缓冲（RFC 7540 §6.10：同一连接同一时刻至多一个未完成头块）
@@ -123,6 +126,9 @@ pub const Http2Conn = struct {
             .data = data,
         };
 
+        conn.recv_buf = try allocator.alloc(u8, conn_fsm.recv_buf_initial);
+        errdefer allocator.free(conn.recv_buf);
+
         for (conn.stream_slots) |*s| {
             s.* = .{};
         }
@@ -158,6 +164,10 @@ pub const Http2Conn = struct {
 
     pub fn deinit(self: *Http2Conn) void {
         self.allocator.free(self.stream_slots);
+        if (self.recv_buf.len > 0) {
+            self.allocator.free(self.recv_buf);
+            self.recv_buf = &.{};
+        }
     }
 
     pub fn startConnect(self: *Http2Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) anyerror!void {
@@ -170,8 +180,9 @@ pub const Http2Conn = struct {
         }
         self.cleanup(epoll_fd);
 
-        // 建链原语见 engine/conn_fsm.zig；H2 用 2MB 发送缓冲（帧多且要装 preface+SETTINGS）
-        const sock = conn_fsm.openStreamSocket(self, 2 * 1024 * 1024);
+        // 建链原语见 engine/conn_fsm.zig；H2 默认 1MB（原 2MB）：帧多但仍远低于
+        // 单连接 2MB 上限，--sock-buf 可显式放大
+        const sock = conn_fsm.openStreamSocket(self, 1024 * 1024);
         if (sock < 0) {
             m.recordConnectErrorAt(time.nanoTimestamp());
             self.scheduleReconnect(epoll_fd);
@@ -239,6 +250,8 @@ pub const Http2Conn = struct {
         switch (conn_fsm.stepTlsHandshake(self)) {
             .done => {
                 conn_fsm.noteHandshakeDone(self, m, time.nanoTimestamp());
+                // 握手期 armTlsInterest 只挂了单侧，这里恢复常驻读写兴趣
+                conn_fsm.armResident(self, epoll_fd, c.EPOLL_CTL_MOD);
                 try self.onTlsDone(epoll_fd, m);
                 return true;
             },
@@ -323,16 +336,8 @@ pub const Http2Conn = struct {
                     }
 
                     if (!flushed or !read_active or !flushed2) {
-                        // 注册 epoll 事件驱动
-                        var ev_mask: u32 = c.EPOLLIN | c.EPOLLERR | c.EPOLLHUP | c.EPOLLET;
-                        if (self.send_pos < self.send_len) {
-                            ev_mask |= c.EPOLLOUT;
-                        }
-                        var ev = c.epoll_event{
-                            .events = ev_mask,
-                            .data = .{ .u64 = @as(u64, @intCast(self.id)) },
-                        };
-                        _ = c.epoll_ctl(epoll_fd, c.EPOLL_CTL_MOD, self.fd, &ev);
+                        // 兴趣常驻（建链/握手完成时已按 EPOLLIN|EPOLLOUT|…  挂好，ET）：
+                        // 写方向由可写边沿唤醒、读侧已读到 EAGAIN，这里只回到事件循环。
                         return;
                     }
                 },
@@ -342,14 +347,20 @@ pub const Http2Conn = struct {
     }
 
     fn driveRead(self: *Http2Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) anyerror!bool {
+        // 同一次事件突发共用取时
+        const now = time.nanoTimestamp();
         while (true) {
             if (self.recv_len >= self.recv_buf.len) {
-                // 帧不超过服务端 MAX_FRAME_SIZE(≤16777215) 但缓冲仅 32KB；
-                // 满缓冲说明存在残缺超长帧或解析缺陷，fail-closed 重连而非静默丢数据
-                m.recordReadWriteErrorAt(time.nanoTimestamp());
-                self.cleanup(epoll_fd);
-                try self.startConnect(epoll_fd, m);
-                return false;
+                // 缓冲满：先按需倍增（8KB→…→64KB）。到顶仍满说明存在残缺超长帧
+                // 或解析缺陷，fail-closed 重连而非静默丢数据
+                if (self.recv_buf.len < conn_fsm.recv_buf_cap) {
+                    self.recv_buf = try conn_fsm.growBuf(self.allocator, self.recv_buf, conn_fsm.recv_buf_cap);
+                } else {
+                    m.recordReadWriteErrorAt(time.nanoTimestamp());
+                    self.cleanup(epoll_fd);
+                    try self.startConnect(epoll_fd, m);
+                    return false;
+                }
             }
             const space = self.recv_buf.len - self.recv_len;
             const ptr = self.recv_buf[self.recv_len..].ptr;
@@ -373,7 +384,7 @@ pub const Http2Conn = struct {
             }
 
             self.recv_len += @intCast(r);
-            m.recordBytesReceivedAt(@intCast(r), time.nanoTimestamp());
+            m.recordBytesReceivedAt(@intCast(r), now);
 
             // 解析接收缓冲区中的完整 HTTP/2 帧
             try frames.processFrames(self, epoll_fd, m);

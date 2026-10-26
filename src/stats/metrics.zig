@@ -1,5 +1,6 @@
 const std = @import("std");
 const time = @import("time.zig");
+const environ_mod = @import("environ.zig");
 
 /// 向 stdout (fd=1) 写入完整字节串。
 /// 所有 `--json` 机器可读输出必须走此函数而非 `std.debug.print`（后者写 stderr），
@@ -135,6 +136,112 @@ pub const LatencyHistogram = struct {
         if (self.count == 0) return 0;
         return @as(u64, @intCast(self.sum_ns / self.count));
     }
+
+    /// 桶内计数总和。
+    pub fn bucketTotal(self: *const LatencyHistogram) u64 {
+        var total: u64 = 0;
+        for (self.buckets) |c| total += c;
+        return total;
+    }
+
+    /// 直方图自洽性：count 必须等于桶计数之和。
+    /// 若两者不等（典型错误：只设置 count 而不填 buckets），`percentile()` 会穿过
+    /// 整个桶数组后落到 `max_ns` 兜底，导致输出的所有分位都等于 max。
+    pub fn isSelfConsistent(self: *const LatencyHistogram) bool {
+        return self.count == self.bucketTotal();
+    }
+
+    /// 稀疏序列化非零桶为 `idx:count,idx:count`。用于跨进程传输原始分布，
+    /// 使分布式聚合能合并真实直方图，而不是用 4 个分位点重建分布。
+    pub fn writeSparseBuckets(self: *const LatencyHistogram, out: []u8) []const u8 {
+        var n: usize = 0;
+        var first = true;
+        for (self.buckets, 0..) |c, i| {
+            if (c == 0) continue;
+            const prefix = if (first) "" else ",";
+            const written = std.fmt.bufPrint(out[n..], "{s}{d}:{d}", .{ prefix, i, c }) catch return out[0..n];
+            n += written.len;
+            first = false;
+        }
+        return out[0..n];
+    }
+
+    /// 区间直方图 = cur - prev（逐桶相减）。
+    ///
+    /// 累积直方图无法回答"这一秒的 p99 是多少"，只能回答"整轮的 p99 是多少"；
+    /// 相邻两次累积快照相减即可得到区间分布，且不需要清空数据面直方图。
+    /// 逐桶 `-|` 饱和相减：读者可能读到比上一次更旧的槽（发布滞后），
+    /// 此时该桶差值退化为 0，而不是回绕成天文数字。
+    pub fn intervalFrom(cur: *const LatencyHistogram, prev: *const LatencyHistogram) LatencyHistogram {
+        var out = LatencyHistogram{};
+        for (0..BUCKET_COUNT) |i| {
+            const a = cur.buckets[i];
+            const b = prev.buckets[i];
+            const d = a -| b;
+            out.buckets[i] = d;
+            out.count += d;
+        }
+        if (out.count == 0) return out;
+        out.sum_ns = cur.sum_ns -| prev.sum_ns;
+        out.max_ns = cur.max_ns;
+        // min_ns 无法从桶差值精确恢复，用区间内的整体最小值近似（只影响展示）
+        out.min_ns = cur.min_ns;
+        return out;
+    }
+
+    /// 解析 `writeSparseBuckets` 的输出并累加进当前直方图（fail-closed）。
+    pub fn loadSparseBuckets(self: *LatencyHistogram, text: []const u8) !void {
+        var it = std.mem.splitScalar(u8, text, ',');
+        while (it.next()) |item| {
+            if (item.len == 0) continue;
+            const colon = std.mem.indexOfScalar(u8, item, ':') orelse return error.BadBucketEncoding;
+            const idx = try std.fmt.parseInt(usize, item[0..colon], 10);
+            const cnt = try std.fmt.parseInt(u64, item[colon + 1 ..], 10);
+            if (idx >= BUCKET_COUNT) return error.BucketIndexOutOfRange;
+            self.buckets[idx] +|= cnt;
+        }
+    }
+};
+
+/// 单写者 / 多读者直方图快照（P3-2 区间分位的基础设施）。
+///
+/// 数据面直方图是 Worker 私有的可变状态，监控循环直接读会撕裂（torn read）。
+/// 这里用「多槽轮转 + 发布序号校验」把发布与读取解耦：
+/// * 写者（Worker 线程）把当前直方图整块拷进下一槽，再 release 推进 `active`，
+///   读侧拿到的永远是完整的一份；
+/// * 读者只做一次整块拷贝（12KB memcpy，微秒级），并用 `seq` 前后比对识别
+///   "拷贝期间发生了 SLOT_COUNT 次以上发布"的极端情况（此时丢弃本次样本，
+///   由调用方沿用上一次快照，绝不输出撕裂的分位）。
+/// 槽数 3 是刻意选择：采样周期 >= 200ms，读者拷贝期间写者最多推进一次，
+/// 因此旧槽不会在拷贝过程被复用。
+pub const HistogramSnapshot = struct {
+    pub const SLOT_COUNT = 3;
+
+    slots: [SLOT_COUNT]LatencyHistogram = .{ .{}, .{}, .{} },
+    active: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
+    seq: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+
+    /// 写者调用（Worker 线程，单写者）。
+    pub fn publish(self: *HistogramSnapshot, src: *const LatencyHistogram) void {
+        const cur: usize = @intCast(self.active.load(.monotonic));
+        const next: u8 = @intCast((cur + 1) % SLOT_COUNT);
+        self.slots[next] = src.*;
+        _ = self.seq.fetchAdd(1, .monotonic);
+        self.active.store(next, .release);
+    }
+
+    /// 读者调用（监控线程）。返回 false 表示"尚无可信快照"，调用方必须跳过，
+    /// 不得把 `out`（未初始化或上一次的值）当成本次数据。
+    pub fn read(self: *HistogramSnapshot, out: *LatencyHistogram) bool {
+        const seq0 = self.seq.load(.acquire);
+        if (seq0 == 0) return false;
+        const idx: usize = @intCast(self.active.load(.acquire));
+        out.* = self.slots[idx];
+        const seq1 = self.seq.load(.acquire);
+        if (seq1 == seq0) return true;
+        // 一次发布无妨（写的是另一个槽），两次以上则旧槽可能已被覆写
+        return (seq1 -% seq0) < SLOT_COUNT;
+    }
 };
 
 /// 单 Worker 线程私有指标（无需锁）
@@ -196,9 +303,9 @@ pub const WorkerMetrics = struct {
         if (now <= self.rate_last_ns) return;
         const elapsed_s = @as(f64, @floatFromInt(now - self.rate_last_ns)) / 1_000_000_000.0;
         self.rate_tokens += elapsed_s * self.rate_limit_per_worker;
-        // One whole request is the smallest useful burst, even when the
-        // aggregate rate divided across workers is fractional.
-        const burst = @max(1.0, self.rate_limit_per_worker);
+        // 突发上限取 10ms 配额（至少 1 个请求）。把上限固定为「1 个请求」会让
+        // 高速率场景每轮事件循环只能派发 1 个请求，实测严重欠发且延迟分布失真。
+        const burst = rateBurstCapacity(self.rate_limit_per_worker);
         if (self.rate_tokens > burst) self.rate_tokens = burst;
         self.rate_last_ns = now;
     }
@@ -227,10 +334,21 @@ pub const WorkerMetrics = struct {
         return false;
     }
 
+    /// 退还令牌（连接不可用导致派发失败时调用）。
+    /// 同时回退 `rate_expected_emit_ns`，否则每次退还都会让调度时钟继续前移，
+    /// 长时间运行后实际速率持续低于设定值（越欠越多）。
     pub fn refundRequestTokens(self: *WorkerMetrics, count: usize) void {
         if (self.rate_limit_per_worker == 0) return;
-        const burst = @max(1.0, self.rate_limit_per_worker);
+        const burst = rateBurstCapacity(self.rate_limit_per_worker);
         self.rate_tokens = @min(burst, self.rate_tokens + @as(f64, @floatFromInt(count)));
+        const interval_ns = @as(u64, @intFromFloat(1_000_000_000.0 / self.rate_limit_per_worker));
+        const back = interval_ns *| @as(u64, @intCast(count));
+        self.rate_expected_emit_ns -|= back;
+    }
+
+    /// 令牌桶突发容量：10ms 配额，下限 1 个请求（速率低于 100/s 时退化为逐个派发）。
+    fn rateBurstCapacity(rate_per_worker: f64) f64 {
+        return @max(1.0, rate_per_worker * 0.01);
     }
 
     pub fn recordCompletion(self: *WorkerMetrics, status: u16, latency_ns: u64) void {
@@ -371,7 +489,23 @@ pub const AggregatedMetrics = struct {
     handshake_avg_ms: f64 = 0.0,
 
     qps: f64 = 0.0,
+    /// 仅下行（bytes_received）吞吐，保留旧口径兼容既有报表与门禁脚本。
     throughput_mb_s: f64 = 0.0,
+    /// 双向吞吐（bytes_sent + bytes_received）。上传型负载只看下行会严重低估带宽。
+    throughput_bidi_mb_s: f64 = 0.0,
+
+    // ── 客户端饱和指标（P2-3）────────────────────────────────────────────
+    // 由调用方在压测结束后从 saturation.Monitor 填入。命名带 client_ 前缀，
+    // 避免和被测系统的 CPU/内存混在一起看。
+    /// 采样区间数（0 = 本次运行没有区间采样，下面的字段都不可用）
+    client_samples: u64 = 0,
+    /// none / warning / critical
+    client_saturation: []const u8 = "none",
+    client_cpu_pct_peak: f64 = 0.0,
+    client_softnet_drops: u64 = 0,
+    client_retrans_segs: u64 = 0,
+    client_rss_kb_peak: u64 = 0,
+    client_fds_peak: u64 = 0,
 
     latency: LatencyHistogram = .{},
     latency_co: LatencyHistogram = .{},
@@ -412,22 +546,30 @@ pub const AggregatedMetrics = struct {
             agg.failure_latency.merge(&w.failure_latency);
         }
 
-        const terminal = agg.requests_completed + agg.requests_failed + agg.requests_aborted_at_stop;
-        agg.requests_inflight = if (agg.requests_sent >= terminal) agg.requests_sent - terminal else 0;
-        const status_total = agg.status_2xx + agg.status_3xx + agg.status_4xx + agg.status_5xx + agg.status_other;
-        agg.validity_reason = agg.computeValidityReason(status_total, terminal, tolerate_errors);
-        agg.valid = std.mem.eql(u8, agg.validity_reason, "valid");
-
-        if (duration_s > 0.0) {
-            agg.qps = @as(f64, @floatFromInt(agg.requests_completed)) / duration_s;
-            agg.throughput_mb_s = (@as(f64, @floatFromInt(agg.bytes_received)) / (1024.0 * 1024.0)) / duration_s;
-        }
+        agg.finalize(tolerate_errors);
 
         if (agg.handshake_count > 0) {
             agg.handshake_avg_ms = (@as(f64, @floatFromInt(hs_sum)) / @as(f64, @floatFromInt(agg.handshake_count))) / 1_000_000.0;
         }
 
         return agg;
+    }
+
+    /// 聚合/合并完成后重算守恒式、有效性与派生速率。
+    /// 分布式编排合并各节点计数后必须调用本函数，禁止直接写死 `valid = true`。
+    pub fn finalize(self: *AggregatedMetrics, tolerate_errors: bool) void {
+        const terminal = self.requests_completed + self.requests_failed + self.requests_aborted_at_stop;
+        self.requests_inflight = if (self.requests_sent >= terminal) self.requests_sent - terminal else 0;
+        const status_total = self.status_2xx + self.status_3xx + self.status_4xx + self.status_5xx + self.status_other;
+        self.validity_reason = self.computeValidityReason(status_total, terminal, tolerate_errors);
+        self.valid = std.mem.eql(u8, self.validity_reason, "valid");
+
+        if (self.duration_s > 0.0) {
+            const d = self.duration_s;
+            self.qps = @as(f64, @floatFromInt(self.requests_completed)) / d;
+            self.throughput_mb_s = (@as(f64, @floatFromInt(self.bytes_received)) / (1024.0 * 1024.0)) / d;
+            self.throughput_bidi_mb_s = (@as(f64, @floatFromInt(self.bytes_received + self.bytes_sent)) / (1024.0 * 1024.0)) / d;
+        }
     }
 
     fn computeValidityReason(self: *const AggregatedMetrics, status_total: u64, terminal: u64, tolerate_errors: bool) []const u8 {
@@ -460,7 +602,17 @@ pub const AggregatedMetrics = struct {
             self.requests_failed, self.requests_aborted_at_stop, self.requests_inflight, self.status_2xx,
         });
         std.debug.print("Sample valid:   {s} ({s})\n", .{ if (self.valid) "true" else "false", self.validity_reason });
-        std.debug.print("Throughput:     {d:.2} req/sec ({d:.2} MB/s)\n", .{ self.qps, self.throughput_mb_s });
+        std.debug.print("Throughput:     {d:.2} req/sec (recv {d:.2} MB/s, bidi {d:.2} MB/s)\n", .{ self.qps, self.throughput_mb_s, self.throughput_bidi_mb_s });
+        if (self.client_samples > 0) {
+            std.debug.print("Client Side:    {s} (cpu peak {d:.0}%, softnet drops {d}, retrans {d}, rss {d} MB, fds {d})\n", .{
+                self.client_saturation,
+                self.client_cpu_pct_peak,
+                self.client_softnet_drops,
+                self.client_retrans_segs,
+                self.client_rss_kb_peak / 1024,
+                self.client_fds_peak,
+            });
+        }
         std.debug.print("Handshake Avg:  {d:.2} ms ({d} handshakes)\n", .{ self.handshake_avg_ms, self.handshake_count });
         std.debug.print("Status Codes:   2xx={d}, 3xx={d}, 4xx={d}, 5xx={d}, other={d}\n", .{
             self.status_2xx,
@@ -542,6 +694,22 @@ pub const AggregatedMetrics = struct {
 
     /// JSON 格式序列化（供自动化压测脚本与报表直接解析，输出至标准输出 STDOUT）
     pub fn printJson(self: *const AggregatedMetrics) void {
+        self.printJsonWithEnv(null);
+    }
+
+    /// 带环境元数据的 JSON（P3-1）：`environment` 段让报告自证测量条件。
+    pub fn printJsonWithEnv(self: *const AggregatedMetrics, env: ?*const environ_mod.Environment) void {
+        var env_json_buf: [1024]u8 = undefined;
+        var prefix_buf: [1100]u8 = undefined;
+        var prefix: []const u8 = "";
+        if (env) |e| {
+            const ej = e.toJson(&env_json_buf);
+            prefix = std.fmt.bufPrint(&prefix_buf, "  \"environment\": {s},\n", .{ej}) catch "";
+        }
+        self.printJsonParts(prefix);
+    }
+
+    fn printJsonParts(self: *const AggregatedMetrics, env_prefix: []const u8) void {
         const min_ms = if (self.requests_completed > 0) @as(f64, @floatFromInt(self.latency.min_ns)) / 1_000_000.0 else 0.0;
         const p50_ms = if (self.requests_completed > 0) @as(f64, @floatFromInt(self.latency.percentile(50.0))) / 1_000_000.0 else 0.0;
         const p90_ms = if (self.requests_completed > 0) @as(f64, @floatFromInt(self.latency.percentile(90.0))) / 1_000_000.0 else 0.0;
@@ -558,10 +726,20 @@ pub const AggregatedMetrics = struct {
         const co_max_ms = if (self.latency_co.count > 0) @as(f64, @floatFromInt(self.latency_co.max_ns)) / 1_000_000.0 else 0.0;
         const co_mean_ms = if (self.latency_co.count > 0) @as(f64, @floatFromInt(self.latency_co.meanNs())) / 1_000_000.0 else 0.0;
 
-        var json_buf: [8192]u8 = undefined;
-        const part1 = std.fmt.bufPrint(&json_buf,
+        // 稀疏桶串（典型 100~300 个非零桶 ≈ 2~4KB）需要独立缓冲，
+        // 合并进 json_buf 后上限抬到 64KB，溢出时仍 fail-closed 不输出 JSON。
+        var bucket_buf: [24 * 1024]u8 = undefined;
+        const buckets_str = self.latency.writeSparseBuckets(&bucket_buf);
+        const lat_min_ns: u64 = if (self.latency.count > 0) self.latency.min_ns else 0;
+
+        // 单次 bufPrint 最多接受 32 个参数，字段一多必须分段写进同一缓冲。
+        // 任一段溢出都 fail-closed（不输出半个 JSON，让门禁看到空输出而失败）。
+        var json_buf: [65536]u8 = undefined;
+        var n: usize = 0;
+
+        const part1 = std.fmt.bufPrint(json_buf[n..],
             \\{{
-            \\  "threads": {d},
+            \\{s}  "threads": {d},
             \\  "connections": {d},
             \\  "streams_per_conn": {d},
             \\  "duration_s": {d:.2},
@@ -577,7 +755,54 @@ pub const AggregatedMetrics = struct {
             \\  "failed_latency_samples": {d},
             \\  "qps": {d:.2},
             \\  "throughput_mb_s": {d:.2},
+            \\  "throughput_bidi_mb_s": {d:.2},
+            \\  "bytes_sent": {d},
+            \\  "bytes_received": {d},
             \\  "handshake_avg_ms": {d:.2},
+            \\  "client_samples": {d},
+            \\  "client_saturation": "{s}",
+            \\  "client_cpu_pct_peak": {d:.1},
+            \\  "client_softnet_drops": {d},
+            \\  "client_retrans_segs": {d},
+            \\  "client_rss_kb_peak": {d},
+            \\  "client_fds_peak": {d},
+            \\
+        , .{
+            env_prefix,
+            self.total_workers,
+            self.concurrency,
+            self.streams_per_conn,
+            self.duration_s,
+            self.requests_sent,
+            self.requests_completed,
+            self.status_2xx,
+            self.requests_failed,
+            self.requests_aborted_at_stop,
+            self.requests_inflight,
+            self.valid,
+            self.validity_reason,
+            self.latency.count,
+            self.failure_latency.count,
+            self.qps,
+            self.throughput_mb_s,
+            self.throughput_bidi_mb_s,
+            self.bytes_sent,
+            self.bytes_received,
+            self.handshake_avg_ms,
+            self.client_samples,
+            self.client_saturation,
+            self.client_cpu_pct_peak,
+            self.client_softnet_drops,
+            self.client_retrans_segs,
+            self.client_rss_kb_peak,
+            self.client_fds_peak,
+        }) catch {
+            std.debug.print("FATAL: printJson overflow writing part1 (cap 65536B); emitting no JSON — gate must fail-closed.\n", .{});
+            return;
+        };
+        n += part1.len;
+
+        const part2 = std.fmt.bufPrint(json_buf[n..],
             \\  "status_2xx": {d},
             \\  "status_3xx": {d},
             \\  "status_4xx": {d},
@@ -597,23 +822,6 @@ pub const AggregatedMetrics = struct {
             \\  }},
             \\
         , .{
-            self.total_workers,
-            self.concurrency,
-            self.streams_per_conn,
-            self.duration_s,
-            self.requests_sent,
-            self.requests_completed,
-            self.status_2xx,
-            self.requests_failed,
-            self.requests_aborted_at_stop,
-            self.requests_inflight,
-            self.valid,
-            self.validity_reason,
-            self.latency.count,
-            self.failure_latency.count,
-            self.qps,
-            self.throughput_mb_s,
-            self.handshake_avg_ms,
             self.status_2xx,
             self.status_3xx,
             self.status_4xx,
@@ -630,11 +838,12 @@ pub const AggregatedMetrics = struct {
             p999_ms,
             max_ms,
         }) catch {
-            std.debug.print("FATAL: printJson overflow writing part1 (cap 8192B); emitting no JSON — gate must fail-closed.\n", .{});
+            std.debug.print("FATAL: printJson overflow writing part2 (cap 65536B); emitting no JSON — gate must fail-closed.\n", .{});
             return;
         };
+        n += part2.len;
 
-        const part2 = std.fmt.bufPrint(json_buf[part1.len..],
+        const part3 = std.fmt.bufPrint(json_buf[n..],
             \\  "latency_co_ms": {{
             \\    "min": {d:.3},
             \\    "mean": {d:.3},
@@ -643,7 +852,9 @@ pub const AggregatedMetrics = struct {
             \\    "p99": {d:.3},
             \\    "p999": {d:.3},
             \\    "max": {d:.3}
-            \\  }}
+            \\  }},
+            \\  "latency_stats": {{ "count": {d}, "sum_ns": {d}, "min_ns": {d}, "max_ns": {d} }},
+            \\  "latency_buckets": "{s}"
             \\}}
             \\
         , .{
@@ -654,13 +865,18 @@ pub const AggregatedMetrics = struct {
             co_p99_ms,
             co_p999_ms,
             co_max_ms,
+            self.latency.count,
+            self.latency.sum_ns,
+            lat_min_ns,
+            self.latency.max_ns,
+            buckets_str,
         }) catch {
-            std.debug.print("FATAL: printJson overflow writing part2 (cap 8192B); emitting no JSON — gate must fail-closed.\n", .{});
+            std.debug.print("FATAL: printJson overflow writing part3 (cap 65536B); emitting no JSON — gate must fail-closed.\n", .{});
             return;
         };
+        n += part3.len;
 
-        const total_len = part1.len + part2.len;
-        _ = std.c.write(1, json_buf[0..total_len].ptr, total_len);
+        _ = std.c.write(1, json_buf[0..n].ptr, n);
     }
 };
 
@@ -825,4 +1041,92 @@ test "status 101 switching protocols is counted as status_2xx" {
     worker.recordCompletion(101, 1000);
     try std.testing.expectEqual(@as(u64, 1), worker.status_2xx);
     try std.testing.expectEqual(@as(u64, 0), worker.status_other);
+}
+
+test "histogram with count but empty buckets is detected as inconsistent" {
+    // 旧分布式聚合的缺陷形态：只设置 count 而不填 buckets。
+    // 此时 percentile() 会穿过整个桶数组后落到 max_ns 兜底，所有分位都等于 max。
+    var hist = LatencyHistogram{};
+    hist.count = 10;
+    hist.max_ns = 42;
+    try std.testing.expect(!hist.isSelfConsistent());
+    try std.testing.expectEqual(@as(u64, 42), hist.percentile(50.0));
+}
+
+test "sparse bucket transport preserves distribution across merge" {
+    // 模拟两个节点各自的真实直方图
+    var node_a = LatencyHistogram{};
+    var node_b = LatencyHistogram{};
+    var i: u64 = 0;
+    while (i < 1000) : (i += 1) {
+        node_a.record(1_000_000 + i * 9_000); // 1ms ~ 10ms
+        node_b.record(20_000_000 + i * 30_000); // 20ms ~ 50ms
+    }
+
+    // 序列化 -> 反序列化 -> 合并（与 runDistributed 的路径一致）
+    var merged = LatencyHistogram{};
+    var buf_a: [8192]u8 = undefined;
+    var buf_b: [8192]u8 = undefined;
+    try merged.loadSparseBuckets(node_a.writeSparseBuckets(&buf_a));
+    try merged.loadSparseBuckets(node_b.writeSparseBuckets(&buf_b));
+    merged.count = node_a.count + node_b.count;
+    merged.sum_ns = node_a.sum_ns + node_b.sum_ns;
+    merged.min_ns = @min(node_a.min_ns, node_b.min_ns);
+    merged.max_ns = @max(node_a.max_ns, node_b.max_ns);
+
+    try std.testing.expect(merged.isSelfConsistent());
+    try std.testing.expectEqual(@as(u64, 2000), merged.count);
+
+    const p50 = merged.percentile(50.0);
+    const p90 = merged.percentile(90.0);
+    const p99 = merged.percentile(99.0);
+    // 核心回归：分位绝不能坍缩到 max
+    try std.testing.expect(p50 < merged.max_ns);
+    try std.testing.expect(p50 <= p90);
+    try std.testing.expect(p90 <= p99);
+    try std.testing.expect(p50 < 12_000_000); // 中位数落在第一簇
+}
+
+test "intervalFrom subtracts cumulative buckets" {
+    var prev = LatencyHistogram{};
+    prev.record(500_000); // 0.5ms
+    prev.record(600_000);
+
+    var cur = LatencyHistogram{};
+    cur.merge(&prev);
+    cur.record(2_000_000); // 2ms
+    cur.record(3_000_000);
+
+    const itv = LatencyHistogram.intervalFrom(&cur, &prev);
+    try std.testing.expectEqual(@as(u64, 2), itv.count);
+    try std.testing.expectEqual(cur.count, prev.count + itv.count);
+    try std.testing.expect(itv.percentile(50.0) >= 2_000_000);
+    try std.testing.expect(itv.percentile(99.0) >= 2_000_000);
+}
+
+test "intervalFrom is empty when nothing new completed" {
+    var cur = LatencyHistogram{};
+    cur.record(1_000_000);
+    const itv = LatencyHistogram.intervalFrom(&cur, &cur);
+    try std.testing.expectEqual(@as(u64, 0), itv.count);
+}
+
+test "HistogramSnapshot publishes and reads consistent copies" {
+    var snap = HistogramSnapshot{};
+    var hist = LatencyHistogram{};
+    var out = LatencyHistogram{};
+
+    // 未发布前读者必须拿不到数据
+    try std.testing.expect(!snap.read(&out));
+
+    hist.record(1_000_000);
+    snap.publish(&hist);
+    try std.testing.expect(snap.read(&out));
+    try std.testing.expectEqual(@as(u64, 1), out.count);
+
+    hist.record(5_000_000);
+    snap.publish(&hist);
+    try std.testing.expect(snap.read(&out));
+    try std.testing.expectEqual(@as(u64, 2), out.count);
+    try std.testing.expectEqual(hist.bucketTotal(), out.bucketTotal());
 }

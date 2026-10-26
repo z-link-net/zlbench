@@ -19,6 +19,9 @@ pub const AdaptiveSample = struct {
     error_rate_pct: f64,
     is_knee_point: bool = false,
     circuit_broken: bool = false,
+    /// 该档的守恒/窗口校验是否通过（agg.valid）。
+    /// 不通过时该档的 QPS/分位都不可信，禁止参与峰值与拐点判定。
+    valid: bool = true,
 };
 
 pub const AdaptiveResult = struct {
@@ -33,6 +36,8 @@ pub const AdaptiveResult = struct {
     recommended_safe_concurrency: usize,
     circuit_broken: bool,
     cliff_concurrency: usize,
+    /// 是否因为 max_steps 上限而提前收敛（结果区间可能未覆盖真实拐点）
+    step_limit_hit: bool = false,
     samples: []const AdaptiveSample,
 };
 
@@ -44,6 +49,7 @@ pub fn runAdaptive(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli
     const backoff_ratio = base_cli_cfg.adaptive_backoff_ratio orelse zl_cfg.adaptive.backoff_ratio;
     const cooldown_s = base_cli_cfg.cooldown_s orelse zl_cfg.adaptive.cooldown_s;
     const circuit_breaker_error_rate = zl_cfg.adaptive.circuit_breaker_error_rate;
+    const max_steps = @max(1, zl_cfg.adaptive.max_steps);
 
     if (!base_cli_cfg.json_output) {
         std.debug.print("===================================================================\n", .{});
@@ -76,7 +82,7 @@ pub fn runAdaptive(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli
     var prev_qps: f64 = 0.0;
     var prev_p99: f64 = 0.0;
 
-    while (curr_conns <= max_concurrency and step_idx < 15) : (step_idx += 1) {
+    while (curr_conns <= max_concurrency and step_idx < max_steps) : (step_idx += 1) {
         if (!base_cli_cfg.json_output) {
             std.debug.print(">>> [Step {d}] Probing Concurrency {d} ... <<<\n", .{ step_idx + 1, curr_conns });
         }
@@ -93,7 +99,10 @@ pub fn runAdaptive(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli
         const p50_ms = if (agg.requests_completed > 0) @as(f64, @floatFromInt(agg.latency.percentile(50.0))) / 1_000_000.0 else 0.0;
         const p90_ms = if (agg.requests_completed > 0) @as(f64, @floatFromInt(agg.latency.percentile(90.0))) / 1_000_000.0 else 0.0;
         const p99_ms = if (agg.requests_completed > 0) @as(f64, @floatFromInt(agg.latency.percentile(99.0))) / 1_000_000.0 else 0.0;
-        const error_count = agg.requests_failed + agg.errors_connect + agg.errors_timeout;
+        // 失败口径必须覆盖全部类别：requests_failed 只是"请求已发出但失败"，
+        // 建连失败 / 超时 / 读写错误同样会让这一档的 QPS 不可信。
+        const error_count = agg.requests_failed + agg.errors_connect + agg.errors_timeout + agg.errors_read_write;
+        const step_failed = error_count > 0 or !agg.valid;
         const total_reqs = agg.requests_completed + error_count;
         const error_rate = if (total_reqs > 0)
             (@as(f64, @floatFromInt(error_count)) * 100.0) / @as(f64, @floatFromInt(total_reqs))
@@ -109,16 +118,17 @@ pub fn runAdaptive(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli
             .p99_ms = p99_ms,
             .errors = error_count,
             .error_rate_pct = error_rate,
+            .valid = agg.valid,
         };
 
-        if (agg.qps > peak_qps and error_count == 0) {
+        if (agg.qps > peak_qps and error_count == 0 and agg.valid) {
             peak_qps = agg.qps;
             peak_concurrency = curr_conns;
         }
 
         if (!base_cli_cfg.json_output) {
-            std.debug.print("    Results: QPS={d:.1} req/s | P50={d:.2}ms | P99={d:.2}ms | Errors={d} ({d:.2}%)\n", .{
-                agg.qps, p50_ms, p99_ms, error_count, error_rate,
+            std.debug.print("    Results: QPS={d:.1} req/s | P50={d:.2}ms | P99={d:.2}ms | Errors={d} ({d:.2}%) | valid={s}\n", .{
+                agg.qps, p50_ms, p99_ms, error_count, error_rate, if (agg.valid) "yes" else "no",
             });
         }
 
@@ -143,7 +153,7 @@ pub fn runAdaptive(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli
         // B) QPS 增速显著放缓 (< 5%) 而 P99 增长显著 (> 25%)
         // C) 出现错误率 > 0
         if (knee_idx == null) {
-            if (p99_ms >= max_p99_ms or error_count > 0) {
+            if (p99_ms >= max_p99_ms or step_failed) {
                 // 拐点为上一步（或当前步如果是第一步）
                 if (samples_list.items.len > 0) {
                     knee_idx = samples_list.items.len - 1;
@@ -177,7 +187,7 @@ pub fn runAdaptive(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli
         // 3. 自适应步进策略 (AIMD Step Shaping)
         if (knee_idx != null) {
             // 已探测到拐点：进行一次退避验证
-            if (p99_ms >= max_p99_ms or error_count > 0) {
+            if (p99_ms >= max_p99_ms or step_failed) {
                 const backoff_conns = @as(usize, @intFromFloat(@as(f64, @floatFromInt(curr_conns)) * backoff_ratio));
                 if (backoff_conns < curr_conns) {
                     curr_conns = backoff_conns;
@@ -204,6 +214,11 @@ pub fn runAdaptive(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli
         if (cooldown_s > 0.0) {
             time.sleepNs(@as(u64, @intFromFloat(cooldown_s * 1_000_000_000.0)));
         }
+    }
+
+    const step_limit_hit = step_idx >= max_steps and curr_conns <= max_concurrency;
+    if (step_limit_hit and !base_cli_cfg.json_output) {
+        std.debug.print("  [STEP LIMIT] Search stopped after {d} steps (adaptive.max_steps); raise --max-steps for a wider sweep.\n", .{max_steps});
     }
 
     // 汇总最佳拐点
@@ -237,6 +252,7 @@ pub fn runAdaptive(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli
         .recommended_safe_concurrency = safe_conns,
         .circuit_broken = circuit_broken,
         .cliff_concurrency = cliff_concurrency,
+        .step_limit_hit = step_limit_hit,
         .samples = try samples_list.toOwnedSlice(allocator),
     };
 
@@ -249,6 +265,9 @@ pub fn runAdaptive(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli
         });
         std.debug.print("🛡️ Recommended Safe Capacity:    {d} conns (70%% production headroom)\n", .{result.recommended_safe_concurrency});
         std.debug.print("🚀 Peak Measured Throughput:     {d:.2} req/s @ {d} conns\n", .{ result.peak_qps, result.peak_concurrency });
+        if (result.step_limit_hit) {
+            std.debug.print("⚠️ Search Budget Exhausted:      {d} steps (knee may lie beyond the probed range)\n", .{result.total_steps});
+        }
         if (result.circuit_broken) {
             std.debug.print("💥 Circuit Breaker Cliff Edge:   Triggered at {d} conns\n", .{result.cliff_concurrency});
         } else {

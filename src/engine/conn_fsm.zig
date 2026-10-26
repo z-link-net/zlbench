@@ -79,14 +79,19 @@ pub fn noteHandshakeDone(self: anytype, m: ?*metrics.WorkerMetrics, now_ns: u64)
 // ─── 非阻塞 TCP 建链 ─────────────────────────────────────────────────────────
 
 /// 建立非阻塞 SOCK_STREAM 并设置压测通用选项；返回 -1 表示 socket() 失败。
-/// buf_size 由各协议给定（H1 1MB、H2 2MB），不在这里做统一裁决。
-pub fn openStreamSocket(self: anytype, buf_size: c_int) c_int {
+/// default_buf_size 由各协议给定（H1 512KB、H2 1MB）；连接对象上有 sock_buf_bytes
+/// 且非 0 时（--sock-buf 指定）覆盖协议默认值。
+pub fn openStreamSocket(self: anytype, default_buf_size: c_int) c_int {
     const sock = c.socket(self.target_addr.ss_family, c.SOCK_STREAM | c.SOCK_NONBLOCK, 0);
     if (sock < 0) return -1;
 
     const one: c_int = 1;
     _ = c.setsockopt(sock, c.IPPROTO_TCP, c.TCP_NODELAY, &one, @sizeOf(c_int));
     _ = c.setsockopt(sock, c.SOL_SOCKET, c.SO_REUSEADDR, &one, @sizeOf(c_int));
+    const buf_size: c_int = if (@hasField(@TypeOf(self.*), "sock_buf_bytes") and self.sock_buf_bytes > 0)
+        self.sock_buf_bytes
+    else
+        default_buf_size;
     _ = c.setsockopt(sock, c.SOL_SOCKET, c.SO_RCVBUF, &buf_size, @sizeOf(c_int));
     _ = c.setsockopt(sock, c.SOL_SOCKET, c.SO_SNDBUF, &buf_size, @sizeOf(c_int));
     // P3-14: TCP Fast Open——如果连接对象有 tcp_fast_open 字段且为 true，启用 TFO
@@ -110,6 +115,20 @@ pub fn openStreamSocket(self: anytype, buf_size: c_int) c_int {
     return sock;
 }
 
+/// 常驻兴趣掩码：读+写+错误，EPOLLET。建链时一次挂上，之后请求/响应切换不再
+/// epoll_ctl（每请求省 2 次系统调用）。ET 语义的前提是各协议 drive 循环读/写都
+/// 处理到 EAGAIN 才返回——这一点本来就满足，否则旧的 MOD 重挂也会重复唤醒空转。
+pub const resident_events: u32 = c.EPOLLIN | c.EPOLLOUT | c.EPOLLERR | c.EPOLLHUP | c.EPOLLET;
+
+/// 按常驻掩码挂载（op 取 EPOLL_CTL_ADD / EPOLL_CTL_MOD）
+pub fn armResident(self: anytype, epoll_fd: c_int, op: c_int) void {
+    var ev = c.epoll_event{
+        .events = resident_events,
+        .data = .{ .u64 = @as(u64, @intCast(self.id)) },
+    };
+    _ = c.epoll_ctl(epoll_fd, op, self.fd, &ev);
+}
+
 pub const ConnectResult = enum {
     /// connect() 立即成功（环回常见），可直接进入 TCP 就绪处理
     immediate,
@@ -121,16 +140,40 @@ pub const ConnectResult = enum {
 
 /// 发起非阻塞 connect。进入 in_progress 时 state 置 .connecting_tcp。
 pub fn startTcpConnect(self: anytype, epoll_fd: c_int) ConnectResult {
-    if (c.connect(self.fd, @ptrCast(&self.target_addr), self.target_addr_len) == 0) return .immediate;
+    if (c.connect(self.fd, @ptrCast(&self.target_addr), self.target_addr_len) == 0) {
+        // 立即成功（环回常见）：必须自己把 fd 挂进 epoll。旧实现直接返回、指望后续
+        // 的 EPOLL_CTL_MOD 补挂——但 MOD 对未注册 fd 返回 ENOENT，连接会永久静默挂住。
+        var ev_now = c.epoll_event{
+            .events = resident_events,
+            .data = .{ .u64 = @as(u64, @intCast(self.id)) },
+        };
+        if (c.epoll_ctl(epoll_fd, c.EPOLL_CTL_ADD, self.fd, &ev_now) < 0) return .failed;
+        return .immediate;
+    }
     if (std.c._errno().* != c.EINPROGRESS) return .failed;
 
     self.state = .connecting_tcp;
     var ev = c.epoll_event{
-        .events = c.EPOLLOUT | c.EPOLLERR | c.EPOLLHUP | c.EPOLLET,
+        .events = resident_events,
         .data = .{ .u64 = @as(u64, @intCast(self.id)) },
     };
     if (c.epoll_ctl(epoll_fd, c.EPOLL_CTL_ADD, self.fd, &ev) < 0) return .failed;
     return .in_progress;
+}
+
+// ─── 每连接接收缓冲 ─────────────────────────────────────────────────────────
+
+/// 接收缓冲初始容量与上限：8KB 起按需倍增，64KB 封顶（与既有 fail-closed 判据一致）。
+/// 内联 64KB 数组曾是 -c 2000 下 VmRSS 135MB 的主因（≈2000×68KB），而典型压测响应
+/// 只有几百字节；改成堆上倍增后单连接常驻降到 1/8，大响应仍能涨到原上限。
+pub const recv_buf_initial: usize = 8 * 1024;
+pub const recv_buf_cap: usize = 64 * 1024;
+
+/// 倍增缓冲并保留原内容；已到上限时原样返回，由调用方决定是否判为异常。
+pub fn growBuf(allocator: std.mem.Allocator, cur: []u8, cap: usize) ![]u8 {
+    if (cur.len >= cap) return cur;
+    const target = @min(cur.len * 2, cap);
+    return try allocator.realloc(cur, target);
 }
 
 // ─── TLS 客户端握手 ──────────────────────────────────────────────────────────
@@ -234,6 +277,22 @@ test "conn_fsm backoffExpired 与 isIdleTimeout 判据" {
     try std.testing.expect(!isIdleTimeout(&fresh, 10_000, 1_000));
     try std.testing.expect(!isIdleTimeout(&t, 700, 600));
     try std.testing.expect(isIdleTimeout(&t, 801, 600));
+}
+
+test "conn_fsm growBuf 倍增到上限后不再增长" {
+    var buf = try std.testing.allocator.alloc(u8, recv_buf_initial);
+    defer std.testing.allocator.free(buf);
+    @memset(buf, 'a');
+    buf = try growBuf(std.testing.allocator, buf, recv_buf_cap);
+    try std.testing.expectEqual(@as(usize, 16 * 1024), buf.len);
+    // 增长不得丢内容
+    try std.testing.expectEqual(@as(u8, 'a'), buf[0]);
+    try std.testing.expectEqual(@as(u8, 'a'), buf[recv_buf_initial - 1]);
+    while (buf.len < recv_buf_cap) buf = try growBuf(std.testing.allocator, buf, recv_buf_cap);
+    try std.testing.expectEqual(recv_buf_cap, buf.len);
+    // 到顶后原样返回同一块内存
+    const again = try growBuf(std.testing.allocator, buf, recv_buf_cap);
+    try std.testing.expectEqual(buf.ptr, again.ptr);
 }
 
 test "conn_fsm noteHandshakeDone 只记账一次且清零退避计数" {

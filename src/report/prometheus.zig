@@ -2,7 +2,41 @@ const std = @import("std");
 const report_mod = @import("report.zig");
 const metrics_mod = @import("../stats/metrics.zig");
 
+/// Prometheus 原生直方图的固定边界（毫秒标签 + 纳秒值）。
+/// summary 的 quantile 不能跨实例聚合，histogram_quantile() 才可以；
+/// 边界按实测分布选取：loopback 亚毫秒段密集，长尾留到 10s。
+const HIST_BUCKETS = [_]struct { label: []const u8, le_ns: u64 }{
+    .{ .label = "0.0005", .le_ns = 500_000 }, // 0.5ms
+    .{ .label = "0.001", .le_ns = 1_000_000 },
+    .{ .label = "0.002", .le_ns = 2_000_000 },
+    .{ .label = "0.005", .le_ns = 5_000_000 },
+    .{ .label = "0.01", .le_ns = 10_000_000 },
+    .{ .label = "0.025", .le_ns = 25_000_000 },
+    .{ .label = "0.05", .le_ns = 50_000_000 },
+    .{ .label = "0.1", .le_ns = 100_000_000 },
+    .{ .label = "0.25", .le_ns = 250_000_000 },
+    .{ .label = "0.5", .le_ns = 500_000_000 },
+    .{ .label = "1", .le_ns = 1_000_000_000 },
+    .{ .label = "2.5", .le_ns = 2_500_000_000 },
+    .{ .label = "5", .le_ns = 5_000_000_000 },
+    .{ .label = "10", .le_ns = 10_000_000_000 },
+};
+
+/// 累计计数：延迟 <= le_ns 的观测数。
+/// le 恰好落在桶边界时该桶全部 > le，必须排除（否则每个边界多算一个桶宽）。
+fn cumulativeAtOrBelow(lat: *const metrics_mod.LatencyHistogram, le_ns: u64) u64 {
+    if (le_ns == 0) return 0;
+    const idx = lat.bucketIndex(le_ns);
+    const last = if (idx > 0 and lat.bucketIndex(le_ns - 1) != idx) idx - 1 else idx;
+    var acc: u64 = 0;
+    for (0..last + 1) |i| acc += lat.buckets[i];
+    return acc;
+}
+
 pub fn writeRunPrometheus(writer: anytype, meta: report_mod.ReportMetadata, agg: *const metrics_mod.AggregatedMetrics) !void {
+    // P3-1: 先写身份指标——没有 git sha / 内核 / sysctl 的 QPS 数字无法跨时间比较
+    if (meta.environment) |env| try env.writePrometheus(writer);
+
     const min_s = if (agg.requests_completed > 0) @as(f64, @floatFromInt(agg.latency.min_ns)) / 1_000_000_000.0 else 0.0;
     const p50_s = if (agg.requests_completed > 0) @as(f64, @floatFromInt(agg.latency.percentile(50.0))) / 1_000_000_000.0 else 0.0;
     const p90_s = if (agg.requests_completed > 0) @as(f64, @floatFromInt(agg.latency.percentile(90.0))) / 1_000_000_000.0 else 0.0;
@@ -89,9 +123,33 @@ pub fn writeRunPrometheus(writer: anytype, meta: report_mod.ReportMetadata, agg:
         t, p, agg.latency.count,
         t, p, if (meta.sla_pass) @as(u8, 1) else @as(u8, 0),
     });
+
+    // 4. Native histogram: 让 histogram_quantile() 与跨实例聚合成为可能
+    try writer.print(
+        \\# HELP zlbench_latency_histogram_seconds Request latency histogram (cumulative le buckets) in seconds
+        \\# TYPE zlbench_latency_histogram_seconds histogram
+        \\
+    , .{});
+    for (HIST_BUCKETS) |b| {
+        try writer.print(
+            \\zlbench_latency_histogram_seconds_bucket{{target="{s}",proto="{s}",le="{s}"}} {d}
+            \\
+        , .{ t, p, b.label, cumulativeAtOrBelow(&agg.latency, b.le_ns) });
+    }
+    try writer.print(
+        \\zlbench_latency_histogram_seconds_bucket{{target="{s}",proto="{s}",le="+Inf"}} {d}
+        \\zlbench_latency_histogram_seconds_sum{{target="{s}",proto="{s}"}} {d:.6}
+        \\zlbench_latency_histogram_seconds_count{{target="{s}",proto="{s}"}} {d}
+        \\
+    , .{
+        t, p, agg.latency.count,
+        t, p, sum_s,
+        t, p, agg.latency.count,
+    });
 }
 
 pub fn writeLadderPrometheus(writer: anytype, meta: report_mod.ReportMetadata, steps: []const report_mod.LadderStepData) !void {
+    if (meta.environment) |env| try env.writePrometheus(writer);
     try writer.print(
         \\# HELP zlbench_ladder_step_qps Stepped ladder throughput per concurrency gradient
         \\# TYPE zlbench_ladder_step_qps gauge
@@ -117,6 +175,30 @@ pub fn writeLadderPrometheus(writer: anytype, meta: report_mod.ReportMetadata, s
     }
 
     try writer.print(
+        \\# HELP zlbench_ladder_step_qps_stddev Stepped ladder throughput dispersion across repeats
+        \\# TYPE zlbench_ladder_step_qps_stddev gauge
+        \\
+    , .{});
+    for (steps) |s| {
+        try writer.print(
+            \\zlbench_ladder_step_qps_stddev{{target="{s}",proto="{s}",concurrency="{d}"}} {d:.2}
+            \\
+        , .{ meta.target_url, meta.proto, s.concurrency, s.qps_stddev });
+    }
+
+    try writer.print(
+        \\# HELP zlbench_ladder_step_p99_worst_seconds Worst single-run P99 latency per concurrency gradient
+        \\# TYPE zlbench_ladder_step_p99_worst_seconds gauge
+        \\
+    , .{});
+    for (steps) |s| {
+        try writer.print(
+            \\zlbench_ladder_step_p99_worst_seconds{{target="{s}",proto="{s}",concurrency="{d}"}} {d:.6}
+            \\
+        , .{ meta.target_url, meta.proto, s.concurrency, s.p99_worst_ms / 1000.0 });
+    }
+
+    try writer.print(
         \\# HELP zlbench_ladder_step_sla_pass Stepped ladder SLA pass per step (1=PASS, 0=FAIL)
         \\# TYPE zlbench_ladder_step_sla_pass gauge
         \\
@@ -127,6 +209,54 @@ pub fn writeLadderPrometheus(writer: anytype, meta: report_mod.ReportMetadata, s
             \\
         , .{ meta.target_url, meta.proto, s.concurrency, if (s.sla_pass) @as(u8, 1) else @as(u8, 0) });
     }
+
+    // b5d：均值 QPS / P99 的 95% 置信半宽，用于判读档位差异是否真实
+    try writer.print(
+        \\# HELP zlbench_ladder_step_qps_ci95 Half-width of the 95% CI of mean QPS (t distribution)
+        \\# TYPE zlbench_ladder_step_qps_ci95 gauge
+        \\
+    , .{});
+    for (steps) |s| {
+        try writer.print(
+            \\zlbench_ladder_step_qps_ci95{{target="{s}",proto="{s}",concurrency="{d}"}} {d:.2}
+            \\
+        , .{ meta.target_url, meta.proto, s.concurrency, s.qps_ci95 });
+    }
+
+    try writer.print(
+        \\# HELP zlbench_ladder_step_p99_ci95 Half-width of the 95% CI of per-run P99 (milliseconds)
+        \\# TYPE zlbench_ladder_step_p99_ci95 gauge
+        \\
+    , .{});
+    for (steps) |s| {
+        try writer.print(
+            \\zlbench_ladder_step_p99_ci95{{target="{s}",proto="{s}",concurrency="{d}"}} {d:.2}
+            \\
+        , .{ meta.target_url, meta.proto, s.concurrency, s.p99_ci95 });
+    }
+
+    // 相邻档位显著性：1=提升、0=平台（CI 重叠）、-1=退化；不可判定时不出样本
+    try writer.print(
+        \\# HELP zlbench_ladder_step_scaling_significant QPS change vs previous step at 95% CI (1=improved, 0=plateau, -1=regressed)
+        \\# TYPE zlbench_ladder_step_scaling_significant gauge
+        \\
+    , .{});
+    for (steps) |s| {
+        if (trendValue(s.trend)) |v| {
+            try writer.print(
+                \\zlbench_ladder_step_scaling_significant{{target="{s}",proto="{s}",concurrency="{d}",trend="{s}"}} {d}
+                \\
+            , .{ meta.target_url, meta.proto, s.concurrency, s.trend, v });
+        }
+    }
+}
+
+/// Trend 标签 → Prometheus 数值（无法判定时不输出样本，避免误读成 0="平台"）
+fn trendValue(trend: []const u8) ?i8 {
+    if (std.mem.eql(u8, trend, "improvement")) return 1;
+    if (std.mem.eql(u8, trend, "plateau")) return 0;
+    if (std.mem.eql(u8, trend, "regression")) return -1;
+    return null;
 }
 
 pub fn writeGrafanaDashboard(writer: anytype) !void {
@@ -210,4 +340,42 @@ pub fn writeGrafanaDashboard(writer: anytype) !void {
         \\
     ;
     try writer.writeAll(dashboard_json);
+}
+
+test "cumulativeAtOrBelow: 边界处不漏桶也不多算桶" {
+    var h = metrics_mod.LatencyHistogram{};
+    // 500us ×3（bucket 0）、1.5ms ×2、10ms ×1、20ms ×1
+    for (0..3) |_| h.record(500_000);
+    for (0..2) |_| h.record(1_500_000);
+    h.record(10_000_000);
+    h.record(20_000_000);
+
+    try std.testing.expectEqual(@as(u64, 5), cumulativeAtOrBelow(&h, 2_000_000));
+    // 10ms 恰好是桶边界：9.9~10ms 桶不含 10ms 观测，10ms 观测落在 [10ms,11ms)
+    try std.testing.expectEqual(@as(u64, 5), cumulativeAtOrBelow(&h, 10_000_000));
+    try std.testing.expectEqual(@as(u64, 6), cumulativeAtOrBelow(&h, 10_000_001));
+    try std.testing.expectEqual(h.count, cumulativeAtOrBelow(&h, 30_000_000_000));
+    try std.testing.expectEqual(@as(u64, 0), cumulativeAtOrBelow(&h, 0));
+}
+
+test "writeRunPrometheus: 直方图桶单调不减且以 +Inf 收口" {
+    var agg = metrics_mod.AggregatedMetrics{};
+    for (0..10) |_| agg.latency.record(300_000);
+    for (0..5) |_| agg.latency.record(4_000_000);
+    agg.requests_completed = 15;
+    const meta = report_mod.ReportMetadata{
+        .target_url = "http://127.0.0.1:8080/",
+        .proto = "h1",
+        .timestamp = "2026-01-01T00:00:00Z",
+    };
+    var bw = report_mod.BufferWriter{ .allocator = std.testing.allocator };
+    defer bw.deinit();
+    try writeRunPrometheus(&bw, meta, &agg);
+    const out = bw.list.items;
+    try std.testing.expect(std.mem.indexOf(u8, out, "zlbench_latency_histogram_seconds_bucket") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "le=\"+Inf\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "zlbench_latency_histogram_seconds_count") != null);
+    // 4ms 观测不计入 le=0.002
+    try std.testing.expect(std.mem.indexOf(u8, out, "le=\"0.002\"} 10") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "le=\"0.005\"} 15") != null);
 }

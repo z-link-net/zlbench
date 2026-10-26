@@ -5,6 +5,9 @@ pub const worker = @import("../engine/worker.zig");
 pub const time = @import("../stats/time.zig");
 pub const websocket = @import("../engine/websocket.zig");
 pub const grpc = @import("../engine/grpc.zig");
+pub const procsample = @import("../stats/procsample.zig");
+pub const timeseries = @import("../report/timeseries.zig");
+pub const saturation = @import("../stats/saturation.zig");
 
 /// WebSocket/gRPC 多线程 Worker 上下文
 /// 每个 Worker 线程运行一个独立的引擎实例，管理自己的连接子集和 epoll
@@ -29,8 +32,197 @@ const WsGrpcThreadCtx = struct {
     }
 };
 
+/// 单个采样窗口内的进度增量。
+/// 数据来源只有 Worker 的原子进度计数器，读取侧无锁、无竞争，
+/// 因此可以在压测进行中安全地取区间快照（不像直方图那样有单写者约束）。
+pub const ProgressSample = struct {
+    /// 相对测量起点的累计秒数
+    elapsed_s: f64,
+    /// 本窗口实际长度（秒），用于把增量折算成 QPS
+    interval_s: f64,
+    delta_requests: u64,
+    delta_errors: u64,
+    delta_bytes: u64,
+    total_requests: u64,
+    total_errors: u64,
+    /// 本区间内的延迟分位（来自 Worker 直方图快照差值）。
+    /// 0 表示本区间未采集到（无快照 / 第一个区间无基线 / ws-grpc 路径），
+    /// 调用方必须把它当作"不可用"，不能拿整轮分位冒充。
+    p50_ns: u64 = 0,
+    p99_ns: u64 = 0,
+    /// 发压机自身的资源占用（/proc 采样，0 = 不可用）
+    rss_kb: u64 = 0,
+    fds: u64 = 0,
+    cpu_pct: f64 = 0,
+    /// 内核计数累计值：软中断丢包 / TCP 重传（用于客户端饱和判定）
+    softnet_drops: u64 = 0,
+    retrans_segs: u64 = 0,
+};
+
+/// 区间采样回调。soak 用它把「每个区间重跑一次引擎」改成
+/// 「一次连续长跑 + 区间取样」，连接与 worker 全程常驻。
+pub const SampleHook = struct {
+    ctx: *anyopaque,
+    interval_s: f64,
+    on_sample: *const fn (ctx: *anyopaque, sample: ProgressSample) void,
+};
+
+/// 区间采样汇：一次 tick 同时完成三件事
+///   1) 写时序文件（CSV/JSONL）
+///   2) 喂客户端饱和监控（CPU/drop/重传/fd）
+///   3) 保留内存副本供 HTML 折线
+///
+/// 采样是旁路：写盘/判定失败都不影响压测本身。
+pub const SampleRecorder = struct {
+    allocator: std.mem.Allocator,
+    sink: ?*timeseries.Sink = null,
+    monitor: ?*saturation.Monitor = null,
+    /// 是否保留内存副本（HTML 折线需要；数万行也仅几 MB）
+    keep: bool = true,
+    rows: std.ArrayListUnmanaged(timeseries.Row) = .empty,
+
+    pub fn hook(self: *SampleRecorder, interval_s: f64) SampleHook {
+        return .{ .ctx = @ptrCast(self), .interval_s = interval_s, .on_sample = onSample };
+    }
+
+    pub fn deinit(self: *SampleRecorder) void {
+        self.rows.deinit(self.allocator);
+    }
+
+    fn onSample(ctx: *anyopaque, s: ProgressSample) void {
+        const self: *SampleRecorder = @ptrCast(@alignCast(ctx));
+        const row = timeseries.Row{
+            .t_s = s.elapsed_s,
+            .interval_s = s.interval_s,
+            .qps = if (s.interval_s > 0)
+                @as(f64, @floatFromInt(s.delta_requests)) / s.interval_s
+            else
+                0,
+            .requests = s.delta_requests,
+            .errors = s.delta_errors,
+            .bytes = s.delta_bytes,
+            .p50_ns = s.p50_ns,
+            .p99_ns = s.p99_ns,
+            .rss_kb = s.rss_kb,
+            .fds = s.fds,
+            .cpu_pct = s.cpu_pct,
+        };
+        if (self.sink) |sink| sink.emit(row);
+        if (self.monitor) |m| m.observe(.{
+            .interval_s = s.interval_s,
+            .delta_requests = s.delta_requests,
+            .cpu_pct = s.cpu_pct,
+            .rss_kb = s.rss_kb,
+            .fds = s.fds,
+            .softnet_drops = s.softnet_drops,
+            .retrans_segs = s.retrans_segs,
+        });
+        if (self.keep) self.rows.append(self.allocator, row) catch {};
+    }
+};
+
+/// 汇总所有 Worker 的最新快照，折算成本区间的 p50/p99。
+///
+/// 返回 {0,0} 表示本区间不可用：可能是第一个区间（还没有基线），
+/// 也可能是本区间内没有新的完成样本。两种情况都必须如实置 0。
+fn intervalPercentiles(
+    snapshots: []metrics.HistogramSnapshot,
+    prev: *metrics.LatencyHistogram,
+    have_prev: *bool,
+) [2]u64 {
+    if (snapshots.len == 0) return .{ 0, 0 };
+    var total = metrics.LatencyHistogram{};
+    var got = false;
+    for (snapshots) |*snap| {
+        var one = metrics.LatencyHistogram{};
+        if (!snap.read(&one)) continue;
+        total.merge(&one);
+        got = true;
+    }
+    if (!got) return .{ 0, 0 };
+    // 第一个区间没有上一个快照：用空直方图当基线，差值就是"从测量起点到现在"的分布
+    // ——这正好是第一个区间的真实分位，不能因为缺基线就把整段区间丢掉。
+    const interval = if (have_prev.*)
+        metrics.LatencyHistogram.intervalFrom(&total, prev)
+    else
+        total;
+    prev.* = total;
+    have_prev.* = true;
+    if (interval.count == 0) return .{ 0, 0 };
+    return .{ interval.percentile(50.0), interval.percentile(99.0) };
+}
+
+test "intervalPercentiles treats the first sample as a full interval" {
+    const allocator = std.testing.allocator;
+    const snapshots = try allocator.alloc(metrics.HistogramSnapshot, 1);
+    defer allocator.free(snapshots);
+    snapshots[0] = .{};
+
+    var hist = metrics.LatencyHistogram{};
+    hist.record(1_000_000); // 1ms
+    snapshots[0].publish(&hist);
+
+    var prev = metrics.LatencyHistogram{};
+    var have = false;
+    const first = intervalPercentiles(snapshots, &prev, &have);
+    try std.testing.expect(first[0] >= 1_000_000);
+    try std.testing.expect(first[1] >= 1_000_000);
+
+    // 区间内没有新的完成样本时必须返回 0，不能拿累积分位冒充
+    const second = intervalPercentiles(snapshots, &prev, &have);
+    try std.testing.expectEqual(@as(u64, 0), second[0]);
+    try std.testing.expectEqual(@as(u64, 0), second[1]);
+
+    hist.record(40_000_000); // 40ms
+    snapshots[0].publish(&hist);
+    const third = intervalPercentiles(snapshots, &prev, &have);
+    try std.testing.expect(third[0] >= 30_000_000);
+    try std.testing.expect(third[1] >= 30_000_000);
+}
+
 /// 执行单次发压工作池，收集 Worker 结果并聚合成 AggregatedMetrics
-pub fn runEngine(allocator: std.mem.Allocator, config: cli.Config, quiet: bool) !metrics.AggregatedMetrics {
+pub fn runEngine(allocator: std.mem.Allocator, config_in: cli.Config, quiet: bool) !metrics.AggregatedMetrics {
+    return runEngineWithHook(allocator, config_in, quiet, null);
+}
+
+/// 同 runEngine，但允许注入区间采样回调（仅本地多线程 HTTP/H1/H2/H3 路径生效）。
+pub fn runEngineWithHook(
+    allocator: std.mem.Allocator,
+    config_in: cli.Config,
+    quiet: bool,
+    hook: ?SampleHook,
+) !metrics.AggregatedMetrics {
+    var config = config_in;
+
+    // 未显式指定 --warmup 时自动预热 20% 时长（下限 1s、上限 10s）。
+    // 冷启动的 TCP 慢启动 / TLS-QUIC 握手 / 服务端缓存爬坡必须落在预热窗口内，
+    // 否则这些一次性成本会被算进延迟分位，短测（10s）可差 20% 以上。
+    // 数据面已按 `measured` 标记排除预热期样本，不会破坏计数守恒。
+    if (!config.warmup_explicit and config.duration_s >= 2.0) {
+        config.warmup_s = @min(@max(config.duration_s * 0.2, 1.0), 10.0);
+    }
+
+    // 集群启动栅栏（--start-at-ns，CLOCK_REALTIME）：编排侧逐个 ssh 拉起节点会
+    // 造成数秒的启动窗口错位，在 10s 级别的短测里直接导致吞吐量少算。
+    // 放在 worker 初始化之前，使各节点的建连与测量窗口都对齐。
+    if (config.start_at_ns > 0) {
+        const wait_begin = time.wallNs();
+        if (wait_begin > 0 and wait_begin < config.start_at_ns) {
+            var remaining = config.start_at_ns - wait_begin;
+            const max_wait_ns: u64 = 120_000_000_000; // 上限 2min：超出视为配置错误，避免卡死
+            if (remaining > max_wait_ns) remaining = max_wait_ns;
+            while (remaining > 0) {
+                time.sleepNs(@min(remaining, 50_000_000));
+                const now_wall = time.wallNs();
+                if (now_wall == 0 or now_wall >= config.start_at_ns) break;
+                remaining = config.start_at_ns - now_wall;
+            }
+        }
+        if (!quiet and !config.json_output) {
+            std.debug.print("Barrier: aligned start at wall-clock {d} ns\n", .{config.start_at_ns});
+        }
+    }
+
     if (config.proto == .ws or config.proto == .grpc) {
         return runWsGrpcMultiThreaded(allocator, config, quiet);
     }
@@ -57,6 +249,26 @@ pub fn runEngine(allocator: std.mem.Allocator, config: cli.Config, quiet: bool) 
         if (remainder > 0) remainder -= 1;
 
         workers[i] = try worker.Worker.init(allocator, i, assigned_conns, effective_config);
+    }
+
+    // P3-2: 只有存在采样回调时才分配直方图快照槽（3 槽 × 12KB × workers）。
+    // 没有回调的普通压测路径完全不受影响，`snapshot` 保持 null。
+    var snapshots: []metrics.HistogramSnapshot = &.{};
+    if (hook != null) {
+        snapshots = try allocator.alloc(metrics.HistogramSnapshot, effective_config.threads);
+        for (snapshots) |*s| s.* = .{};
+    }
+    defer if (snapshots.len > 0) allocator.free(snapshots);
+
+    if (snapshots.len > 0) {
+        // 发布频率取采样间隔的一半：保证每个采样窗口内至少有一次新快照，
+        // 又不至于让 12KB 拷贝变成数据面负担。
+        const hook_interval = @max(hook.?.interval_s, 0.4);
+        const publish_ns: u64 = @intFromFloat(@max(hook_interval * 0.5, 0.1) * 1_000_000_000.0);
+        for (workers, 0..) |w, i| {
+            w.snapshot = &snapshots[i];
+            w.snapshot_interval_ns = publish_ns;
+        }
     }
 
     const rate_epoch_ns = time.nanoTimestamp();
@@ -88,39 +300,60 @@ pub fn runEngine(allocator: std.mem.Allocator, config: cli.Config, quiet: bool) 
     measurement_end_ns.store(end_time, .release);
     measurement_active.store(true, .release);
 
-    var last_time = start_time;
-    var last_completed: u64 = 0;
-    var last_bytes: u64 = 0;
+    // 监控循环：一个 tick 同时服务三件事
+    //  1) 进度打印（≥1s 一次，避免长稳跑刷屏抢占 IO 线程 CPU）
+    //  2) 区间采样回调（soak 用，区间边界由 hook.interval_s 决定）
+    //  3) 结束判定
+    // tick 取 200ms：区间采样误差上界 200ms，对 5s~60s 的区间可忽略。
+    var last_print_ns = start_time;
+    var last_print_completed: u64 = 0;
+    var last_print_bytes: u64 = 0;
+
+    var sample_last_ns = start_time;
+    var sample_last_completed: u64 = 0;
+    var sample_last_errors: u64 = 0;
+    var sample_last_bytes: u64 = 0;
+    var snap_prev = metrics.LatencyHistogram{};
+    var have_snapshot = false;
+    var proc_sampler = procsample.Sampler.init();
+    const sample_interval_ns: u64 = if (hook) |h|
+        @intFromFloat(@max(h.interval_s, 0.2) * 1_000_000_000.0)
+    else
+        0;
 
     while (true) {
         const now = time.nanoTimestamp();
         if (now >= end_time) break;
 
-        const remaining_ns = end_time - now;
-        const sleep_step_ns = @min(1_000_000_000, remaining_ns);
-        time.sleepNs(sleep_step_ns);
+        time.sleepNs(@min(200_000_000, end_time - now));
 
         const current_time = time.nanoTimestamp();
-        if (!quiet and !config.json_output) {
-            var total_completed: u64 = 0;
-            var total_errors: u64 = 0;
-            var total_bytes: u64 = 0;
-            for (workers) |w| {
-                total_completed += w.progress_completed.load(.acquire);
-                total_errors += w.progress_errors.load(.acquire);
-                total_bytes += w.progress_bytes.load(.acquire);
-            }
+        var total_completed: u64 = 0;
+        var total_errors: u64 = 0;
+        var total_bytes: u64 = 0;
+        for (workers) |w| {
+            total_completed += w.progress_completed.load(.acquire);
+            total_errors += w.progress_errors.load(.acquire);
+            total_bytes += w.progress_bytes.load(.acquire);
+        }
 
+        if (!quiet and !config.json_output and current_time - last_print_ns >= 1_000_000_000) {
             const elapsed_s = @as(f64, @floatFromInt(current_time - start_time)) / 1_000_000_000.0;
-            const interval_s = @as(f64, @floatFromInt(current_time - last_time)) / 1_000_000_000.0;
-            const delta_reqs = if (total_completed >= last_completed) total_completed - last_completed else 0;
-            const delta_bytes = if (total_bytes >= last_bytes) total_bytes - last_bytes else 0;
-            const inst_qps = if (interval_s > 0) @as(f64, @floatFromInt(delta_reqs)) / interval_s else 0;
-            const mb_s = if (interval_s > 0) (@as(f64, @floatFromInt(delta_bytes)) / (1024.0 * 1024.0)) / interval_s else 0;
+            const interval_s = @as(f64, @floatFromInt(current_time - last_print_ns)) / 1_000_000_000.0;
+            const delta_reqs = total_completed -| last_print_completed;
+            const delta_bytes = total_bytes -| last_print_bytes;
+            const inst_qps = if (interval_s > 0)
+                @as(f64, @floatFromInt(delta_reqs)) / interval_s
+            else
+                0;
+            const mb_s = if (interval_s > 0)
+                (@as(f64, @floatFromInt(delta_bytes)) / (1024.0 * 1024.0)) / interval_s
+            else
+                0;
 
-            last_time = current_time;
-            last_completed = total_completed;
-            last_bytes = total_bytes;
+            last_print_ns = current_time;
+            last_print_completed = total_completed;
+            last_print_bytes = total_bytes;
 
             std.debug.print("  [{d:>5.1}s / {d:.1}s] QPS: {d:>8.1} | Rate: {d:>6.2} MB/s | Reqs: {d:>8} | Errs: {d}\n", .{
                 elapsed_s,
@@ -130,6 +363,71 @@ pub fn runEngine(allocator: std.mem.Allocator, config: cli.Config, quiet: bool) 
                 total_completed,
                 total_errors,
             });
+        }
+
+        if (hook) |h| {
+            if (sample_interval_ns > 0 and current_time - sample_last_ns >= sample_interval_ns) {
+                const interval_s = @as(f64, @floatFromInt(current_time - sample_last_ns)) / 1_000_000_000.0;
+                const pcts = intervalPercentiles(snapshots, &snap_prev, &have_snapshot);
+                const proc = proc_sampler.sample(interval_s);
+                h.on_sample(h.ctx, .{
+                    .elapsed_s = @as(f64, @floatFromInt(current_time - start_time)) / 1_000_000_000.0,
+                    .interval_s = interval_s,
+                    .delta_requests = total_completed -| sample_last_completed,
+                    .delta_errors = total_errors -| sample_last_errors,
+                    .delta_bytes = total_bytes -| sample_last_bytes,
+                    .total_requests = total_completed,
+                    .total_errors = total_errors,
+                    .p50_ns = pcts[0],
+                    .p99_ns = pcts[1],
+                    .rss_kb = proc.rss_kb,
+                    .fds = proc.fds,
+                    .cpu_pct = proc.cpu_pct,
+                    .softnet_drops = proc.softnet_drops,
+                    .retrans_segs = proc.retrans_segs,
+                });
+                sample_last_ns = current_time;
+                sample_last_completed = total_completed;
+                sample_last_errors = total_errors;
+                sample_last_bytes = total_bytes;
+            }
+        }
+    }
+
+    // 补发尾段：tick 粒度会让最后一个区间短于 interval_s（8s/2s 只会出 3 条），
+    // 不补发就系统性丢掉尾段负载。残段短于 200ms 时丢弃，避免刷出 QPS=0 的空样本。
+    if (hook) |h| {
+        if (sample_interval_ns > 0) {
+            const current_time = time.nanoTimestamp();
+            if (current_time > sample_last_ns and current_time - sample_last_ns >= 200_000_000) {
+                var tail_completed: u64 = 0;
+                var tail_errors: u64 = 0;
+                var tail_bytes: u64 = 0;
+                for (workers) |w| {
+                    tail_completed += w.progress_completed.load(.acquire);
+                    tail_errors += w.progress_errors.load(.acquire);
+                    tail_bytes += w.progress_bytes.load(.acquire);
+                }
+                const tail_interval_s = @as(f64, @floatFromInt(current_time - sample_last_ns)) / 1_000_000_000.0;
+                const tail_pcts = intervalPercentiles(snapshots, &snap_prev, &have_snapshot);
+                const tail_proc = proc_sampler.sample(tail_interval_s);
+                h.on_sample(h.ctx, .{
+                    .elapsed_s = @as(f64, @floatFromInt(current_time - start_time)) / 1_000_000_000.0,
+                    .interval_s = tail_interval_s,
+                    .delta_requests = tail_completed -| sample_last_completed,
+                    .delta_errors = tail_errors -| sample_last_errors,
+                    .delta_bytes = tail_bytes -| sample_last_bytes,
+                    .total_requests = tail_completed,
+                    .total_errors = tail_errors,
+                    .p50_ns = tail_pcts[0],
+                    .p99_ns = tail_pcts[1],
+                    .rss_kb = tail_proc.rss_kb,
+                    .fds = tail_proc.fds,
+                    .cpu_pct = tail_proc.cpu_pct,
+                    .softnet_drops = tail_proc.softnet_drops,
+                    .retrans_segs = tail_proc.retrans_segs,
+                });
+            }
         }
     }
 

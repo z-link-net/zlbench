@@ -42,13 +42,17 @@ pub const Http1Conn = struct {
     target_addr: c.sockaddr_storage,
     target_addr_len: c.socklen_t,
     bind_ip: ?[]const u8 = null,
+    /// 内核 socket 收发缓冲（0 = 协议默认）。由 worker 按 --sock-buf 注入。
+    sock_buf_bytes: c_int = 0,
     host: []const u8 = "",
     method_is_head: bool = false,
     request_buf: []u8 = &.{},
     request_len: usize = 0,
     request_sent: usize = 0,
 
-    recv_buf: [65536]u8 = undefined,
+    /// 响应接收缓冲：堆上按需增长（8KB 起 / 64KB 封顶）。曾内联 64KB 数组，
+    /// 每个连接常驻 64KB，是 -c 2000 下 VmRSS 135MB 的主因。
+    recv_buf: []u8 = &.{},
     recv_len: usize = 0,
     // 响应 body 流式分帧状态（支持 Content-Length / chunked / 任意大响应）
     body_mode: BodyMode = .headers,
@@ -124,6 +128,8 @@ pub const Http1Conn = struct {
             .pipeline = pipeline_capacity,
             .request_samples = samples,
         };
+        conn.recv_buf = try allocator.alloc(u8, conn_fsm.recv_buf_initial);
+        errdefer allocator.free(conn.recv_buf);
 
         var req_list: std.ArrayListUnmanaged(u8) = .empty;
         errdefer req_list.deinit(allocator);
@@ -178,6 +184,10 @@ pub const Http1Conn = struct {
             self.allocator.free(self.request_buf);
             self.request_buf = &.{};
         }
+        if (self.recv_buf.len > 0) {
+            self.allocator.free(self.recv_buf);
+            self.recv_buf = &.{};
+        }
     }
 
     pub fn startConnect(self: *Http1Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) anyerror!void {
@@ -190,8 +200,9 @@ pub const Http1Conn = struct {
         }
         self.cleanup(epoll_fd);
 
-        // 建链原语见 engine/conn_fsm.zig：非阻塞 socket + 通用选项 + 源地址绑定
-        const sock = conn_fsm.openStreamSocket(self, 1024 * 1024);
+        // 建链原语见 engine/conn_fsm.zig：非阻塞 socket + 通用选项 + 源地址绑定。
+        // 默认 512KB（原 1MB）：LAN/环回够用，-c 2000 时能少占一倍内核 socket 上限
+        const sock = conn_fsm.openStreamSocket(self, 512 * 1024);
         if (sock < 0) {
             m.recordConnectErrorAt(time.nanoTimestamp());
             self.scheduleReconnect(epoll_fd);
@@ -259,6 +270,8 @@ pub const Http1Conn = struct {
         switch (conn_fsm.stepTlsHandshake(self)) {
             .done => {
                 conn_fsm.noteHandshakeDone(self, m, time.nanoTimestamp());
+                // 握手期 armTlsInterest 只挂了单侧，这里恢复常驻读写兴趣
+                conn_fsm.armResident(self, epoll_fd, c.EPOLL_CTL_MOD);
                 session.resetForNewRequest(self, epoll_fd, m);
                 try self.driveLoop(epoll_fd, m);
                 return true;
@@ -290,11 +303,6 @@ pub const Http1Conn = struct {
                             }
                             if (self.in_flight > 0) {
                                 self.state = .reading_response;
-                                var ev = c.epoll_event{
-                                    .events = c.EPOLLIN | c.EPOLLOUT | c.EPOLLERR | c.EPOLLHUP | c.EPOLLET,
-                                    .data = .{ .u64 = @as(u64, @intCast(self.id)) },
-                                };
-                                _ = c.epoll_ctl(epoll_fd, c.EPOLL_CTL_MOD, self.fd, &ev);
                                 continue :drive;
                             }
                             return;
@@ -303,12 +311,8 @@ pub const Http1Conn = struct {
                         if (!finished) return;
                         session.commitPendingRequest(self, m);
                     }
+                    // 兴趣常驻（EPOLLIN|EPOLLOUT，ET）：切到读侧不再 epoll_ctl
                     self.state = .reading_response;
-                    var ev = c.epoll_event{
-                        .events = c.EPOLLIN | c.EPOLLERR | c.EPOLLHUP | c.EPOLLET,
-                        .data = .{ .u64 = @as(u64, @intCast(self.id)) },
-                    };
-                    _ = c.epoll_ctl(epoll_fd, c.EPOLL_CTL_MOD, self.fd, &ev);
                 },
                 .reading_response => {
                     const finished = try self.driveRead(epoll_fd, m);
@@ -332,11 +336,6 @@ pub const Http1Conn = struct {
                     if (self.in_flight < self.pipeline) {
                         self.state = .sending_request;
                         self.request_sent = 0;
-                        var ev = c.epoll_event{
-                            .events = c.EPOLLOUT | c.EPOLLIN | c.EPOLLERR | c.EPOLLHUP | c.EPOLLET,
-                            .data = .{ .u64 = @as(u64, @intCast(self.id)) },
-                        };
-                        _ = c.epoll_ctl(epoll_fd, c.EPOLL_CTL_MOD, self.fd, &ev);
                     } else if (self.recv_len > 0) {
                         // 缓冲区还有紧随其后的响应数据，继续就地解析
                         continue;
@@ -348,6 +347,8 @@ pub const Http1Conn = struct {
     }
 
     pub fn driveSend(self: *Http1Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) anyerror!bool {
+        // 同一次事件突发共用取时（窗口判据只需大致同一时刻），省掉每段写一次 clock_gettime
+        const now = time.nanoTimestamp();
         while (self.request_sent < self.request_len) {
             const to_send = self.request_len - self.request_sent;
             const ptr = self.request_buf[self.request_sent..].ptr;
@@ -357,14 +358,8 @@ pub const Http1Conn = struct {
                 const w = c.SSL_write(self.ssl, ptr, @intCast(to_send));
                 if (w <= 0) {
                     const err = c.SSL_get_error(self.ssl, w);
-                    if (err == c.SSL_ERROR_WANT_WRITE) {
-                        var ev = c.epoll_event{
-                            .events = c.EPOLLOUT | c.EPOLLERR | c.EPOLLHUP | c.EPOLLET,
-                            .data = .{ .u64 = @as(u64, @intCast(self.id)) },
-                        };
-                        _ = c.epoll_ctl(epoll_fd, c.EPOLL_CTL_MOD, self.fd, &ev);
-                        return false;
-                    }
+                    // EPOLLOUT 已常驻：WANT_WRITE 只需等下一个可写边沿
+                    if (err == c.SSL_ERROR_WANT_WRITE) return false;
                     if (session.hasMeasuredInflight(self)) m.recordReadWriteErrorAt(time.nanoTimestamp());
                     self.cleanup(epoll_fd);
                     try self.startConnect(epoll_fd, m);
@@ -375,14 +370,8 @@ pub const Http1Conn = struct {
                 const w = c.write(self.fd, ptr, to_send);
                 if (w < 0) {
                     const err = std.c._errno().*;
-                    if (err == c.EAGAIN or err == c.EWOULDBLOCK) {
-                        var ev = c.epoll_event{
-                            .events = c.EPOLLOUT | c.EPOLLERR | c.EPOLLHUP | c.EPOLLET,
-                            .data = .{ .u64 = @as(u64, @intCast(self.id)) },
-                        };
-                        _ = c.epoll_ctl(epoll_fd, c.EPOLL_CTL_MOD, self.fd, &ev);
-                        return false;
-                    }
+                    // EPOLLOUT 已常驻：EAGAIN 只需等下一个可写边沿
+                    if (err == c.EAGAIN or err == c.EWOULDBLOCK) return false;
                     m.recordReadWriteErrorAt(time.nanoTimestamp());
                     self.cleanup(epoll_fd);
                     try self.startConnect(epoll_fd, m);
@@ -392,23 +381,30 @@ pub const Http1Conn = struct {
             }
 
             self.request_sent += @intCast(bytes_written);
-            m.recordBytesSentAt(@intCast(bytes_written), time.nanoTimestamp());
+            m.recordBytesSentAt(@intCast(bytes_written), now);
         }
 
         return true;
     }
 
     pub fn driveRead(self: *Http1Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) anyerror!bool {
+        // 同一次事件突发共用取时；错误路径仍用实时时间戳（要精确落在失败时刻）
+        const now = time.nanoTimestamp();
         while (true) {
             // 先就地解析已缓冲数据（支持 Pipelining 残留与多次 read 合并）
             if (try response.checkResponseComplete(self, m)) return true;
 
             if (self.recv_len >= self.recv_buf.len) {
-                // 缓冲区满但仍未完成响应：响应头过大或 body 分帧异常
-                m.recordReadWriteErrorAt(time.nanoTimestamp());
-                self.cleanup(epoll_fd);
-                try self.startConnect(epoll_fd, m);
-                return false;
+                // 缓冲满：先按需倍增（8KB→…→64KB）；到顶仍未完成才判为
+                // 响应头过大或 body 分帧异常（与原 64KB 内联缓冲的判据等价）
+                if (self.recv_buf.len < conn_fsm.recv_buf_cap) {
+                    self.recv_buf = try conn_fsm.growBuf(self.allocator, self.recv_buf, conn_fsm.recv_buf_cap);
+                } else {
+                    m.recordReadWriteErrorAt(time.nanoTimestamp());
+                    self.cleanup(epoll_fd);
+                    try self.startConnect(epoll_fd, m);
+                    return false;
+                }
             }
             const space = self.recv_buf.len - self.recv_len;
             const ptr = self.recv_buf[self.recv_len..].ptr;
@@ -441,7 +437,7 @@ pub const Http1Conn = struct {
             }
 
             self.recv_len += @intCast(bytes_read);
-            m.recordBytesReceivedAt(@intCast(bytes_read), time.nanoTimestamp());
+            m.recordBytesReceivedAt(@intCast(bytes_read), now);
         }
     }
 
@@ -498,7 +494,8 @@ pub const Http1Conn = struct {
             }
         }
         if (self.fd >= 0) {
-            _ = c.epoll_ctl(epoll_fd, c.EPOLL_CTL_DEL, self.fd, null);
+            // epoll_fd < 0（deinit 路径）时不做 DEL：对 -1 发起 epoll_ctl 只会换回一次 EBADF
+            if (epoll_fd >= 0) _ = c.epoll_ctl(epoll_fd, c.EPOLL_CTL_DEL, self.fd, null);
             if (self.ssl) |s| {
                 _ = c.SSL_shutdown(s);
                 c.SSL_free(s);
