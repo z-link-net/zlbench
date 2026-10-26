@@ -415,6 +415,8 @@ const RemoteParams = struct {
     tcp_fast_open: bool,
     start_at_ns: u64,
     sock_buf_kb: u32,
+    prefer_ipv6: bool,
+    seed: u64,
 
     fn from(cfg: cli.Config, bind_ip: []const u8, conns: usize, threads: usize, start_at_ns: u64) RemoteParams {
         return .{
@@ -440,6 +442,8 @@ const RemoteParams = struct {
             .tcp_fast_open = cfg.tcp_fast_open,
             .start_at_ns = start_at_ns,
             .sock_buf_kb = cfg.sock_buf_kb,
+            .prefer_ipv6 = cfg.prefer_ipv6,
+            .seed = cfg.seed,
         };
     }
 };
@@ -541,6 +545,11 @@ fn buildRemoteCommand(allocator: std.mem.Allocator, p: RemoteParams, remote_bin:
         try argv.add("--start-at-ns");
         try argv.addFmt("{d}", .{p.start_at_ns});
     }
+    if (p.prefer_ipv6) try argv.add("--ipv6");
+    if (p.seed > 0) {
+        try argv.add("--seed");
+        try argv.addFmt("{d}", .{p.seed});
+    }
     try argv.add("--json");
     try argv.add(p.url);
 
@@ -612,6 +621,11 @@ fn buildAgentBody(allocator: std.mem.Allocator, p: RemoteParams) ![]u8 {
     if (p.sock_buf_kb > 0) {
         try appendJsonArg(&buf, allocator, &first, "--sock-buf");
         try appendJsonArg(&buf, allocator, &first, std.fmt.bufPrint(&tmp, "{d}", .{p.sock_buf_kb}) catch "0");
+    }
+    if (p.prefer_ipv6) try appendJsonArg(&buf, allocator, &first, "--ipv6");
+    if (p.seed > 0) {
+        try appendJsonArg(&buf, allocator, &first, "--seed");
+        try appendJsonArg(&buf, allocator, &first, std.fmt.bufPrint(&tmp, "{d}", .{p.seed}) catch "0");
     }
     try buf.appendSlice(allocator, "]}");
     return buf.toOwnedSlice(allocator);
@@ -1302,6 +1316,40 @@ test "buildRemoteCommand keeps flag/value pairing and quotes hostile args" {
     try std.testing.expect(std.mem.indexOf(u8, cmd, "'--start-at-ns' '1234' '--json' 'http://10.0.0.1:8080/'") != null);
     try std.testing.expect(std.mem.indexOf(u8, cmd, "'X-A:it'\\''s'") != null); // 单引号安全转义
     try std.testing.expect(std.mem.startsWith(u8, cmd, "timeout ")); // 外层硬超时兜底仍在
+}
+
+test "buildRemoteCommand + buildAgentBody forward prefer_ipv6 and explicit seed" {
+    const a = std.testing.allocator;
+    var p = std.mem.zeroes(RemoteParams);
+    p.url = "http://10.0.0.1/";
+    p.conns = 10;
+    p.threads = 2;
+    p.streams = 1;
+    p.duration_s = 5;
+    p.proto = "h1";
+    p.method = "GET";
+    p.headers = &.{};
+    p.prefer_ipv6 = true;
+    p.seed = 99;
+    const cmd = try buildRemoteCommand(a, p, "/usr/bin/zlbench");
+    defer a.free(cmd);
+    try std.testing.expect(std.mem.indexOf(u8, cmd, "'--ipv6'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cmd, "'--seed' '99' '--json'") != null);
+    const body = try buildAgentBody(a, p);
+    defer a.free(body);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"--ipv6\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"--seed\",\"99\"") != null);
+
+    // 未显式指定（默认）→ 两条路径都不注入，保持节点各自按墙钟取种子
+    p.prefer_ipv6 = false;
+    p.seed = 0;
+    const cmd2 = try buildRemoteCommand(a, p, "/usr/bin/zlbench");
+    defer a.free(cmd2);
+    try std.testing.expect(std.mem.indexOf(u8, cmd2, "--ipv6") == null);
+    try std.testing.expect(std.mem.indexOf(u8, cmd2, "--seed") == null);
+    const body2 = try buildAgentBody(a, p);
+    defer a.free(body2);
+    try std.testing.expect(std.mem.indexOf(u8, body2, "--seed") == null);
 }
 
 test "parseSha256Hex normalizes case and rejects non-digest output" {

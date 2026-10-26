@@ -7,6 +7,32 @@ const std = @import("std");
 const time = @import("time.zig");
 const build_options = @import("build_options");
 
+/// Prometheus 文本格式标签值转义：反斜杠/双引号/换行必须转义，否则破坏 exposition 解析。
+/// buf 不足返回 null（fail-closed，绝不写出非法标签）。
+fn promEsc(buf: []u8, v: []const u8) ?[]const u8 {
+    var i: usize = 0;
+    for (v) |ch| {
+        var piece: ?[]const u8 = null;
+        switch (ch) {
+            '\\' => piece = "\\\\",
+            '"' => piece = "\\\"",
+            '\n' => piece = "\\n",
+            '\r' => piece = "\\r",
+            else => {},
+        }
+        if (piece) |e| {
+            if (i + e.len > buf.len) return null;
+            @memcpy(buf[i..][0..e.len], e);
+            i += e.len;
+        } else {
+            if (i + 1 > buf.len) return null;
+            buf[i] = ch;
+            i += 1;
+        }
+    }
+    return buf[0..i];
+}
+
 /// 定长字符串容器：Environment 会被整体按值传递/移动，用切片会长悬垂，
 /// 因此统一用定长缓冲 + 长度（移动后仍是自包含的）。
 pub const Str = struct {
@@ -228,6 +254,14 @@ pub const Environment = struct {
     /// Prometheus info 指标：值恒为 1，全部信息放在 label 上（Grafana 里可直接做
     /// `zlbench_build_info` 的 join，定位"哪次升级后 P99 变差"）。
     pub fn writePrometheus(self: *const Environment, writer: anytype) !void {
+        var hb: [512]u8 = undefined;
+        var kb: [512]u8 = undefined;
+        var cb: [512]u8 = undefined;
+        var ib: [512]u8 = undefined;
+        const eh = promEsc(&hb, self.host.slice()) orelse return error.LabelTooLong;
+        const ek = promEsc(&kb, self.kernel.slice()) orelse return error.LabelTooLong;
+        const ec = promEsc(&cb, self.cpu_model.slice()) orelse return error.LabelTooLong;
+        const eip = promEsc(&ib, self.ip_local_port_range.slice()) orelse return error.LabelTooLong;
         try writer.print(
             \\# HELP zlbench_build_info Build and host identity of this run (value is always 1)
             \\# TYPE zlbench_build_info gauge
@@ -240,9 +274,9 @@ pub const Environment = struct {
         , .{
             self.version.slice(),
             self.git_sha.slice(),
-            self.host.slice(),
-            self.kernel.slice(),
-            self.cpu_model.slice(),
+            eh,
+            ek,
+            ec,
             self.run_id.slice(),
             self.run_id.slice(),
             self.cpu_count,
@@ -252,7 +286,7 @@ pub const Environment = struct {
             self.netdev_max_backlog,
             self.rmem_max_kb,
             self.wmem_max_kb,
-            self.ip_local_port_range.slice(),
+            eip,
         });
     }
 };

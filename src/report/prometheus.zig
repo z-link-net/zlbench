@@ -2,6 +2,32 @@ const std = @import("std");
 const report_mod = @import("report.zig");
 const metrics_mod = @import("../stats/metrics.zig");
 
+/// Prometheus 文本格式标签值转义：反斜杠/双引号/换行必须转义，否则破坏 exposition 解析。
+/// buf 不足返回错误（fail-closed，绝不写出非法标签）。
+fn promEsc(buf: []u8, s: []const u8) ![]const u8 {
+    var i: usize = 0;
+    for (s) |ch| {
+        var piece: ?[]const u8 = null;
+        switch (ch) {
+            '\\' => piece = "\\\\",
+            '"' => piece = "\\\"",
+            '\n' => piece = "\\n",
+            '\r' => piece = "\\r",
+            else => {},
+        }
+        if (piece) |e| {
+            if (i + e.len > buf.len) return error.LabelTooLong;
+            @memcpy(buf[i..][0..e.len], e);
+            i += e.len;
+        } else {
+            if (i + 1 > buf.len) return error.LabelTooLong;
+            buf[i] = ch;
+            i += 1;
+        }
+    }
+    return buf[0..i];
+}
+
 /// Prometheus 原生直方图的固定边界（毫秒标签 + 纳秒值）。
 /// summary 的 quantile 不能跨实例聚合，histogram_quantile() 才可以；
 /// 边界按实测分布选取：loopback 亚毫秒段密集，长尾留到 10s。
@@ -45,8 +71,10 @@ pub fn writeRunPrometheus(writer: anytype, meta: report_mod.ReportMetadata, agg:
     const max_s = if (agg.requests_completed > 0) @as(f64, @floatFromInt(agg.latency.max_ns)) / 1_000_000_000.0 else 0.0;
     const sum_s = @as(f64, @floatFromInt(agg.latency.sum_ns)) / 1_000_000_000.0;
 
-    const t = meta.target_url;
-    const p = meta.proto;
+    var tbuf: [8192]u8 = undefined;
+    var pbuf: [64]u8 = undefined;
+    const t = try promEsc(&tbuf, meta.target_url);
+    const p = try promEsc(&pbuf, meta.proto);
 
     // 1. Throughput & Concurrency
     try writer.print(
@@ -150,6 +178,10 @@ pub fn writeRunPrometheus(writer: anytype, meta: report_mod.ReportMetadata, agg:
 
 pub fn writeLadderPrometheus(writer: anytype, meta: report_mod.ReportMetadata, steps: []const report_mod.LadderStepData) !void {
     if (meta.environment) |env| try env.writePrometheus(writer);
+    var ltbuf: [8192]u8 = undefined;
+    var lpbuf: [64]u8 = undefined;
+    const lt = try promEsc(&ltbuf, meta.target_url);
+    const lp = try promEsc(&lpbuf, meta.proto);
     try writer.print(
         \\# HELP zlbench_ladder_step_qps Stepped ladder throughput per concurrency gradient
         \\# TYPE zlbench_ladder_step_qps gauge
@@ -159,7 +191,7 @@ pub fn writeLadderPrometheus(writer: anytype, meta: report_mod.ReportMetadata, s
         try writer.print(
             \\zlbench_ladder_step_qps{{target="{s}",proto="{s}",concurrency="{d}"}} {d:.2}
             \\
-        , .{ meta.target_url, meta.proto, s.concurrency, s.qps });
+        , .{ lt, lp, s.concurrency, s.qps });
     }
 
     try writer.print(
@@ -171,7 +203,7 @@ pub fn writeLadderPrometheus(writer: anytype, meta: report_mod.ReportMetadata, s
         try writer.print(
             \\zlbench_ladder_step_latency_p99_seconds{{target="{s}",proto="{s}",concurrency="{d}"}} {d:.6}
             \\
-        , .{ meta.target_url, meta.proto, s.concurrency, s.p99_ms / 1000.0 });
+        , .{ lt, lp, s.concurrency, s.p99_ms / 1000.0 });
     }
 
     try writer.print(
@@ -183,7 +215,7 @@ pub fn writeLadderPrometheus(writer: anytype, meta: report_mod.ReportMetadata, s
         try writer.print(
             \\zlbench_ladder_step_qps_stddev{{target="{s}",proto="{s}",concurrency="{d}"}} {d:.2}
             \\
-        , .{ meta.target_url, meta.proto, s.concurrency, s.qps_stddev });
+        , .{ lt, lp, s.concurrency, s.qps_stddev });
     }
 
     try writer.print(
@@ -195,7 +227,7 @@ pub fn writeLadderPrometheus(writer: anytype, meta: report_mod.ReportMetadata, s
         try writer.print(
             \\zlbench_ladder_step_p99_worst_seconds{{target="{s}",proto="{s}",concurrency="{d}"}} {d:.6}
             \\
-        , .{ meta.target_url, meta.proto, s.concurrency, s.p99_worst_ms / 1000.0 });
+        , .{ lt, lp, s.concurrency, s.p99_worst_ms / 1000.0 });
     }
 
     try writer.print(
@@ -207,7 +239,7 @@ pub fn writeLadderPrometheus(writer: anytype, meta: report_mod.ReportMetadata, s
         try writer.print(
             \\zlbench_ladder_step_sla_pass{{target="{s}",proto="{s}",concurrency="{d}"}} {d}
             \\
-        , .{ meta.target_url, meta.proto, s.concurrency, if (s.sla_pass) @as(u8, 1) else @as(u8, 0) });
+        , .{ lt, lp, s.concurrency, if (s.sla_pass) @as(u8, 1) else @as(u8, 0) });
     }
 
     // b5d：均值 QPS / P99 的 95% 置信半宽，用于判读档位差异是否真实
@@ -220,7 +252,7 @@ pub fn writeLadderPrometheus(writer: anytype, meta: report_mod.ReportMetadata, s
         try writer.print(
             \\zlbench_ladder_step_qps_ci95{{target="{s}",proto="{s}",concurrency="{d}"}} {d:.2}
             \\
-        , .{ meta.target_url, meta.proto, s.concurrency, s.qps_ci95 });
+        , .{ lt, lp, s.concurrency, s.qps_ci95 });
     }
 
     try writer.print(
@@ -232,7 +264,7 @@ pub fn writeLadderPrometheus(writer: anytype, meta: report_mod.ReportMetadata, s
         try writer.print(
             \\zlbench_ladder_step_p99_ci95{{target="{s}",proto="{s}",concurrency="{d}"}} {d:.2}
             \\
-        , .{ meta.target_url, meta.proto, s.concurrency, s.p99_ci95 });
+        , .{ lt, lp, s.concurrency, s.p99_ci95 });
     }
 
     // 相邻档位显著性：1=提升、0=平台（CI 重叠）、-1=退化；不可判定时不出样本
@@ -246,7 +278,7 @@ pub fn writeLadderPrometheus(writer: anytype, meta: report_mod.ReportMetadata, s
             try writer.print(
                 \\zlbench_ladder_step_scaling_significant{{target="{s}",proto="{s}",concurrency="{d}",trend="{s}"}} {d}
                 \\
-            , .{ meta.target_url, meta.proto, s.concurrency, s.trend, v });
+            , .{ lt, lp, s.concurrency, s.trend, v });
         }
     }
 }
@@ -378,4 +410,14 @@ test "writeRunPrometheus: 直方图桶单调不减且以 +Inf 收口" {
     // 4ms 观测不计入 le=0.002
     try std.testing.expect(std.mem.indexOf(u8, out, "le=\"0.002\"} 10") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "le=\"0.005\"} 15") != null);
+}
+
+test "promEsc escapes backslash/quote/newline and fails closed on overflow" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("plain", try promEsc(&buf, "plain"));
+    try std.testing.expectEqualStrings("a\\\\b", try promEsc(&buf, "a\\b")); // 单反斜杠 → 两个
+    try std.testing.expectEqualStrings("q\\\"r", try promEsc(&buf, "q\"r"));
+    try std.testing.expectEqualStrings("x\\ny", try promEsc(&buf, "x\ny"));
+    var tiny: [3]u8 = undefined;
+    try std.testing.expectError(error.LabelTooLong, promEsc(&tiny, "a\\b")); // 需 4 字节 > 3
 }

@@ -25,10 +25,16 @@ const WsGrpcThreadCtx = struct {
         // 覆盖 cfg.connections 为本线程分配的连接数
         var thread_cfg = self.cfg;
         thread_cfg.connections = self.assigned_conns;
+        // 引擎整体失败（TLS/结构性错误）时不能静默归零——打出根因，
+        // 否则 run 只会显示 "zero_requests_sent" 之类的笼统原因。
         if (self.cfg.proto == .ws) {
-            websocket.runWebSocketEngine(self.allocator, thread_cfg, &self.wm, &self.stop_flag) catch {};
+            websocket.runWebSocketEngine(self.allocator, thread_cfg, &self.wm, &self.stop_flag) catch |err| {
+                std.debug.print("[ws worker] engine aborted: {s}\n", .{@errorName(err)});
+            };
         } else if (self.cfg.proto == .grpc) {
-            grpc.runGrpcEngine(self.allocator, thread_cfg, &self.wm, &self.stop_flag) catch {};
+            grpc.runGrpcEngine(self.allocator, thread_cfg, &self.wm, &self.stop_flag) catch |err| {
+                std.debug.print("[grpc worker] engine aborted: {s}\n", .{@errorName(err)});
+            };
         }
     }
 };
@@ -81,12 +87,16 @@ pub const SampleRecorder = struct {
     /// 是否保留内存副本（HTML 折线需要；数万行也仅几 MB）
     keep: bool = true,
     rows: std.ArrayListUnmanaged(timeseries.Row) = .empty,
+    /// 内存不足被丢弃的时序行数（旁路采样，绝不影响压测本身）
+    dropped_rows: usize = 0,
 
     pub fn hook(self: *SampleRecorder, interval_s: f64) SampleHook {
         return .{ .ctx = @ptrCast(self), .interval_s = interval_s, .on_sample = onSample };
     }
 
     pub fn deinit(self: *SampleRecorder) void {
+        if (self.dropped_rows > 0)
+            std.debug.print("[sample-recorder] dropped {d} timeline row(s) due to OOM\n", .{self.dropped_rows});
         self.rows.deinit(self.allocator);
     }
 
@@ -118,7 +128,9 @@ pub const SampleRecorder = struct {
             .softnet_drops = s.softnet_drops,
             .retrans_segs = s.retrans_segs,
         });
-        if (self.keep) self.rows.append(self.allocator, row) catch {};
+        if (self.keep) self.rows.append(self.allocator, row) catch {
+            self.dropped_rows += 1;
+        };
     }
 };
 

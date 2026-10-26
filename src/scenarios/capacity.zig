@@ -250,6 +250,7 @@ pub fn runLocalCapacity(
     bind_ip_opt: ?[]const u8,
     mode: u8, // 'A', 'B', 'C'
     is_tls: bool,
+    verify_tls: bool,
 ) !CapacityResult {
     if (concurrency == 0) return error.InvalidConcurrency;
 
@@ -273,7 +274,17 @@ pub fn runLocalCapacity(
     if (is_tls) {
         ssl_ctx = ssl_c.SSL_CTX_new(ssl_c.TLS_client_method());
         if (ssl_ctx == null) return error.SslInitFailed;
-        ssl_c.SSL_CTX_set_verify(ssl_ctx.?, ssl_c.SSL_VERIFY_NONE, null);
+        // --verify-tls 时做链校验 + 系统根证书 + 主机名匹配，与其它引擎口径一致；
+        // 否则默认不校验（压测常针对自签名测试端点）。
+        if (verify_tls) {
+            _ = ssl_c.SSL_CTX_set_verify(ssl_ctx.?, ssl_c.SSL_VERIFY_PEER, null);
+            _ = ssl_c.SSL_CTX_set_default_verify_paths(ssl_ctx.?);
+            if (ssl_c.SSL_CTX_get0_param(ssl_ctx.?)) |param| {
+                _ = ssl_c.X509_VERIFY_PARAM_set1_host(param, target_url.host.ptr, target_url.host.len);
+            }
+        } else {
+            ssl_c.SSL_CTX_set_verify(ssl_ctx.?, ssl_c.SSL_VERIFY_NONE, null);
+        }
     }
     defer {
         if (ssl_ctx) |ctx| ssl_c.SSL_CTX_free(ctx);

@@ -200,6 +200,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                         config.bind_ip,
                         m,
                         config.url.is_tls,
+                        config.verify_tls,
                     );
                     try results_list.append(allocator, r);
                 }

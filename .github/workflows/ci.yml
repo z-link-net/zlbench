@@ -96,6 +96,13 @@ jobs:
         working-directory: zlbench
         run: bash scripts/test_controlplane_security.sh ./zig-out/bin/zlbench
 
+      # 导出器解析门禁：证明 --csv/--junit/--prom 产出的字节能被真实解析器
+      # （Python csv / xml.etree / exposition 正则）吃下——自由文本字段未转义会直接让
+      # Jenkins/GitLab/Prometheus 下游解析失败，这类回归必须被机器抓出来。
+      - name: Exporter parse gate (CSV/JUnit/Prometheus real-parser round-trip)
+        working-directory: zlbench
+        run: bash scripts/test_exporters.sh ./zig-out/bin/zlbench
+
       - name: H2 integration gate (nginx TLS + ALPN h2)
         working-directory: zlbench
         run: bash scripts/test_integration.sh
