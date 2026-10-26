@@ -50,7 +50,7 @@ pub fn clientInitialCallback(conn: ?*c.ngtcp2_conn, user_data: ?*anyopaque) call
     const tp_len = c.ngtcp2_conn_encode_local_transport_params(conn.?, tp_buf[0..].ptr, tp_buf.len);
     if (tp_len < 0) return c.NGTCP2_ERR_CALLBACK_FAILURE;
 
-    self.tls = quic_tls.QuicClientTls.init();
+    self.tls = quic_tls.QuicClientTls.init() catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
     var ch_buf: [4096]u8 = undefined;
     const ch_len = self.tls.buildClientHello(&ch_buf, self.host, tp_buf[0..@intCast(tp_len)]) catch return c.NGTCP2_ERR_CALLBACK_FAILURE;
 

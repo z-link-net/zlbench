@@ -43,13 +43,13 @@ pub const QuicClientTls = struct {
     client_finished_buf: [36]u8 = undefined,
     server_transport_params: ?[]const u8 = null,
 
-    pub fn init() QuicClientTls {
+    pub fn init() !QuicClientTls {
         var self = QuicClientTls{
             .transcript = Sha256.init(.{}),
         };
         var seed: [32]u8 = undefined;
         fillRandom(&seed);
-        const pair = X25519.KeyPair.generateDeterministic(seed) catch unreachable;
+        const pair = X25519.KeyPair.generateDeterministic(seed) catch return error.TlsKeyGenFailed;
         self.priv_key = pair.secret_key;
         self.pub_key = pair.public_key;
 
@@ -386,7 +386,7 @@ pub const QuicClientTls = struct {
 };
 
 test "QuicClientTls key generation and ClientHello" {
-    var tls_client = QuicClientTls.init();
+    var tls_client = try QuicClientTls.init();
     var buf: [4096]u8 = undefined;
     const len = try tls_client.buildClientHello(&buf, "192.168.2.148", &.{ 0x04, 0x04, 0x80, 0x10, 0x00, 0x00 });
     try std.testing.expect(len > 100);

@@ -179,7 +179,7 @@ fn escapeJsonString(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
             '\t' => try out.appendSlice(allocator, "\\t"),
             0...8, 11...12, 14...31 => {
                 var hex_buf: [8]u8 = undefined;
-                const hex = std.fmt.bufPrint(&hex_buf, "\\u{x:0>4}", .{ch}) catch unreachable;
+                const hex = std.fmt.bufPrint(&hex_buf, "\\u{x:0>4}", .{ch}) catch "\\u0000";
                 try out.appendSlice(allocator, hex);
             },
             else => try out.append(allocator, ch),
