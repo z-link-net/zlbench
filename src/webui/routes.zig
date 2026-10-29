@@ -226,8 +226,7 @@ pub fn handleWsRealtime(allocator: std.mem.Allocator, fd: c_int, req: []const u8
             var active_errors: u64 = 0;
             var active_elapsed: f64 = 0.0;
 
-            if (jobs.global_ui_state.job_count > 0) {
-                const last_job = &jobs.global_ui_state.jobs[jobs.global_ui_state.job_count - 1];
+            if (jobs.global_ui_state.latestJob()) |last_job| {
                 active_qps = last_job.qps;
                 active_p99 = last_job.p99_ms;
                 active_conns = last_job.concurrency;
@@ -292,8 +291,7 @@ pub fn sendStatusJson(allocator: std.mem.Allocator, fd: c_int) !void {
         var active_dur: f64 = 0.0;
         var active_elapsed: f64 = 0.0;
 
-        if (jobs.global_ui_state.job_count > 0) {
-            const last_job = &jobs.global_ui_state.jobs[jobs.global_ui_state.job_count - 1];
+        if (jobs.global_ui_state.latestJob()) |last_job| {
             active_qps = last_job.qps;
             active_p50 = last_job.p50_ms;
             active_p99 = last_job.p99_ms;
@@ -340,65 +338,72 @@ pub fn sendStatusJson(allocator: std.mem.Allocator, fd: c_int) !void {
 
 pub fn sendJobListJson(allocator: std.mem.Allocator, fd: c_int) !void {
     // 动态缓冲：单条含最长 256B 的 target_url，MAX_JOBS=32 时总长可超 16KB；
-    // 原先 8KB 定长缓冲写满后整条响应丢失（error.NoSpaceLeft），故按实际长度扩容。
     var list: std.ArrayListUnmanaged(u8) = .empty;
     defer list.deinit(allocator);
 
-    // 锁内把共享 job 数据序列化（纯 CPU，无阻塞 I/O）；解锁后再发送响应。
+    // 锁内仅拷贝紧凑的 BenchmarkJob 快照，大幅降低全局 UI 状态锁的持有时间
+    var jobs_snapshot: [jobs.MAX_JOBS]jobs.BenchmarkJob = undefined;
+    var count: usize = 0;
+    var start_slot: usize = 0;
     {
         jobs.global_ui_state.lock.lock();
         defer jobs.global_ui_state.lock.unlock();
 
-        try list.appendSlice(allocator, "[\n");
-
-        const count = jobs.global_ui_state.job_count;
-        for (0..count) |i| {
-            const j = &jobs.global_ui_state.jobs[i];
-            // P1-5: 转义用户输入字段防 JSON 注入
-            const escaped_id = try escapeJsonString(allocator, j.id());
-            defer allocator.free(escaped_id);
-            const escaped_project = try escapeJsonString(allocator, j.project());
-            defer allocator.free(escaped_project);
-            const escaped_url = try escapeJsonString(allocator, j.targetUrl());
-            defer allocator.free(escaped_url);
-            const escaped_scenario = try escapeJsonString(allocator, j.scenario());
-            defer allocator.free(escaped_scenario);
-            const item_str = try std.fmt.allocPrint(allocator,
-                \\  {{
-                \\    "job_id": "{s}",
-                \\    "project": "{s}",
-                \\    "target_url": "{s}",
-                \\    "scenario": "{s}",
-                \\    "concurrency": {d},
-                \\    "duration_s": {d:.1},
-                \\    "status": "{s}",
-                \\    "sla_pass": {any},
-                \\    "qps": {d:.1},
-                \\    "p50_ms": {d:.2},
-                \\    "p99_ms": {d:.2},
-                \\    "errors": {d}
-                \\  }}{s}
-                \\
-            , .{
-                escaped_id,
-                escaped_project,
-                escaped_url,
-                escaped_scenario,
-                j.concurrency,
-                j.duration_s,
-                j.status.asString(),
-                j.sla_pass,
-                j.qps,
-                j.p50_ms,
-                j.p99_ms,
-                j.errors,
-                if (i + 1 < count) "," else "",
-            });
-            defer allocator.free(item_str);
-            try list.appendSlice(allocator, item_str);
+        count = jobs.global_ui_state.job_count;
+        if (count > 0) {
+            @memcpy(jobs_snapshot[0..count], jobs.global_ui_state.jobs[0..count]);
+            start_slot = if (count == jobs.MAX_JOBS) jobs.global_ui_state.next_slot else 0;
         }
-        try list.appendSlice(allocator, "]\n");
     }
+
+    try list.appendSlice(allocator, "[\n");
+    for (0..count) |i| {
+        const slot_idx = (start_slot + i) % jobs.MAX_JOBS;
+        const j = &jobs_snapshot[slot_idx];
+        // P1-5: 转义用户输入字段防 JSON 注入
+        const escaped_id = try escapeJsonString(allocator, j.id());
+        defer allocator.free(escaped_id);
+        const escaped_project = try escapeJsonString(allocator, j.project());
+        defer allocator.free(escaped_project);
+        const escaped_url = try escapeJsonString(allocator, j.targetUrl());
+        defer allocator.free(escaped_url);
+        const escaped_scenario = try escapeJsonString(allocator, j.scenario());
+        defer allocator.free(escaped_scenario);
+        const item_str = try std.fmt.allocPrint(allocator,
+            \\  {{
+            \\    "job_id": "{s}",
+            \\    "project": "{s}",
+            \\    "target_url": "{s}",
+            \\    "scenario": "{s}",
+            \\    "concurrency": {d},
+            \\    "duration_s": {d:.1},
+            \\    "status": "{s}",
+            \\    "sla_pass": {any},
+            \\    "qps": {d:.1},
+            \\    "p50_ms": {d:.2},
+            \\    "p99_ms": {d:.2},
+            \\    "errors": {d}
+            \\  }}{s}
+            \\
+        , .{
+            escaped_id,
+            escaped_project,
+            escaped_url,
+            escaped_scenario,
+            j.concurrency,
+            j.duration_s,
+            j.status.asString(),
+            j.sla_pass,
+            j.qps,
+            j.p50_ms,
+            j.p99_ms,
+            j.errors,
+            if (i + 1 < count) "," else "",
+        });
+        defer allocator.free(item_str);
+        try list.appendSlice(allocator, item_str);
+    }
+    try list.appendSlice(allocator, "]\n");
 
     try sendJsonResponse(fd, 200, list.items);
 }
@@ -623,11 +628,10 @@ pub fn serveBlockingBenchmark(allocator: std.mem.Allocator, fd: c_int, req: []co
 
     // 记录到全局历史队列
     jobs.global_ui_state.lock.lock();
-    const job_num = jobs.global_ui_state.next_id;
-    jobs.global_ui_state.next_id += 1;
-    const slot = jobs.global_ui_state.job_count % MAX_JOBS;
-    var j = &jobs.global_ui_state.jobs[slot];
-    if (jobs.global_ui_state.job_count < MAX_JOBS) jobs.global_ui_state.job_count += 1;
+    const allocated = jobs.global_ui_state.allocateJobSlot();
+    const job_num = allocated.job_num;
+    _ = allocated.slot;
+    var j = allocated.job;
 
     var id_buf: [32]u8 = undefined;
     const id_str = std.fmt.bufPrint(&id_buf, "job-{d}", .{job_num}) catch "job-0";
@@ -741,11 +745,10 @@ pub fn handleAsyncJobSubmit(allocator: std.mem.Allocator, fd: c_int, req: []cons
         return;
     }
 
-    const job_num = jobs.global_ui_state.next_id;
-    jobs.global_ui_state.next_id += 1;
-    const slot = jobs.global_ui_state.job_count % MAX_JOBS;
-    var j = &jobs.global_ui_state.jobs[slot];
-    if (jobs.global_ui_state.job_count < MAX_JOBS) jobs.global_ui_state.job_count += 1;
+    const allocated = jobs.global_ui_state.allocateJobSlot();
+    const job_num = allocated.job_num;
+    const slot = allocated.slot;
+    var j = allocated.job;
 
     var id_buf: [32]u8 = undefined;
     const id_str = std.fmt.bufPrint(&id_buf, "job-{d}", .{job_num}) catch "job-0";
@@ -843,8 +846,7 @@ pub fn sendExportResponse(allocator: std.mem.Allocator, fd: c_int, path: []const
     var maybe_agg: ?metrics_mod.AggregatedMetrics = null;
     var target_url: []const u8 = "http://192.168.2.148:8080/";
     var project_name: []const u8 = "ZLBench WebUI Live Report";
-    if (jobs.global_ui_state.job_count > 0) {
-        const last = &jobs.global_ui_state.jobs[jobs.global_ui_state.job_count - 1];
+    if (jobs.global_ui_state.latestJob()) |last| {
         maybe_agg = last.last_agg;
         target_url = last.targetUrl();
         project_name = last.project();

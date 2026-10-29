@@ -27,12 +27,13 @@ pub const DEFAULT_MAX_TABLE_CAPACITY: u32 = 4096;
 /// 动态表最大条目数（环形缓冲区上限）
 pub const MAX_ENTRIES: usize = 256;
 
-/// 动态表条目：name/value 引用 encoder stream 上分配的缓冲区
+/// 动态表条目：name/value 拥有独立生命周期（深拷贝或静态表引用）
 pub const DynEntry = struct {
     name: []const u8,
     value: []const u8,
     /// 该条目字节数（name + value + 32 字节开销，RFC 9204 §3.2.1）
     size: u32,
+    name_owned: bool = false,
 };
 
 /// QPACK 客户端动态表状态
@@ -69,32 +70,42 @@ pub const DynTable = struct {
                 const is_static = (b & 0x40) != 0;
                 const name_idx_int = try decodePrefixedInteger(data, pos, 6);
                 pos = name_idx_int.next;
+                var name_owned = false;
                 const name: []const u8 = if (is_static) blk: {
                     if (name_idx_int.value >= STATIC_TABLE_LEN) return error.InvalidQpackIndex;
                     break :blk qpack_decoder.STATIC_TABLE[name_idx_int.value].name;
                 } else blk: {
-                    // 动态名称引用
+                    // 动态名称引用：复制字符串，防止被引用条目驱逐释放后成为野指针
                     const dyn_idx = name_idx_int.value;
                     if (dyn_idx >= self.insert_count) return error.InvalidQpackIndex;
                     const entry = self.entries[dyn_idx % MAX_ENTRIES];
-                    break :blk entry.name;
+                    name_owned = true;
+                    break :blk try allocator.dupe(u8, entry.name);
                 };
+                errdefer if (name_owned and name.len > 0) allocator.free(name);
+
                 const val_str = try decodeString(data, pos, allocator);
                 pos = val_str.next;
-                try self.insert(name, val_str.bytes, allocator);
+                errdefer allocator.free(val_str.bytes);
+
+                try self.insert(name, name_owned, val_str.bytes, allocator);
             } else if ((b & 0xc0) == 0x40) {
                 // 01xxxxxx: Insert With Literal Name (RFC 9204 §4.3.1)
                 const name_str = try decodeString(data, pos + 1, allocator);
                 pos = name_str.next;
+                errdefer allocator.free(name_str.bytes);
+
                 const val_str = try decodeString(data, pos, allocator);
                 pos = val_str.next;
-                try self.insert(name_str.bytes, val_str.bytes, allocator);
+                errdefer allocator.free(val_str.bytes);
+
+                try self.insert(name_str.bytes, true, val_str.bytes, allocator);
             } else if ((b & 0xe0) == 0x20) {
                 // 001xxxxx: Set Dynamic Table Capacity (RFC 9204 §4.3.3)
                 const cap_int = try decodePrefixedInteger(data, pos, 5);
                 pos = cap_int.next;
                 self.max_capacity = @intCast(cap_int.value);
-                self.evict();
+                self.evict(allocator);
             } else if (b == 0x00) {
                 // 0x00: Duplicate (RFC 9204 §4.3.4) - 不常用，跳过
                 pos += 1;
@@ -105,46 +116,71 @@ pub const DynTable = struct {
         return pos;
     }
 
-    /// 插入新条目到动态表，必要时驱逐旧条目
-    fn insert(self: *DynTable, name: []const u8, value: []const u8, allocator: std.mem.Allocator) !void {
-        _ = allocator;
+    /// 插入新条目到动态表，必要时驱逐旧条目。接管 name（若 name_owned）与 value 的所有权
+    pub fn insert(self: *DynTable, name: []const u8, name_owned: bool, value: []const u8, allocator: std.mem.Allocator) !void {
         const size = entrySize(name, value);
         if (size > self.max_capacity) {
-            // 条目超过表容量，清空整个表（RFC 9204 §3.2.1）
-            self.clear();
+            // 条目超过表容量，清空整个表（RFC 9204 §3.2.1）并释放新条目
+            if (name_owned and name.len > 0) allocator.free(name);
+            if (value.len > 0) allocator.free(value);
+            self.clear(allocator);
             return;
         }
         // 驱逐旧条目直到有空间
         while (self.current_size + size > self.max_capacity and self.insert_count > 0) {
-            self.evictOldest();
+            self.evictOldest(allocator);
         }
         const idx = self.insert_count % MAX_ENTRIES;
-        self.entries[idx] = .{ .name = name, .value = value, .size = size };
+        const old = self.entries[idx];
+        if (old.name_owned and old.name.len > 0) allocator.free(old.name);
+        if (old.value.len > 0) allocator.free(old.value);
+
+        self.entries[idx] = .{ .name = name, .value = value, .size = size, .name_owned = name_owned };
         self.insert_count += 1;
         self.current_size += size;
     }
 
-    fn evictOldest(self: *DynTable) void {
+    /// 快捷插入辅助：深拷贝 name 和 value 并存入
+    pub fn insertDupe(self: *DynTable, name: []const u8, value: []const u8, allocator: std.mem.Allocator) !void {
+        const d_name = try allocator.dupe(u8, name);
+        errdefer allocator.free(d_name);
+        const d_val = try allocator.dupe(u8, value);
+        errdefer allocator.free(d_val);
+        try self.insert(d_name, true, d_val, allocator);
+    }
+
+    fn evictOldest(self: *DynTable, allocator: std.mem.Allocator) void {
         if (self.insert_count == 0) return;
         const oldest_idx = (self.insert_count - @as(u64, @intCast(self.tableLen()))) % MAX_ENTRIES;
         const entry = self.entries[oldest_idx];
         self.current_size -= entry.size;
-        self.entries[oldest_idx] = .{ .name = &.{}, .value = &.{}, .size = 0 };
+        if (entry.name_owned and entry.name.len > 0) allocator.free(entry.name);
+        if (entry.value.len > 0) allocator.free(entry.value);
+        self.entries[oldest_idx] = .{ .name = "", .value = "", .size = 0, .name_owned = false };
     }
 
     fn tableLen(self: *const DynTable) usize {
         return @min(self.insert_count, MAX_ENTRIES);
     }
 
-    fn evict(self: *DynTable) void {
+    fn evict(self: *DynTable, allocator: std.mem.Allocator) void {
         while (self.current_size > self.max_capacity and self.insert_count > 0) {
-            self.evictOldest();
+            self.evictOldest(allocator);
         }
     }
 
-    fn clear(self: *DynTable) void {
-        self.entries = [_]DynEntry{.{ .name = "", .value = "", .size = 0 }} ** MAX_ENTRIES;
+    pub fn clear(self: *DynTable, allocator: std.mem.Allocator) void {
+        for (&self.entries) |*entry| {
+            if (entry.name_owned and entry.name.len > 0) allocator.free(entry.name);
+            if (entry.value.len > 0) allocator.free(entry.value);
+            entry.* = .{ .name = "", .value = "", .size = 0, .name_owned = false };
+        }
         self.current_size = 0;
+        self.insert_count = 0;
+    }
+
+    pub fn deinit(self: *DynTable, allocator: std.mem.Allocator) void {
+        self.clear(allocator);
     }
 
     /// 查询动态表索引（0-based，相对于动态表起始）
@@ -229,14 +265,18 @@ fn decodeString(data: []const u8, start: usize, allocator: std.mem.Allocator) !D
     const is_huffman = (data[start] & 0x80) != 0;
     if (encoded.value > data.len - encoded.next) return error.TruncatedQpack;
     const raw = data[encoded.next .. encoded.next + encoded.value];
-    if (!is_huffman) return .{ .bytes = raw, .next = encoded.next + encoded.value };
+    if (!is_huffman) {
+        const duped = try allocator.dupe(u8, raw);
+        return .{ .bytes = duped, .next = encoded.next + encoded.value };
+    }
     const decoded = try qpack_huffman.decodeHuffmanAlloc(raw, allocator);
     return .{ .bytes = decoded, .next = encoded.next + encoded.value };
 }
 
 test "QPACK dynamic table insert and lookup" {
     var dt = DynTable{};
-    try dt.insert("content-type", "application/json", std.testing.allocator);
+    defer dt.deinit(std.testing.allocator);
+    try dt.insertDupe("content-type", "application/json", std.testing.allocator);
     try std.testing.expectEqual(@as(u64, 1), dt.insert_count);
     // 动态索引 0 对应最新插入
     const entry = dt.lookup(0).?;

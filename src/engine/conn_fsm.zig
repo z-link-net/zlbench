@@ -187,10 +187,11 @@ pub fn setupClientSsl(self: anytype, ctx: anytype, alpn: ?[]const u8) void {
     if (alpn) |a| _ = c.SSL_set_alpn_protos(self.ssl, a.ptr, @intCast(a.len));
     _ = c.SSL_set_connect_state(self.ssl);
     if (self.host.len > 0) {
-        const host_c = std.fmt.allocPrintSentinel(std.heap.c_allocator, "{s}", .{self.host}, 0) catch null;
-        if (host_c) |h| {
-            _ = c.SSL_set_tlsext_host_name(self.ssl, h.ptr);
-            std.heap.c_allocator.free(h);
+        var host_buf: [256]u8 = undefined;
+        if (self.host.len < host_buf.len) {
+            @memcpy(host_buf[0..self.host.len], self.host);
+            host_buf[self.host.len] = 0;
+            _ = c.SSL_set_tlsext_host_name(self.ssl, host_buf[0..self.host.len :0].ptr);
         }
     }
 }

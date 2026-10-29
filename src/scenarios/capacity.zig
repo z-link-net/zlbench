@@ -179,7 +179,12 @@ fn attachTls(conn: *ConnState, ssl_ctx: ?*ssl_c.SSL_CTX, host: []const u8) void 
         const ssl_obj = ssl_c.SSL_new(ctx);
         if (ssl_obj != null) {
             _ = ssl_c.SSL_set_fd(ssl_obj.?, conn.fd);
-            _ = ssl_c.SSL_set_tlsext_host_name(ssl_obj.?, host.ptr);
+            var host_buf: [256]u8 = undefined;
+            if (host.len > 0 and host.len < host_buf.len) {
+                @memcpy(host_buf[0..host.len], host);
+                host_buf[host.len] = 0;
+                _ = ssl_c.SSL_set_tlsext_host_name(ssl_obj.?, host_buf[0..host.len :0].ptr);
+            }
             conn.ssl = ssl_obj;
             conn.tls_handshake_done = false;
             return;

@@ -98,6 +98,24 @@ pub const WebUiState = struct {
     jobs: [MAX_JOBS]BenchmarkJob = [_]BenchmarkJob{.{}} ** MAX_JOBS,
     job_count: usize = 0,
     next_id: usize = 1001,
+    next_slot: usize = 0,
+
+    /// 在环形队列中分配下一个任务槽位
+    pub fn allocateJobSlot(self: *WebUiState) struct { job: *BenchmarkJob, job_num: usize, slot: usize } {
+        const job_num = self.next_id;
+        self.next_id += 1;
+        const slot = self.next_slot;
+        self.next_slot = (self.next_slot + 1) % MAX_JOBS;
+        if (self.job_count < MAX_JOBS) self.job_count += 1;
+        return .{ .job = &self.jobs[slot], .job_num = job_num, .slot = slot };
+    }
+
+    /// 获取环形队列中最新插入的任务
+    pub fn latestJob(self: *const WebUiState) ?*const BenchmarkJob {
+        if (self.job_count == 0) return null;
+        const slot = (self.next_slot + MAX_JOBS - 1) % MAX_JOBS;
+        return &self.jobs[slot];
+    }
 };
 
 pub var global_ui_state = WebUiState{};
@@ -240,7 +258,10 @@ pub fn restoreJobHistory(allocator: std.mem.Allocator) usize {
         if (job_store.seqOf(r.job_id)) |sq| max_seq = @max(max_seq, @as(usize, @intCast(sq)));
     }
     // id 续接：重启后新任务不能复用历史里出现过的 job_id
-    if (filled > 0) jobs.global_ui_state.next_id = max_seq + 1;
+    if (filled > 0) {
+        jobs.global_ui_state.next_id = max_seq + 1;
+        jobs.global_ui_state.next_slot = filled % MAX_JOBS;
+    }
     if (skipped > 0) std.debug.print("WARN: 任务历史有 {d} 条字段超长被跳过（未截断）\n", .{skipped});
     return filled;
 }
@@ -513,12 +534,15 @@ test "restoreJobHistory merges event lines per job and marks interrupted runs fa
 
     const old_count = jobs.global_ui_state.job_count;
     const old_next = jobs.global_ui_state.next_id;
+    const old_slot = jobs.global_ui_state.next_slot;
     defer {
         jobs.global_ui_state.job_count = old_count;
         jobs.global_ui_state.next_id = old_next;
+        jobs.global_ui_state.next_slot = old_slot;
         g_store_path_len = old_len;
     }
     jobs.global_ui_state.job_count = 0;
+    jobs.global_ui_state.next_slot = 0;
 
     const n = restoreJobHistory(std.testing.allocator);
     // 3 行事件 → 2 个任务；job-1500 显示终态而不是被中断时的 RUNNING
@@ -594,4 +618,22 @@ test "JobStatus.asString matches the API contract" {
     try std.testing.expectEqualStrings("RUNNING", JobStatus.RUNNING.asString());
     try std.testing.expectEqualStrings("COMPLETED", JobStatus.COMPLETED.asString());
     try std.testing.expectEqualStrings("FAILED", JobStatus.FAILED.asString());
+}
+
+test "WebUiState ring buffer wraps cleanly" {
+    var state = WebUiState{};
+    try std.testing.expect(state.latestJob() == null);
+
+    // 连续分配 35 个任务槽位（超过 MAX_JOBS=32）
+    for (0..35) |i| {
+        const alloc = state.allocateJobSlot();
+        alloc.job.concurrency = i + 1;
+        try std.testing.expectEqual(1001 + i, alloc.job_num);
+        try std.testing.expectEqual(i % MAX_JOBS, alloc.slot);
+        try std.testing.expectEqual(i + 1, state.latestJob().?.concurrency);
+    }
+
+    try std.testing.expectEqual(@as(usize, 32), state.job_count);
+    // 35 个任务后，latestJob 必须对应第 35 个（concurrency=35, slot=2）
+    try std.testing.expectEqual(@as(usize, 35), state.latestJob().?.concurrency);
 }

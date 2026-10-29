@@ -420,12 +420,10 @@ pub fn runGrpcEngine(
                 } else if (conn.phase == .ready) {
                     // P0-2: 批量排队——一次 EPOLLOUT 尽量排满所有空闲流槽位，减少 per-RPC send 系统调用
                     var queued_any = false;
-                    if (tryAcquireToken(conn, rate_per_conn)) {
-                        while (conn.send_len < conn.send_buf.len / 2) {
-                            if (!tryAcquireToken(conn, rate_per_conn)) break;
-                            if (!queueRpc(conn, &rf)) break;
-                            queued_any = true;
-                        }
+                    while (conn.send_len < conn.send_buf.len / 2) {
+                        if (!tryAcquireToken(conn, rate_per_conn)) break;
+                        if (!queueRpc(conn, &rf)) break;
+                        queued_any = true;
                     }
                     if (queued_any) {
                         conn.phase = .awaiting;
@@ -744,8 +742,11 @@ test "gRPC token bucket rate limiting" {
     // 有限速时，首次应该返回 true（积累了一定时间的令牌）
     conn.last_token_ns = 0;
     conn.token_accum = 0.0;
-    // rate=1000/s, 1ms 过去 → 1 个令牌
+    // rate=1000/s, 2ms 过去 → 积累 2 个令牌
     conn.last_token_ns = time.nanoTimestamp();
     time.sleepNs(2_000_000); // 2ms
-    try std.testing.expect(tryAcquireToken(&conn, 1000.0));
+    try std.testing.expect(tryAcquireToken(&conn, 1000.0)); // 消费第 1 个
+    try std.testing.expect(tryAcquireToken(&conn, 1000.0)); // 消费第 2 个
+    // 刚扣除完且时间未流逝（无新令牌），第 3 次应该返回 false
+    try std.testing.expect(!tryAcquireToken(&conn, 1000.0));
 }

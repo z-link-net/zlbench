@@ -338,6 +338,22 @@ pub const QuicClientTls = struct {
                 }
             }
 
+            // 1. 如果收到 Finished (0x14)，先校验 Server Finished 的 verify_data (RFC 8446 §4.4.4)
+            if (msg_type == 0x14) {
+                var t_before_sf = self.transcript;
+                var digest_before_sf: [32]u8 = undefined;
+                t_before_sf.final(&digest_before_sf);
+
+                const s_finished_key = tls.hkdfExpandLabel(HkdfSha256, self.s_hs_traffic, "finished", &.{}, 32);
+                var expected_server_vd: [32]u8 = undefined;
+                HmacSha256.create(&expected_server_vd, &digest_before_sf, &s_finished_key);
+
+                const actual_server_vd = if (msg_data.len >= 36) msg_data[4..36] else return error.InvalidServerFinished;
+                if (!std.mem.eql(u8, &expected_server_vd, actual_server_vd)) {
+                    return error.TlsFinishedVerificationFailed;
+                }
+            }
+
             // 累加到 transcript 哈希
             self.transcript.update(msg_data);
 

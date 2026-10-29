@@ -405,12 +405,16 @@ pub fn runDoctor(
     json_output: bool,
     distributed: bool,
 ) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const arena_alloc = arena.allocator();
+
     const iface = opt_iface orelse zl_cfg.target.iface;
 
     if (!distributed) {
-        const local_items = try runLocalDoctor(allocator, iface);
+        const local_items = try runLocalDoctor(arena_alloc, iface);
         if (json_output) {
-            try printDoctorJson(allocator, "localhost", local_items);
+            try printDoctorJson(arena_alloc, "localhost", local_items);
         } else {
             printDoctorReport("localhost (Controller)", local_items);
         }
@@ -421,18 +425,17 @@ pub fn runDoctor(
     std.debug.print(">>> Initiating Cluster-Wide Distributed Environment Doctor Diagnostic <<<\n\n", .{});
 
     // 1. 本机控制机
-    const local_items = try runLocalDoctor(allocator, iface);
+    const local_items = try runLocalDoctor(arena_alloc, iface);
     printDoctorReport("Controller (Local)", local_items);
 
     // 2. 远端集群节点
     const hosts = if (zl_cfg.cluster.generators.len > 0) blk: {
         var h_list: std.ArrayListUnmanaged([]const u8) = .empty;
         for (zl_cfg.cluster.generators) |g| {
-            if (g.ip.len > 0) try h_list.append(allocator, g.ip);
+            if (g.ip.len > 0) try h_list.append(arena_alloc, g.ip);
         }
-        break :blk try h_list.toOwnedSlice(allocator);
+        break :blk try h_list.toOwnedSlice(arena_alloc);
     } else zl_cfg.cluster.hosts;
-    defer if (zl_cfg.cluster.generators.len > 0) allocator.free(hosts);
 
     for (hosts) |host| {
         var cmd_buf: [256]u8 = undefined;

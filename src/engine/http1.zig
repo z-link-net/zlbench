@@ -139,7 +139,9 @@ pub const Http1Conn = struct {
         try req_list.appendSlice(allocator, path);
         try req_list.appendSlice(allocator, " HTTP/1.1\r\nHost: ");
         try req_list.appendSlice(allocator, host_header);
-        try req_list.appendSlice(allocator, "\r\nUser-Agent: zlbench/0.1.0\r\nAccept: */*\r\nConnection: keep-alive\r\n");
+        try req_list.appendSlice(allocator, "\r\nUser-Agent: zlbench/");
+        try req_list.appendSlice(allocator, cli.ZLBENCH_VERSION);
+        try req_list.appendSlice(allocator, "\r\nAccept: */*\r\nConnection: keep-alive\r\n");
 
         for (headers) |hdr| {
             try req_list.appendSlice(allocator, hdr);

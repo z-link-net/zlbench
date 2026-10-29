@@ -201,12 +201,18 @@ pub const ZlbenchConfig = struct {
         // [target]
         if (doc.getString("target", "url")) |u| cfg.target.url = u;
         if (doc.getString("target", "ip")) |ip| cfg.target.ip = ip;
-        if (doc.getInt("target", "port")) |p| cfg.target.port = @intCast(p);
+        if (doc.getInt("target", "port")) |p| {
+            if (p < 1 or p > 65535) return error.InvalidPort;
+            cfg.target.port = @intCast(p);
+        }
         if (doc.getString("target", "protocol")) |proto| cfg.target.protocol = proto;
         if (doc.getString("target", "iface")) |iface| cfg.target.iface = iface;
         if (doc.getIntArray("target", "ports")) |arr| {
             const ports = try allocator.alloc(u16, arr.len);
-            for (arr, 0..) |p, idx| ports[idx] = @intCast(p);
+            for (arr, 0..) |p, idx| {
+                if (p < 1 or p > 65535) return error.InvalidPort;
+                ports[idx] = @intCast(p);
+            }
             cfg.owned_ports = ports;
             cfg.target.ports = ports;
         }
@@ -218,7 +224,10 @@ pub const ZlbenchConfig = struct {
         if (doc.getString("cluster", "remote_bin")) |b| cfg.cluster.remote_bin = b;
         // P1-5: Agent 模式配置
         if (doc.getBool("cluster", "agent_mode")) |am| cfg.cluster.use_agent_mode = am;
-        if (doc.getInt("cluster", "agent_port")) |ap| cfg.cluster.agent_port = @intCast(ap);
+        if (doc.getInt("cluster", "agent_port")) |ap| {
+            if (ap < 1 or ap > 65535) return error.InvalidPort;
+            cfg.cluster.agent_port = @intCast(ap);
+        }
         if (doc.getBool("cluster", "sha_check")) |v| cfg.cluster.sha_check = v;
         if (doc.getString("cluster", "host_key_policy")) |v| cfg.cluster.host_key_policy = v;
 
@@ -245,21 +254,33 @@ pub const ZlbenchConfig = struct {
         // [ladder]
         if (doc.getIntArray("ladder", "gradients")) |arr| {
             const grads = try allocator.alloc(usize, arr.len);
-            for (arr, 0..) |g, idx| grads[idx] = @intCast(g);
+            for (arr, 0..) |g, idx| {
+                if (g <= 0) return error.InvalidGradient;
+                grads[idx] = @intCast(g);
+            }
             cfg.owned_gradients = grads;
             cfg.ladder.gradients = grads;
         }
         if (doc.getFloat("ladder", "duration_s")) |d| cfg.ladder.duration_s = d;
         if (doc.getFloat("ladder", "cooldown_s")) |c| cfg.ladder.cooldown_s = c;
-        if (doc.getInt("ladder", "threads")) |t| cfg.ladder.threads = @intCast(t);
-        if (doc.getInt("ladder", "streams")) |s| cfg.ladder.streams = @intCast(s);
-        if (doc.getInt("ladder", "repeat")) |r| cfg.ladder.repeat = @max(1, @as(usize, @intCast(r)));
+        if (doc.getInt("ladder", "threads")) |t| {
+            if (t <= 0) return error.InvalidThreadCount;
+            cfg.ladder.threads = @intCast(t);
+        }
+        if (doc.getInt("ladder", "streams")) |s| {
+            if (s <= 0) return error.InvalidStreamCount;
+            cfg.ladder.streams = @intCast(s);
+        }
+        if (doc.getInt("ladder", "repeat")) |r| cfg.ladder.repeat = @max(1, @as(usize, @intCast(@max(1, r))));
         if (doc.getBool("ladder", "stop_on_fail")) |v| cfg.ladder.stop_on_fail = v;
 
         // [soak]
         if (doc.getFloat("soak", "duration_s")) |d| cfg.soak.duration_s = d;
         if (doc.getFloat("soak", "interval_s")) |i| cfg.soak.interval_s = i;
-        if (doc.getInt("soak", "concurrency")) |c| cfg.soak.concurrency = @intCast(c);
+        if (doc.getInt("soak", "concurrency")) |c| {
+            if (c <= 0) return error.InvalidConcurrency;
+            cfg.soak.concurrency = @intCast(c);
+        }
         if (doc.getFloat("soak", "cooldown_s")) |cd| cfg.soak.cooldown_s = cd;
         if (doc.getFloat("soak", "max_rss_growth_pct")) |g| cfg.soak.max_rss_growth_pct = g;
 

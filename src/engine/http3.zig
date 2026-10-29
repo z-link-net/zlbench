@@ -11,6 +11,14 @@ pub const zlquic = @import("zlquic");
 pub const cp = zlquic.crypto_provider;
 pub const ngtcp2_crypto = zlquic.engine.crypto;
 
+// 防御性引用：zlquic 在 hybrid 模式下编译 log_helper.c，该 C 代码依赖 engine.zig 的导出符号 zlquic_ngtcp2_log_sink。
+// 此处强制引用避免 Zig 惰性分析裁剪导致链接失败。
+comptime {
+    if (@hasDecl(zlquic.engine.ngtcp2, "zlquic_ngtcp2_log_sink")) {
+        _ = &zlquic.engine.ngtcp2.zlquic_ngtcp2_log_sink;
+    }
+}
+
 pub const c = zlquic.engine.crypto.c;
 const linux = std.os.linux;
 // 拆分后的子模块：本文件保留 Http3Conn 状态机主体，协议细节按职责分文件。
@@ -65,7 +73,6 @@ fn sharedCryptoProvider() !*cp.DefaultCryptoProvider {
     defer shared_prov_lock.unlock();
     if (shared_prov == null) {
         const p = try cp.DefaultCryptoProvider.create(std.heap.c_allocator);
-        ngtcp2_crypto.setCryptoProvider(p.provider());
         shared_prov = p;
     }
     return shared_prov.?;
@@ -262,6 +269,7 @@ pub const Http3Conn = struct {
             c.ngtcp2_conn_del(cn);
             self.conn = null;
         }
+        self.qpack_dyn_table.deinit(self.allocator);
         self.hs_flight.deinit(self.allocator);
         if (self.req_stream.len > 0) self.allocator.free(self.req_stream);
         // crypto_prov 是进程内单例，不随连接销毁（见 sharedCryptoProvider）
@@ -745,6 +753,7 @@ pub const Http3Conn = struct {
         self.state = .closed;
         self.active_stream_count = 0;
         self.control_streams_opened = false;
+        self.qpack_dyn_table.clear(self.allocator);
         self.hs_flight.clearRetainingCapacity();
         self.last_activity_ns = 0;
         for (self.stream_slots) |*slot| {

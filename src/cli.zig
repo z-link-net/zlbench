@@ -737,6 +737,36 @@ pub const Config = struct {
             std.debug.print("Error: --timeout must be > 0\n", .{});
             return error.InvalidArgument;
         }
+        if (config.cooldown_s) |cd| {
+            if (!std.math.isFinite(cd) or cd < 0.0) {
+                std.debug.print("Error: --cooldown must be >= 0\n", .{});
+                return error.InvalidArgument;
+            }
+        }
+        if (config.interval_s) |iv| {
+            if (!std.math.isFinite(iv) or iv <= 0.0) {
+                std.debug.print("Error: --interval must be > 0\n", .{});
+                return error.InvalidArgument;
+            }
+        }
+        if (config.adaptive_step_duration) |sd| {
+            if (!std.math.isFinite(sd) or sd <= 0.0) {
+                std.debug.print("Error: --step-duration must be > 0\n", .{});
+                return error.InvalidArgument;
+            }
+        }
+        if (config.adaptive_sla_p99_ms) |p99| {
+            if (!std.math.isFinite(p99) or p99 <= 0.0) {
+                std.debug.print("Error: --sla-p99 must be > 0\n", .{});
+                return error.InvalidArgument;
+            }
+        }
+        if (config.adaptive_backoff_ratio) |br| {
+            if (!std.math.isFinite(br) or br <= 0.0 or br >= 1.0) {
+                std.debug.print("Error: --backoff must be between 0.0 and 1.0\n", .{});
+                return error.InvalidArgument;
+            }
+        }
 
         // HTTP/3 走手写 TLS（proto/quic_client_tls.zig）：只做密钥派生与 Finished 校验，
         // 没有任何证书链 / 域名校验能力。若允许 `--verify-tls --h3` 共存，用户会以为开了校验
@@ -766,27 +796,23 @@ pub const Config = struct {
 
     pub fn parseDuration(s: []const u8) !f64 {
         if (s.len == 0) return error.InvalidDuration;
-        if (std.mem.endsWith(u8, s, "ms")) {
-            const v = try std.fmt.parseFloat(f64, s[0 .. s.len - 2]);
-            return v / 1000.0;
-        } else if (std.mem.endsWith(u8, s, "us")) {
-            const v = try std.fmt.parseFloat(f64, s[0 .. s.len - 2]);
-            return v / 1_000_000.0;
-        } else if (std.mem.endsWith(u8, s, "s")) {
-            return try std.fmt.parseFloat(f64, s[0 .. s.len - 1]);
-        } else if (std.mem.endsWith(u8, s, "m")) {
-            const v = try std.fmt.parseFloat(f64, s[0 .. s.len - 1]);
-            return v * 60.0;
-        } else if (std.mem.endsWith(u8, s, "h")) {
-            const v = try std.fmt.parseFloat(f64, s[0 .. s.len - 1]);
-            return v * 3600.0;
-        } else if (std.mem.endsWith(u8, s, "d")) {
-            const v = try std.fmt.parseFloat(f64, s[0 .. s.len - 1]);
-            return v * 86400.0;
-        } else {
-            // 纯数字视为秒（向后兼容）
-            return try std.fmt.parseFloat(f64, s);
-        }
+        const v: f64 = if (std.mem.endsWith(u8, s, "ms"))
+            (try std.fmt.parseFloat(f64, s[0 .. s.len - 2])) / 1000.0
+        else if (std.mem.endsWith(u8, s, "us"))
+            (try std.fmt.parseFloat(f64, s[0 .. s.len - 2])) / 1_000_000.0
+        else if (std.mem.endsWith(u8, s, "s"))
+            try std.fmt.parseFloat(f64, s[0 .. s.len - 1])
+        else if (std.mem.endsWith(u8, s, "m"))
+            (try std.fmt.parseFloat(f64, s[0 .. s.len - 1])) * 60.0
+        else if (std.mem.endsWith(u8, s, "h"))
+            (try std.fmt.parseFloat(f64, s[0 .. s.len - 1])) * 3600.0
+        else if (std.mem.endsWith(u8, s, "d"))
+            (try std.fmt.parseFloat(f64, s[0 .. s.len - 1])) * 86400.0
+        else
+            try std.fmt.parseFloat(f64, s);
+
+        if (!std.math.isFinite(v) or v < 0.0) return error.InvalidDuration;
+        return v;
     }
 
     pub fn printHelp() void {

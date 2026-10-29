@@ -523,7 +523,14 @@ fn runWsGrpcMultiThreaded(allocator: std.mem.Allocator, config: cli.Config, quie
             conns_per_thread,
         });
     }
-    time.sleepNs(duration_ns);
+    const end_target_ns = start_time + duration_ns;
+    while (!signals.requested()) {
+        const now = time.nanoTimestamp();
+        if (now >= end_target_ns) break;
+        const remain = end_target_ns - now;
+        const chunk: u64 = @min(remain, 50_000_000); // 50ms 轮询粒度，确保 Ctrl+C 能够即时中断退出
+        time.sleepNs(chunk);
+    }
     const measured_end = time.nanoTimestamp();
 
     // 通知所有线程停止

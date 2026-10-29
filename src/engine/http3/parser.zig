@@ -30,9 +30,12 @@ pub const H3ResponseParser = struct {
     }
 
     pub fn feedWithDyn(self: *H3ResponseParser, bytes: []const u8, fin: bool, allocator: std.mem.Allocator, dyn_table: ?*qpack_dyn.DynTable) !?u16 {
-        for (bytes) |byte| {
+        var i: usize = 0;
+        while (i < bytes.len) {
             switch (self.state) {
                 .frame_type, .frame_length => {
+                    const byte = bytes[i];
+                    i += 1;
                     if (self.varint_have == 0) self.varint_need = @as(usize, 1) << @intCast(byte >> 6);
                     self.varint[self.varint_have] = byte;
                     self.varint_have += 1;
@@ -62,13 +65,27 @@ pub const H3ResponseParser = struct {
                     }
                 },
                 .payload => {
-                    if (self.frame_type == 0x01) {
-                        try self.appendHeaderByte(byte, allocator);
-                    }
-                    self.frame_remaining -= 1;
-                    if (self.frame_remaining == 0) {
-                        try self.finishFrame(allocator, dyn_table);
-                        self.state = .frame_type;
+                    if (self.frame_type == 0x00) {
+                        // DATA 帧：批量跳步跳过载荷，消除逐字节状态机开销
+                        const avail = bytes.len - i;
+                        const take = @min(avail, @as(usize, @intCast(@min(self.frame_remaining, std.math.maxInt(usize)))));
+                        self.frame_remaining -= take;
+                        i += take;
+                        if (self.frame_remaining == 0) {
+                            try self.finishFrame(allocator, dyn_table);
+                            self.state = .frame_type;
+                        }
+                    } else {
+                        const byte = bytes[i];
+                        i += 1;
+                        if (self.frame_type == 0x01) {
+                            try self.appendHeaderByte(byte, allocator);
+                        }
+                        self.frame_remaining -= 1;
+                        if (self.frame_remaining == 0) {
+                            try self.finishFrame(allocator, dyn_table);
+                            self.state = .frame_type;
+                        }
                     }
                 },
             }
