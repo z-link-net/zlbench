@@ -1,5 +1,7 @@
 # ZLBench: 商业级全协议原生高并发压测与自动化质量门禁平台
 
+> 📖 **Repo Wiki / 文档索引**：完整文档导航见 [docs/Home.md](docs/Home.md)。
+
 `zlbench` 是纯 **Zig 0.16** 原生开发的高性能商业级全协议压测与容量质量门禁引擎。**彻底剔除所有外部 Python 与 Shell 脚本依赖**，以单个独立编译、零依赖的高性能二进制，提供对标 `wrk`（HTTP/1.1）与 `h2load`（HTTP/2）的极速压测能力，并内建分布式集群调度、自适应闭环拐点探测、现代可视化大屏与面向外部项目 CI/CD 流程的自动化门禁 REST API。
 
 > **口径说明**：`zlbench` **运行时二进制零外部脚本依赖**；仓库另在 `scripts/` 下提供纯测试用途的 CI 门禁（`test_cli_gate.py`、`test_integration.sh`、`test_h1_keepalive_close.sh`、`test_controlplane_security.sh`、`test_release_smoke.sh`、`test_exporters.sh`）与一个 HTTP/3 第三方互操作冒烟（`h3_interop_smoke.sh` + `h3_aioquic_server.py`，需 Python 依赖、不入门禁），以及 `ci/` 下的跨项目流水线集成模板，这些**不参与产品运行时**。
