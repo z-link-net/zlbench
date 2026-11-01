@@ -98,8 +98,18 @@ pub fn processFrames(self: *Http2Conn, epoll_fd: c_int, m: *metrics.WorkerMetric
                 }
             },
             0x03 => {
-                // RST_STREAM：流被重置，释放槽位并计为完成（状态码 0 → other）
-                completeStream(self, stream_id, &.{}, m);
+                // RST_STREAM：保存对端错误码与当时是否已收到响应状态码。
+                const error_code = if (payload.len >= 4)
+                    (@as(u32, payload[0]) << 24) | (@as(u32, payload[1]) << 16) |
+                        (@as(u32, payload[2]) << 8) | @as(u32, payload[3])
+                else
+                    std.math.maxInt(u32);
+                if (self.diag_enabled) {
+                    const code_index = if (error_code < self.diag_rst_codes.len) error_code else self.diag_rst_codes.len - 1;
+                    self.diag_rst_codes[code_index] += 1;
+                    if (streamStatus(self, stream_id) == 0) self.diag_rst_without_status += 1;
+                }
+                completeStream(self, stream_id, &.{}, m, .rst_stream);
             },
             0x08 => {
                 // WINDOW_UPDATE：服务端回扩发送窗口，解锁请求体续传（RFC 7540 §6.9）
@@ -148,7 +158,7 @@ pub fn processFrames(self: *Http2Conn, epoll_fd: c_int, m: *metrics.WorkerMetric
                     }
                     setStreamStatus(self, stream_id, hpack.Hpack.parseStatus(hdr_payload));
                     if (end_stream) {
-                        completeStream(self, stream_id, hdr_payload, m);
+                        completeStream(self, stream_id, hdr_payload, m, .headers);
                     }
                 }
             },
@@ -164,7 +174,7 @@ pub fn processFrames(self: *Http2Conn, epoll_fd: c_int, m: *metrics.WorkerMetric
                         const combined = self.pending_hdr_buf[0..self.pending_hdr_len];
                         setStreamStatus(self, self.pending_hdr_stream, hpack.Hpack.parseStatus(combined));
                         if (self.pending_hdr_end_stream) {
-                            completeStream(self, self.pending_hdr_stream, combined, m);
+                            completeStream(self, self.pending_hdr_stream, combined, m, .continuation);
                         }
                         self.pending_hdr_len = 0;
                         self.pending_hdr_stream = 0;
@@ -180,7 +190,7 @@ pub fn processFrames(self: *Http2Conn, epoll_fd: c_int, m: *metrics.WorkerMetric
                 // 检查 END_STREAM 标志位 (0x01)
                 if ((flags & 0x01) != 0) {
                     // 该流完整收包！
-                    completeStream(self, stream_id, payload, m);
+                    completeStream(self, stream_id, payload, m, .data);
                 }
             },
             0x07 => {
@@ -210,7 +220,14 @@ pub fn setStreamStatus(self: *Http2Conn, stream_id: u32, status: u16) void {
     }
 }
 
-pub fn completeStream(self: *Http2Conn, stream_id: u32, payload: []const u8, m: *metrics.WorkerMetrics) void {
+fn streamStatus(self: *Http2Conn, stream_id: u32) u16 {
+    for (self.stream_slots) |slot| {
+        if (slot.active and slot.stream_id == stream_id) return slot.last_status;
+    }
+    return 0;
+}
+
+pub fn completeStream(self: *Http2Conn, stream_id: u32, payload: []const u8, m: *metrics.WorkerMetrics, source: http2.CompletionSource) void {
     const now = time.nanoTimestamp();
     for (self.stream_slots) |*slot| {
         if (slot.active and slot.stream_id == stream_id) {
@@ -221,6 +238,14 @@ pub fn completeStream(self: *Http2Conn, stream_id: u32, payload: []const u8, m: 
             const lat_co = if (slot.sched_ns > 0 and now >= slot.sched_ns) now - slot.sched_ns else lat;
             // 优先用 HEADERS 解析的状态码；缺失则回退到 payload 探测
             const status = if (slot.last_status != 0) slot.last_status else hpack.Hpack.parseStatus(payload);
+            if (status == 0 and self.diag_enabled) {
+                switch (source) {
+                    .rst_stream => {},
+                    .headers => self.diag_missing_status_headers += 1,
+                    .continuation => self.diag_missing_status_continuation += 1,
+                    .data => self.diag_missing_status_data += 1,
+                }
+            }
             slot.last_status = 0;
             slot.wu_pending = 0; // 流关闭，无需再扩该流窗口
             if (slot.measured) {

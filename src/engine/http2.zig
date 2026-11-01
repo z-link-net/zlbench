@@ -14,6 +14,7 @@ pub const slots = @import("http2/slots.zig");
 pub const flow = @import("http2/flow.zig");
 pub const request = @import("http2/request.zig");
 pub const frames = @import("http2/frames.zig");
+const h2_diag = @import("http2/diag.zig");
 // 再导出：保持 engine/http2.zig 对外符号不变（StreamSlot/canOpenStream 原本即 pub）。
 pub const StreamSlot = slots.StreamSlot;
 pub const canOpenStream = slots.canOpenStream;
@@ -29,6 +30,42 @@ pub const Http2State = enum {
     backoff,
     closed,
 };
+
+pub const CleanupReason = enum {
+    unspecified,
+    connect_restart,
+    reconnect_backoff,
+    timeout,
+    tls_handshake,
+    goaway,
+    stream_id_exhausted,
+    receive_buffer_full,
+    read_error,
+    socket_event,
+    connect_error,
+    write_error,
+    worker_shutdown,
+
+    pub fn label(self: CleanupReason) []const u8 {
+        return switch (self) {
+            .unspecified => "unspecified",
+            .connect_restart => "connect_restart",
+            .reconnect_backoff => "reconnect_backoff",
+            .timeout => "timeout",
+            .tls_handshake => "tls_handshake",
+            .goaway => "goaway",
+            .stream_id_exhausted => "stream_id_exhausted",
+            .receive_buffer_full => "receive_buffer_full",
+            .read_error => "read_error",
+            .socket_event => "socket_event",
+            .connect_error => "connect_error",
+            .write_error => "write_error",
+            .worker_shutdown => "worker_shutdown",
+        };
+    }
+};
+
+pub const CompletionSource = enum { rst_stream, headers, continuation, data };
 
 pub const Http2Conn = struct {
     id: usize,
@@ -88,6 +125,17 @@ pub const Http2Conn = struct {
     next_retry_ns: u64 = 0,
     last_activity_ns: u64 = 0,
     metrics_ptr: ?*metrics.WorkerMetrics = null,
+    diag_enabled: bool = false,
+    diag_rst_codes: [15]u64 = [_]u64{0} ** 15,
+    diag_rst_without_status: u64 = 0,
+    diag_missing_status_headers: u64 = 0,
+    diag_missing_status_continuation: u64 = 0,
+    diag_missing_status_data: u64 = 0,
+    diag_read_result: i64 = 0,
+    diag_read_ssl_error: i32 = -1,
+    diag_read_errno: i32 = 0,
+    diag_read_ssl_error_code: u64 = 0,
+    diag_read_ssl_error_text: [128]u8 = [_]u8{0} ** 128,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -124,6 +172,7 @@ pub const Http2Conn = struct {
             .stream_slots = try allocator.alloc(StreamSlot, @max(1, max_streams)),
             .allocator = allocator,
             .data = data,
+            .diag_enabled = h2_diag.enabled(),
         };
 
         conn.recv_buf = try allocator.alloc(u8, conn_fsm.recv_buf_initial);
@@ -178,14 +227,14 @@ pub const Http2Conn = struct {
             self.awaiting_rate = false;
             m.awaiting_rate_count -= 1;
         }
-        self.cleanup(epoll_fd);
+        self.cleanupWithReason(epoll_fd, .connect_restart);
 
         // 建链原语见 engine/conn_fsm.zig；H2 默认 1MB（原 2MB）：帧多但仍远低于
         // 单连接 2MB 上限，--sock-buf 可显式放大
         const sock = conn_fsm.openStreamSocket(self, 1024 * 1024);
         if (sock < 0) {
             m.recordConnectErrorAt(time.nanoTimestamp());
-            self.scheduleReconnect(epoll_fd);
+            self.scheduleReconnect(epoll_fd, .reconnect_backoff);
             return;
         }
         self.fd = sock;
@@ -200,13 +249,13 @@ pub const Http2Conn = struct {
             .in_progress => {},
             .failed => {
                 m.recordConnectErrorAt(time.nanoTimestamp());
-                self.scheduleReconnect(epoll_fd);
+                self.scheduleReconnect(epoll_fd, .reconnect_backoff);
             },
         }
     }
 
-    fn scheduleReconnect(self: *Http2Conn, epoll_fd: c_int) void {
-        self.cleanup(epoll_fd);
+    fn scheduleReconnect(self: *Http2Conn, epoll_fd: c_int, reason: CleanupReason) void {
+        self.cleanupWithReason(epoll_fd, reason);
         conn_fsm.armBackoff(self, time.nanoTimestamp());
     }
 
@@ -224,7 +273,7 @@ pub const Http2Conn = struct {
                     self.state == .tls_handshaking or self.state == .sending_preface;
                 if ((expecting or handshake) and conn_fsm.isIdleTimeout(self, now, timeout_ns)) {
                     m.recordTimeoutErrorAt(time.nanoTimestamp());
-                    self.scheduleReconnect(epoll_fd);
+                    self.scheduleReconnect(epoll_fd, .timeout);
                 }
             },
             else => {},
@@ -261,7 +310,7 @@ pub const Http2Conn = struct {
             },
             .fatal => {
                 m.recordConnectErrorAt(time.nanoTimestamp());
-                self.cleanup(epoll_fd);
+                self.cleanupWithReason(epoll_fd, .tls_handshake);
                 try self.startConnect(epoll_fd, m);
                 return false;
             },
@@ -323,14 +372,14 @@ pub const Http2Conn = struct {
 
                     // 6. GOAWAY 后停止新建流；在途流排空则优雅重连
                     if (self.goaway and self.active_stream_count == 0) {
-                        self.cleanup(epoll_fd);
+                        self.cleanupWithReason(epoll_fd, .goaway);
                         try self.startConnect(epoll_fd, m);
                         return;
                     }
 
                     // 7. 若 Stream ID 耗尽且在途流已排空，优雅重连 (RFC 7540 §5.1.1)
                     if (self.next_stream_id >= 0x7FFF_FF00 and self.active_stream_count == 0) {
-                        self.cleanup(epoll_fd);
+                        self.cleanupWithReason(epoll_fd, .stream_id_exhausted);
                         try self.startConnect(epoll_fd, m);
                         return;
                     }
@@ -357,7 +406,7 @@ pub const Http2Conn = struct {
                     self.recv_buf = try conn_fsm.growBuf(self.allocator, self.recv_buf, conn_fsm.recv_buf_cap);
                 } else {
                     m.recordReadWriteErrorAt(time.nanoTimestamp());
-                    self.cleanup(epoll_fd);
+                    self.cleanupWithReason(epoll_fd, .receive_buffer_full);
                     try self.startConnect(epoll_fd, m);
                     return false;
                 }
@@ -371,14 +420,29 @@ pub const Http2Conn = struct {
                 c.read(self.fd, ptr, space);
 
             if (r <= 0) {
+                var ssl_error: c_int = -1;
+                var read_errno: c_int = 0;
                 if (self.ssl) |s| {
-                    const err = c.SSL_get_error(s, @intCast(r));
-                    if (err == c.SSL_ERROR_WANT_READ) return false;
+                    ssl_error = c.SSL_get_error(s, @intCast(r));
+                    if (ssl_error == c.SSL_ERROR_WANT_READ) return false;
+                    if (ssl_error == c.SSL_ERROR_SYSCALL) read_errno = std.c._errno().*;
+                    if (self.diag_enabled and ssl_error == c.SSL_ERROR_SSL) {
+                        const openssl_error = c.ERR_get_error();
+                        self.diag_read_ssl_error_code = @intCast(openssl_error);
+                        if (openssl_error != 0) {
+                            c.ERR_error_string_n(openssl_error, self.diag_read_ssl_error_text[0..].ptr, self.diag_read_ssl_error_text.len);
+                        }
+                    }
                 } else {
-                    const err = std.c._errno().*;
-                    if (err == c.EAGAIN or err == c.EWOULDBLOCK) return false;
+                    read_errno = std.c._errno().*;
+                    if (read_errno == c.EAGAIN or read_errno == c.EWOULDBLOCK) return false;
                 }
-                self.cleanup(epoll_fd);
+                if (self.diag_enabled) {
+                    self.diag_read_result = r;
+                    self.diag_read_ssl_error = ssl_error;
+                    self.diag_read_errno = read_errno;
+                }
+                self.cleanupWithReason(epoll_fd, .read_error);
                 try self.startConnect(epoll_fd, m);
                 return false;
             }
@@ -408,7 +472,7 @@ pub const Http2Conn = struct {
                 // 空闲连接被服务端重置视为正常回收，不污染基准有效性
                 m.recordReadWriteErrorAt(time.nanoTimestamp());
             }
-            self.cleanup(epoll_fd);
+            self.cleanupWithReason(epoll_fd, .socket_event);
             try self.startConnect(epoll_fd, m);
             return;
         }
@@ -419,7 +483,7 @@ pub const Http2Conn = struct {
                 var len: c.socklen_t = @sizeOf(c_int);
                 if (c.getsockopt(self.fd, c.SOL_SOCKET, c.SO_ERROR, &err, &len) < 0 or err != 0) {
                     m.recordConnectErrorAt(time.nanoTimestamp());
-                    self.cleanup(epoll_fd);
+                    self.cleanupWithReason(epoll_fd, .connect_error);
                     try self.startConnect(epoll_fd, m);
                     return;
                 }
@@ -436,6 +500,39 @@ pub const Http2Conn = struct {
     }
 
     pub fn cleanup(self: *Http2Conn, epoll_fd: c_int) void {
+        self.cleanupWithReason(epoll_fd, .unspecified);
+    }
+
+    pub fn cleanupWithReason(self: *Http2Conn, epoll_fd: c_int, reason: CleanupReason) void {
+        var active_measured: u64 = 0;
+        for (self.stream_slots) |*slot| {
+            if (slot.active and slot.measured) active_measured += 1;
+        }
+        if (self.diag_enabled and (active_measured > 0 or self.hasDiagnostics())) {
+            var code_buf: [128]u8 = undefined;
+            var code_len: usize = 0;
+            for (self.diag_rst_codes, 0..) |count, code| {
+                if (count == 0) continue;
+                const part = std.fmt.bufPrint(code_buf[code_len..], "{d}:{d},", .{ code, count }) catch break;
+                code_len += part.len;
+            }
+            std.debug.print("H2_DIAG conn={d} fd={d} reason={s} active_cleanup={d} read_result={d} ssl_error={d} errno={d} ssl_error_code=0x{x} ssl_error_text={s} rst_without_status={d} missing_status_headers={d} missing_status_continuation={d} missing_status_data={d} rst_codes={s}\n", .{
+                self.id,
+                self.fd,
+                reason.label(),
+                active_measured,
+                self.diag_read_result,
+                self.diag_read_ssl_error,
+                self.diag_read_errno,
+                self.diag_read_ssl_error_code,
+                std.mem.sliceTo(self.diag_read_ssl_error_text[0..], 0),
+                self.diag_rst_without_status,
+                self.diag_missing_status_headers,
+                self.diag_missing_status_continuation,
+                self.diag_missing_status_data,
+                code_buf[0..code_len],
+            });
+        }
         if (self.metrics_ptr) |m| {
             const now = time.nanoTimestamp();
             for (self.stream_slots) |*slot| {
@@ -475,5 +572,22 @@ pub const Http2Conn = struct {
             slot.win = 65535;
             slot.data_sent = 0;
         }
+        @memset(self.diag_rst_codes[0..], 0);
+        self.diag_rst_without_status = 0;
+        self.diag_missing_status_headers = 0;
+        self.diag_missing_status_continuation = 0;
+        self.diag_missing_status_data = 0;
+        self.diag_read_result = 0;
+        self.diag_read_ssl_error = -1;
+        self.diag_read_errno = 0;
+        self.diag_read_ssl_error_code = 0;
+        @memset(self.diag_read_ssl_error_text[0..], 0);
+    }
+
+    pub fn hasDiagnostics(self: *const Http2Conn) bool {
+        if (self.diag_rst_without_status != 0 or self.diag_missing_status_headers != 0 or
+            self.diag_missing_status_continuation != 0 or self.diag_missing_status_data != 0) return true;
+        for (self.diag_rst_codes) |count| if (count != 0) return true;
+        return false;
     }
 };

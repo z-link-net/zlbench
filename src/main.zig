@@ -428,22 +428,24 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
             // 把客户端侧结论并入聚合结果：critical 直接推翻样例有效性，
             // 因为这些数字测的是发压机的天花板，不是被测系统的能力。
-            agg.client_samples = sat_monitor.samples;
-            agg.client_saturation = saturation.levelName(sat_monitor.level());
-            agg.client_cpu_pct_peak = sat_monitor.cpu_pct_peak;
-            agg.client_softnet_drops = if (sat_monitor.last_drops > (sat_monitor.first_drops orelse 0))
-                sat_monitor.last_drops - (sat_monitor.first_drops orelse 0)
-            else
-                0;
-            agg.client_retrans_segs = if (sat_monitor.last_retrans > (sat_monitor.first_retrans orelse 0))
-                sat_monitor.last_retrans - (sat_monitor.first_retrans orelse 0)
-            else
-                0;
-            agg.client_rss_kb_peak = sat_monitor.rss_kb_peak;
-            agg.client_fds_peak = sat_monitor.fds_peak;
-            if (sat_monitor.level() == .critical and agg.valid) {
-                agg.valid = false;
-                agg.validity_reason = saturation.reasonToken(.critical, sat_monitor.why());
+            if (!config.distributed) {
+                agg.client_samples = sat_monitor.samples;
+                agg.client_saturation = saturation.levelName(sat_monitor.level());
+                agg.client_cpu_pct_peak = sat_monitor.cpu_pct_peak;
+                agg.client_softnet_drops = if (sat_monitor.last_drops > (sat_monitor.first_drops orelse 0))
+                    sat_monitor.last_drops - (sat_monitor.first_drops orelse 0)
+                else
+                    0;
+                agg.client_retrans_segs = if (sat_monitor.last_retrans > (sat_monitor.first_retrans orelse 0))
+                    sat_monitor.last_retrans - (sat_monitor.first_retrans orelse 0)
+                else
+                    0;
+                agg.client_rss_kb_peak = sat_monitor.rss_kb_peak;
+                agg.client_fds_peak = sat_monitor.fds_peak;
+                if (sat_monitor.level() == .critical and agg.valid) {
+                    agg.valid = false;
+                    agg.validity_reason = saturation.reasonToken(.critical, sat_monitor.why());
+                }
             }
 
             if (ts_sink) |*s| {

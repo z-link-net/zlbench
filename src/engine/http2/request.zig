@@ -142,7 +142,7 @@ pub fn flushSend(self: *Http2Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) a
                 if (err == c.EAGAIN or err == c.EWOULDBLOCK) return false;
             }
             if (slots.hasMeasuredInflight(self)) m.recordReadWriteErrorAt(time.nanoTimestamp());
-            self.cleanup(epoll_fd);
+            self.cleanupWithReason(epoll_fd, .write_error);
             try self.startConnect(epoll_fd, m);
             return false;
         }

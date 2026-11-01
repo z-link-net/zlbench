@@ -183,7 +183,7 @@ pub const Worker = struct {
         }
         if (self.http2_conns) |conns| {
             for (conns) |*conn| {
-                conn.cleanup(self.epoll_fd);
+                conn.cleanupWithReason(self.epoll_fd, .worker_shutdown);
                 conn.deinit();
             }
             self.allocator.free(conns);

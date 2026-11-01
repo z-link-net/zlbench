@@ -479,6 +479,9 @@ pub const PerNodeMetric = struct {
     errors_connect: u64,
     errors_timeout: u64,
     errors_read_write: u64,
+    client_samples: u64 = 0,
+    client_cpu_pct_peak: f64 = 0.0,
+    client_saturation: []const u8 = "none",
     error_msg: ?[]const u8,
 };
 
@@ -985,7 +988,7 @@ pub const AggregatedMetrics = struct {
                         std.debug.print("FATAL: printJson node error_msg too long; emitting no JSON — gate must fail-closed.\n", .{});
                         return;
                     }) else "null";
-                    const obj = std.fmt.bufPrint(json_buf[n..], "    {{ \"host\": {s}, \"bind_ip\": {s}, \"conns\": {d}, \"success\": {}, \"qps\": {d:.2}, \"p99_ms\": {d:.3}, \"requests_sent\": {d}, \"requests_completed\": {d}, \"requests_failed\": {d}, \"requests_aborted_at_stop\": {d}, \"status_2xx\": {d}, \"errors_connect\": {d}, \"errors_timeout\": {d}, \"errors_read_write\": {d}, \"error_msg\": {s} }}", .{
+                    const obj = std.fmt.bufPrint(json_buf[n..], "    {{ \"host\": {s}, \"bind_ip\": {s}, \"conns\": {d}, \"success\": {}, \"qps\": {d:.2}, \"p99_ms\": {d:.3}, \"requests_sent\": {d}, \"requests_completed\": {d}, \"requests_failed\": {d}, \"requests_aborted_at_stop\": {d}, \"status_2xx\": {d}, \"errors_connect\": {d}, \"errors_timeout\": {d}, \"errors_read_write\": {d}, \"client_samples\": {d}, \"client_cpu_pct_peak\": {d:.1}, \"client_saturation\": \"{s}\", \"error_msg\": {s} }}", .{
                         host_j,
                         bind_j,
                         nd.conns,
@@ -1000,6 +1003,9 @@ pub const AggregatedMetrics = struct {
                         nd.errors_connect,
                         nd.errors_timeout,
                         nd.errors_read_write,
+                        nd.client_samples,
+                        nd.client_cpu_pct_peak,
+                        nd.client_saturation,
                         err_j,
                     }) catch {
                         std.debug.print("FATAL: printJson overflow writing node entry; emitting no JSON — gate must fail-closed.\n", .{});

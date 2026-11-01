@@ -93,6 +93,10 @@ pub const NodeResult = struct {
     latency_buckets: ?[]const u8 = null,
     /// 远端自报的 valid；聚合阶段与本地守恒检查取 AND
     remote_valid: bool = true,
+    /// 远端进程客户端资源采样。CPU 百分比为进程占用，100 表示占满一核。
+    client_samples: u64 = 0,
+    client_cpu_pct_peak: f64 = 0.0,
+    client_saturation: []const u8 = "none",
     status_2xx: u64 = 0,
     status_3xx: u64 = 0,
     status_4xx: u64 = 0,
@@ -880,9 +884,7 @@ const WorkerCtx = struct {
             }
         }
 
-        if (root.object.get("valid")) |v| {
-            if (v == .bool and !v.bool) self.result.remote_valid = false;
-        }
+        applyRemoteClientMetrics(&self.result, root);
     }
 
     /// P1-5: 通过 Agent HTTP RPC 分发任务（替代 SSH）
@@ -1044,6 +1046,43 @@ const WorkerCtx = struct {
     }
 };
 
+/// Copy remote client telemetry and preserve the remote validity bit. Missing fields
+/// remain zero for compatibility with older zlbench agents; a reported invalid sample
+/// always remains invalid at the node level.
+fn applyRemoteClientMetrics(result: *NodeResult, root: std.json.Value) void {
+    if (root != .object) return;
+    if (root.object.get("client_samples")) |v| {
+        if (v == .integer and v.integer >= 0) result.client_samples = @intCast(v.integer);
+    }
+    if (root.object.get("client_cpu_pct_peak")) |v| {
+        if (v == .float) result.client_cpu_pct_peak = v.float;
+        if (v == .integer and v.integer >= 0) result.client_cpu_pct_peak = @floatFromInt(v.integer);
+    }
+    if (root.object.get("client_saturation")) |v| {
+        if (v == .string) {
+            if (std.mem.eql(u8, v.string, "critical")) {
+                result.client_saturation = "critical";
+            } else if (std.mem.eql(u8, v.string, "warning")) {
+                result.client_saturation = "warning";
+            }
+        }
+    }
+    if (root.object.get("valid")) |v| {
+        if (v == .bool and !v.bool) result.remote_valid = false;
+    }
+}
+
+fn addRemoteClientMetrics(agg: *metrics.AggregatedMetrics, result: *const NodeResult) void {
+    agg.client_samples +|= result.client_samples;
+    agg.client_cpu_pct_peak = @max(agg.client_cpu_pct_peak, result.client_cpu_pct_peak);
+    if (std.mem.eql(u8, result.client_saturation, "critical")) {
+        agg.client_saturation = "critical";
+    } else if (std.mem.eql(u8, result.client_saturation, "warning") and
+        !std.mem.eql(u8, agg.client_saturation, "critical")) {
+        agg.client_saturation = "warning";
+    }
+}
+
 /// 跨集群多节点分布式发压协调器
 pub fn runDistributed(
     allocator: std.mem.Allocator,
@@ -1143,6 +1182,8 @@ pub fn runDistributed(
     for (contexts) |*ctx| {
         const r = &ctx.result;
         if (!r.success) any_node_failed = true;
+
+        addRemoteClientMetrics(&agg, r);
 
         agg.requests_sent += r.requests_sent;
         agg.requests_completed += r.requests_completed;
@@ -1251,6 +1292,9 @@ pub fn runDistributed(
                     .errors_connect = r.errors_connect,
                     .errors_timeout = r.errors_timeout,
                     .errors_read_write = r.errors_read_write,
+                    .client_samples = r.client_samples,
+                    .client_cpu_pct_peak = r.client_cpu_pct_peak,
+                    .client_saturation = r.client_saturation,
                     .error_msg = if (r.error_msg) |m| allocator.dupe(u8, m) catch null else null,
                 };
             }
@@ -1281,6 +1325,61 @@ test "parseRemoteBuildSha accepts new-binary json and rejects everything else" {
     try std.testing.expectError(error.NoShaField, parseRemoteBuildSha(gpa, "{\"version\":\"0.5.0\"}"));
     try std.testing.expectError(error.NoShaField, parseRemoteBuildSha(gpa, "{\"git_sha\":\"\"}"));
     try std.testing.expectError(error.BadJson, parseRemoteBuildSha(gpa, "{oops}"));
+}
+
+test "remote client diagnostics are copied and remote invalidity remains fail-closed" {
+    const a = std.testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, a,
+        "{\"valid\":false,\"client_samples\":12,\"client_cpu_pct_peak\":399.2,\"client_saturation\":\"critical\"}", .{});
+    defer parsed.deinit();
+
+    var result = NodeResult{
+        .endpoint = .{ .ssh_host = "192.0.2.1", .bind_ip = "192.0.2.1" },
+        .conns = 1,
+        .success = false,
+    };
+    applyRemoteClientMetrics(&result, parsed.value);
+    try std.testing.expectEqual(@as(u64, 12), result.client_samples);
+    try std.testing.expectApproxEqAbs(@as(f64, 399.2), result.client_cpu_pct_peak, 0.001);
+    try std.testing.expectEqualStrings("critical", result.client_saturation);
+    try std.testing.expect(!result.remote_valid);
+
+    var legacy = try std.json.parseFromSlice(std.json.Value, a, "{\"valid\":true}", .{});
+    defer legacy.deinit();
+    var legacy_result = NodeResult{
+        .endpoint = .{ .ssh_host = "192.0.2.2", .bind_ip = "192.0.2.2" },
+        .conns = 1,
+        .success = false,
+    };
+    applyRemoteClientMetrics(&legacy_result, legacy.value);
+    try std.testing.expectEqual(@as(u64, 0), legacy_result.client_samples);
+    try std.testing.expectEqual(@as(f64, 0), legacy_result.client_cpu_pct_peak);
+    try std.testing.expect(legacy_result.remote_valid);
+}
+
+test "distributed client diagnostics sum samples and keep the worst process peak" {
+    var agg = metrics.AggregatedMetrics{};
+    const first = NodeResult{
+        .endpoint = .{ .ssh_host = "192.0.2.1", .bind_ip = "192.0.2.1" },
+        .conns = 25,
+        .success = true,
+        .client_samples = 10,
+        .client_cpu_pct_peak = 220.0,
+        .client_saturation = "warning",
+    };
+    const second = NodeResult{
+        .endpoint = .{ .ssh_host = "192.0.2.2", .bind_ip = "192.0.2.2" },
+        .conns = 25,
+        .success = true,
+        .client_samples = 10,
+        .client_cpu_pct_peak = 399.0,
+        .client_saturation = "critical",
+    };
+    addRemoteClientMetrics(&agg, &first);
+    addRemoteClientMetrics(&agg, &second);
+    try std.testing.expectEqual(@as(u64, 20), agg.client_samples);
+    try std.testing.expectEqual(@as(f64, 399.0), agg.client_cpu_pct_peak);
+    try std.testing.expectEqualStrings("critical", agg.client_saturation);
 }
 
 test "normalizeHostKeyPolicy accepts ssh vocabulary and falls back" {
