@@ -126,6 +126,26 @@ zlbench 输出**区间分位**：
 
 ---
 
+## 11. JSON 输出统一到 stdout（`metrics.printStdout`）
+
+**所有 `--json` 机器可读输出必须走 `metrics.writeStdout` / `printStdout`（`std.c.write(1,...)`），
+而非 `std.debug.print`（后者写 stderr）。** 否则 CI/CD 管道用 `2>/dev/null` 或 `>` 重定向时
+JSON 会丢失。
+
+- `writeStdout(bytes)`：循环 `std.c.write(1, ...)` 直到全部写完，处理短写。
+- `printStdout(fmt, args)`：`bufPrint` 格式化后调用 `writeStdout`，适合已知上限的小 JSON 片段。
+- `AggregatedMetrics.printJson()` / `printJsonWithEnv()`：分段 `bufPrint` 写入 64KB 缓冲，
+  任一段溢出则 **fail-closed 不输出 JSON**（让门禁看到空输出而失败，而非吐半截非法 JSON）。
+- ladder/soak/chaos/capacity/doctor 等场景的 JSON 输出均已统一切换到 `printStdout`。
+- **人类可读的彩色表格/错误消息仍用 `std.debug.print` 输出到 stderr**——这是正确行为，
+  因为 JSON 模式与非 JSON 模式的输出通道应分离。
+
+> 早期版本部分场景用 `std.debug.print` 输出 JSON 到 stderr，导致 CI 用 `2>/dev/null` 
+> 过滤日志时 JSON 一起丢。统一到 stdout 后，`zlbench run --json ... 2>/dev/null` 
+> 只过滤人类可读日志而保留 JSON。
+
+---
+
 ## 口径边界小结
 
 | 能力 | 单机 | 分布式 |

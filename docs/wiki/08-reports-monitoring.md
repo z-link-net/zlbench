@@ -89,7 +89,19 @@ CI 管道友好格式。正确性要点：`target_url` / `host` / `cpu_model` �
 ## 8. 终端输出（`report.zig` / `stats/metrics.zig`）
 
 `metrics.printStdout` 提供 ANSI 彩色实时吞吐与汇总；`--latency` 打印详细分位延迟表。
-`--json` 输出完整机器可读聚合（含分布式 `nodes` 数组、`valid` / `validity_reason`）。
+`--json` 输出完整机器可读聚合（含分布式 `nodes` 数组、`valid` / `validity_reason`、
+`latency_buckets` 稀疏桶串、`latency_co_ms` 连接级分位、`client_saturation` 客户端饱和摘要）。
+
+**输出通道规范**：
+
+| 输出类型 | 通道 | 函数 | 说明 |
+|:---|:---|:---|:---|
+| `--json` 机器可读 JSON | **stdout** (fd=1) | `metrics.writeStdout` / `printStdout` | CI/CD 重定向时不丢 |
+| 人类可读表格/延迟表 | stderr (fd=2) | `std.debug.print` | 非 JSON 模式的默认输出 |
+| 错误/告警消息 | stderr (fd=2) | `std.debug.print` | 不干扰 JSON 解析 |
+
+> `--json` 模式下所有人类可读日志仍输出到 stderr。因此 `zlbench run --json ... 2>/dev/null`
+> 可以干净地只取 JSON，而 `zlbench run ... 2>&1` 可以同时看到 JSON 与日志。
 
 ---
 

@@ -9,10 +9,18 @@
 
 所有场景共用的路由与线程管理：
 
-- 按协议路由到 H1/H2/H3（`engine/worker.zig`）或 WS/gRPC（`WsGrpcThreadCtx`）引擎实例。
-- 每 Worker 线程一个独立 epoll + 连接子集；控制线程周期采样：
-  `procsample`(/proc) + 区间直方图快照 → `report/timeseries`。
+- 按协议路由到 H1/H2/H3（`engine/worker.zig`）或 WS/gRPC（`WsGrpcThreadCtx` 多线程池）。
+- **H1/H2/H3 路径**：`threads` 个 Worker 线程，每线程独立 epoll + 连接子集；
+  连接按 `connections / threads` 向上取整分配（余数分给前几个 Worker）；
+  控制线程周期采样：`procsample`(/proc) + 区间直方图快照 → `report/timeseries`；
+  支持可选 `SampleHook` 回调（soak 用它做区间取样而不重建引擎）。
+- **WS/gRPC 路径**：`runWsGrpcMultiThreaded` 启动 `threads` 个 `WsGrpcThreadCtx` 线程，
+  每线程独立 `runWebSocketEngine`/`runGrpcEngine` 实例（独立 epoll + 连接子集），
+  控制线程 50ms 轮询粒度检查超时与信号，结束时 `stop_flag.store(true)` 通知所有线程收尾，
+  最后聚合各线程 `WorkerMetrics`。注意：WS/gRPC 路径不支持 `SampleHook` 区间回调
+  （退化为单样本，soak 场景会补一个覆盖整轮的样本）。
 - 与 `signals.zig` 协作：SIGINT/SIGTERM 在 tick 点收尾，落**部分报表**而非丢弃。
+  中止时窗口截短到实际结束时刻（`measured_end`），否则 QPS 分母仍是标称时长（虚假低吞吐）。
 - 输出聚合 `WorkerMetrics` 供 SLA/基线判定。
 
 ---

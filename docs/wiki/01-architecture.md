@@ -19,7 +19,8 @@ zlbench 是**单二进制、纯 Zig 原生**的多协议压测平台。本文描
                     │  adaptive/capacity/chaos/transaction)    │
                     ├─────────────────────────────────────────┤
    执行抽象         │ scenarios/runner.zig（多协议路由 + Worker │
-                    │  线程管理 + 时序/采样/饱和）              │
+                    │  线程管理 + 时序/采样/饱和 + WS/gRPC    │
+                    │  多线程池）                               │
                     ├─────────────────────────────────────────┤
    协议引擎         │ engine/ (http1/http2/http3/websocket/     │
                     │  grpc + conn_fsm + worker)               │
@@ -122,7 +123,12 @@ webui.zig    façade：只持有 startServer（监听 / accept / 线程派发）
 - **`job_store.zig`** 解决"历史只活在内存"的问题：ui 重启/崩溃自愈后，`/api/v1/jobs`
   的历史从落盘 JSONL 回放恢复；非终态（QUEUED/RUNNING）在恢复时落成为 FAILED
   （进程已没了，那条任务事实上就是没跑完）。写失败只 WARN，绝不中断压测。
-- **`futex.zig`** 提供跨线程互斥，热路径避免重量级锁。
+  落盘文件超过 1 MiB 触发压缩，只保留最近 512 行（`KEEP_LINES`）。
+- **`futex.zig`** 提供**基于 Linux futex 的 `FutexMutex`**（3 状态协议：
+  0=unlocked / 1=locked fast / 2=contended），快速路径 `cmpxchg` 无争用直接拿锁，
+  慢路径短自旋 32 次 + `futex(WAIT)` 睡眠。锁竞争时线程睡眠而非自旋，高并发 API 请求下
+  避免 CPU 空转；临界区短时仍走快速路径无系统调用开销。替换了早期 `SpinLock` 的
+  CPU 空转问题。
 - 并发上限可用 `ZLBENCH_MAX_CONCURRENT` 覆盖（默认 64）。
 
 ---
@@ -181,3 +187,5 @@ main.zig
 | 分层依赖单向 | WebUI façade→routes→jobs→store→util→primitives，禁止反向 |
 | 结论可判定 | run_id/环境元数据、区间分位、饱和检测、CI + 重复采样，见 [度量](07-metrics-measurement.md) |
 | 诚实标注边界 | 实验性能力（H3、transaction）与近似口径（分布式聚合）在代码与文档双重明示 |
+| JSON 输出统一到 stdout | `--json` 机器可读输出走 `metrics.printStdout`（`std.c.write(1,...)`），非 `std.debug.print`（stderr）；人类可读表格/错误仍用 stderr（正确行为） |
+| 多协议多线程 | H1/H2/H3 走 `engine/worker.zig` per-协议连接数组 + epoll；WS/gRPC 走 `WsGrpcThreadCtx` 多线程池（每线程独立 epoll + 连接子集） |

@@ -48,6 +48,36 @@
 
 `intervalFrom(cur, prev)` 逐桶饱和相减得到区间分布。首个区间以空基线计算。
 
+> 只有存在采样回调（`SampleHook`）时才分配快照槽（`3 × 12KB × workers`）。
+> 没有回调的普通压测路径完全不受影响，`snapshot` 保持 null。
+
+### 1.5 WS/gRPC 多线程路径
+
+WS/gRPC 不走 `engine/worker.zig`，而是走独立的 `runWsGrpcMultiThreaded` 路径：
+
+```
+┌─────────────────────────────────────────────────┐
+│ 控制线程（main / scenario）                      │
+│   ├─ 创建 N 个 WsGrpcThreadCtx（N = min(threads, conns)）│
+│   ├─ 50ms 轮询粒度检查超时与信号（比 H1/H2/H3 更细）   │
+│   ├─ 信号/超时 → stop_flag.store(true) → 全部线程收尾 │
+│   └─ 聚合各线程 WorkerMetrics                      │
+├─────────────────────────────────────────────────┤
+│ WsGrpcThreadCtx-0   WsGrpcThreadCtx-1   ...     │
+│  stop_flag           stop_flag                   │
+│  assigned_conns      assigned_conns              │
+│  wm (WorkerMetrics)  wm                          │
+│  → runWebSocketEngine / runGrpcEngine            │
+│    (独立 epoll + 连接子集)                          │
+└─────────────────────────────────────────────────┘
+```
+
+与 H1/H2/H3 路径的关键差异：
+- **无 `SampleHook` 回调**：不支持区间采样，soak 场景会补一个覆盖整轮的样本。
+- **50ms 轮询粒度**：比 H1/H2/H3 的信号检查更细，确保 Ctrl+C 即时中断。
+- **引擎失败不静默归零**：TLS/结构性错误会打出根因（`[ws worker] engine aborted: ...`），
+  否则 run 只会显示 "zero_requests_sent" 之类的笼统原因。
+
 ---
 
 ## 2. HTTP/1.1 引擎（`engine/http1.zig` + `engine/http1/`）
@@ -326,3 +356,4 @@ ResolvedHost = struct {
 - 场景编排（引擎被谁调用） → [场景编排](05-scenarios.md)
 - 度量统计（引擎如何报指标） → [度量与测量严谨性](07-metrics-measurement.md)
 - 扩展/二次开发 → [开发、构建与测试](18-development-testing.md)
+- 代码约定与 FutexMutex 实现 → [代码约定与贡献指南](23-code-conventions.md)

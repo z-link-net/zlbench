@@ -90,8 +90,11 @@ RFC 6455 非阻塞 epoll 双向流引擎。
 
 - **`proto/websocket_frame.zig`** —— 帧编解码：`Opcode`（continuation/text/binary/close/
   ping/pong）、客户端掩码、SHA1 握手（`Sec-WebSocket-Accept` 计算）。
-- 每 Worker 线程运行独立引擎实例，管理自己的连接子集与 epoll（见 `runner.zig` 的
-  `WsGrpcThreadCtx`）。
+- **多线程模型**：每 Worker 线程运行独立引擎实例，管理自己的连接子集与 epoll
+  （见 `scenarios/runner.zig` 的 `WsGrpcThreadCtx`）。连接按 `connections / threads`
+  分配到各线程，控制线程 50ms 轮询检查超时与信号，结束时 `stop_flag.store(true)`
+  通知所有线程收尾。解决了原单 Worker 路径在高并发下单线程 epoll 无法利用多核的瓶颈。
+- 心跳：`PING_INTERVAL_NS = 10s`，`PONG_TIMEOUT_NS = 5s`（5s 无 pong 判定连接死）。
 - scheme：`ws://` / `wss://`（TLS）。
 
 ---
@@ -104,6 +107,8 @@ RFC 6455 非阻塞 epoll 双向流引擎。
 - **5 字节 Envelope** 编码：压缩标志 + 4 字节大端长度 + 消息体。
 - **`proto/protobuf.zig`** —— 纯 Zig Protobuf 编解码：`WireType`（varint/fixed64/…）
   与 gRPC 帧序列化，零外部 protoc 依赖。
+- **多线程模型**：与 WebSocket 共用 `WsGrpcThreadCtx` 多线程池架构，
+  每线程独立 `runGrpcEngine` 实例。
 - scheme：`grpc://` / `grpcs://`（TLS）。
 
 ---
@@ -123,5 +128,12 @@ RFC 6455 非阻塞 epoll 双向流引擎。
 ## 8. 引擎选型路由
 
 `scenarios/runner.zig` 根据 `Config` 的协议（显式 `-p`/`--hN`/`--ws`/`--grpc`，或从
-scheme/端口 auto 推断）路由到对应引擎主循环；H1/H2/H3 走 `engine/worker.zig` 的
-per-协议连接数组，WS/gRPC 走 `WsGrpcThreadCtx`。详见 [场景编排](05-scenarios.md)。
+scheme/端口 auto 推断）路由到对应引擎主循环：
+
+- **H1/H2/H3** → `engine/worker.zig`：`threads` 个 Worker 线程，每线程独立 epoll +
+  per-协议连接数组 + 原子进度计数器 + 可选直方图快照槽（3 槽轮转 + seq 校验）。
+- **WS/gRPC** → `runWsGrpcMultiThreaded`：`threads` 个 `WsGrpcThreadCtx` 线程池，
+  每线程独立 `runWebSocketEngine`/`runGrpcEngine` 实例 + 独立 epoll + 连接子集，
+  控制线程 50ms 轮询粒度确保 Ctrl+C 即时中断。最后聚合各线程 `WorkerMetrics`。
+
+详见 [场景编排](05-scenarios.md) §0 与 [引擎内部机制](19-engine-internals.md) §1。

@@ -69,6 +69,9 @@
 | **商业报表** | 暗黑玻璃拟态 HTML、OpenMetrics、Grafana JSON、Markdown，零网络/零 CDN 依赖 |
 | **WebUI 大屏** | 单二进制内嵌 HTTP 服务与 60FPS Canvas 实时波形，在线下发/终止/监控 |
 | **CI/CD 门禁** | 阻塞 API + 异步作业队列，SLA 达标 200、违规 412（Fail-Closed 阻断 PR） |
+| **JSON 输出规范** | `--json` 机器可读输出统一走 stdout（`metrics.printStdout`），人类可读表格/错误走 stderr，CI 重定向不丢 JSON |
+| **WS/gRPC 多线程** | WebSocket 与 gRPC 引擎独立多线程池（`WsGrpcThreadCtx`），每线程独立 epoll + 连接子集，充分利用多核 |
+| **FutexMutex** | WebUI 控制面用基于 Linux futex 的互斥量（3 状态协议 + 短自旋 + futex 睡眠），替代 SpinLock 避免 CPU 空转 |
 
 ---
 

@@ -55,7 +55,41 @@ if (h3 and verify_tls) {
 }
 ```
 
-### 1.5 诚实标注
+### 1.5 FutexMutex（WebUI 跨线程互斥）
+
+WebUI 控制面用基于 Linux futex 的 `FutexMutex`（`webui/futex.zig`），
+替代早期的 `SpinLock`：
+
+```zig
+pub const FutexMutex = struct {
+    state: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    // 0 = unlocked, 1 = locked (fast path), 2 = locked + contended
+
+    pub fn lock(self: *FutexMutex) void {
+        // 快速路径：cmpxchg 0→1，无争用直接返回
+        if (self.state.cmpxchgStrong(0, 1, .acquire, .monotonic) == null) return;
+        // 慢路径：短自旋 32 次 → futex WAIT 睡眠
+        ...
+    }
+
+    pub fn unlock(self: *FutexMutex) void {
+        const prev = self.state.swap(0, .release);
+        if (prev == 2) { // 有等待者 → futex WAKE 唤醒一个
+            _ = std.os.linux.futex(..., .{ .cmd = .WAKE, .private = true }, 1, ...);
+        }
+    }
+};
+```
+
+**设计理由**：锁竞争时线程睡眠而非自旋，高并发 API 请求下避免 CPU 空转；
+临界区短时仍走快速路径无系统调用开销。
+
+**Zig 0.16 futex 调用要点**：
+- 需构造 `FUTEX_OP` packed struct：`.{ .cmd = .WAIT, .private = true }`
+- `futex_param4` union：`.{ .timeout = null }`
+- `private = true` 等价 `FUTEX_PRIVATE_FLAG`，内核知道无跨进程共享
+
+### 1.6 诚实标注
 
 实验性能力在代码与文档**双重明示**：
 
@@ -353,6 +387,29 @@ const kind = conn.staged_kind orelse {
     std.log.err("missing staged_kind", .{});
     return;
 };
+```
+
+### 6.5 JSON 输出到错误的通道
+
+```zig
+// ❌ JSON 输出到 stderr，CI 用 2>/dev/null 会丢
+std.debug.print("{{\"qps\":{d}}}\n", .{qps});
+
+// ✅ JSON 输出到 stdout
+metrics.printStdout("{{\"qps\":{d}}}\n", .{qps});
+// 或
+metrics.writeStdout(json_bytes);
+```
+
+### 6.6 热路径用 SpinLock 导致 CPU 空转
+
+```zig
+// ❌ 高并发下自旋锁浪费 CPU
+while (lock_flag.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {}
+
+// ✅ 用 FutexMutex，竞争时睡眠
+futex_mutex.lock();
+defer futex_mutex.unlock();
 ```
 
 ---
