@@ -637,6 +637,7 @@ pub const Http3Conn = struct {
                         now,
                     );
                     if (rv < 0) {
+                        std.debug.print("DEBUG H3 READ_PKT FAILED: rv={d} ({s}) len={d}\n", .{ rv, std.mem.span(c.ngtcp2_strerror(rv)), r });
                         // QUIC 协议/解密致命错误：拆除并重连，避免连接进入破损态继续发包
                         if (self.state == .handshaking) {
                             m.recordConnectErrorAt(time.nanoTimestamp());
