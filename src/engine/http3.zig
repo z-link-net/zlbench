@@ -406,8 +406,7 @@ pub const Http3Conn = struct {
                 slot.sched_ns = m.last_acquired_sched_ns;
                 slot.recv_offset = 0;
                 slot.offered = 0;
-                slot.response.deinit(self.allocator);
-                slot.response = .{};
+                slot.response.reset(self.allocator);
                 self.active_stream_count += 1;
             }
 
@@ -637,6 +636,10 @@ pub const Http3Conn = struct {
                         now,
                     );
                     if (rv < 0) {
+                        if (rv == c.NGTCP2_ERR_DRAINING or rv == c.NGTCP2_ERR_CLOSING) {
+                            self.state = .closed;
+                            return;
+                        }
                         std.debug.print("DEBUG H3 READ_PKT FAILED: rv={d} ({s}) len={d}\n", .{ rv, std.mem.span(c.ngtcp2_strerror(rv)), r });
                         // QUIC 协议/解密致命错误：拆除并重连，避免连接进入破损态继续发包
                         if (self.state == .handshaking) {

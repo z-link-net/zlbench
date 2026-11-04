@@ -153,6 +153,34 @@ pub const Qpack = struct {
         return decodeResponseHeadersWithDyn(data, allocator, null);
     }
 
+    fn isNeededHeader(name: []const u8) bool {
+        return std.mem.eql(u8, name, ":status") or std.ascii.eqlIgnoreCase(name, "content-length");
+    }
+
+    fn applyHeader(result: *DecodedResponseHeaders, saw_regular: *bool, name: []const u8, value: []const u8) !void {
+        if (std.mem.startsWith(u8, name, ":")) {
+            if (saw_regular.*) return error.PseudoHeaderAfterRegular;
+            if (!std.mem.eql(u8, name, ":status")) return error.InvalidPseudoHeader;
+            if (result.status != null or value.len != 3 or !isAsciiDigits(value)) return error.InvalidStatus;
+            const status = std.fmt.parseInt(u16, value, 10) catch return error.InvalidStatus;
+            if (status < 100 or status > 599) return error.InvalidStatus;
+            result.status = status;
+        } else {
+            saw_regular.* = true;
+            if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+                if (result.content_length != null) return error.DuplicateContentLength;
+                if (!isAsciiDigits(value)) return error.InvalidContentLength;
+                result.content_length = std.fmt.parseInt(u64, value, 10) catch return error.InvalidContentLength;
+            }
+        }
+    }
+
+    fn skipString(data: []const u8, start: usize, prefix_bits: u4) !usize {
+        const encoded = try decodePrefixedInteger(data, start, prefix_bits);
+        if (encoded.value > data.len - encoded.next) return error.TruncatedQpack;
+        return encoded.next + encoded.value;
+    }
+
     /// 解码响应头块，可选地使用 QPACK 动态表。
     /// 当 dyn_table 为 null 时，遇到动态表索引返回 error.UnsupportedDynamicQpack（保持向后兼容）。
     /// 当 dyn_table 非 null 时，处理动态表索引引用和带动态名称引用的字面编码。
@@ -177,13 +205,15 @@ pub const Qpack = struct {
 
         var fixed = std.heap.FixedBufferAllocator.init(&resp_backing);
         const a = fixed.allocator();
-        var headers: std.ArrayListUnmanaged(qpack_decoder.Header) = .empty;
         var owned: std.ArrayListUnmanaged([]const u8) = .empty;
         defer {
             for (owned.items) |str| a.free(str);
-            headers.deinit(a);
             owned.deinit(a);
         }
+
+        var result = DecodedResponseHeaders{};
+        var saw_regular = false;
+
         while (pos < data.len) {
             const b = data[pos];
             if ((b & 0xc0) == 0xc0) {
@@ -192,59 +222,56 @@ pub const Qpack = struct {
                 pos = integer.next;
                 if (integer.value >= qpack_decoder.STATIC_TABLE.len) return error.InvalidStaticIndex;
                 const entry = qpack_decoder.STATIC_TABLE[integer.value];
-                try headers.append(a, .{ .name = entry.name, .value = entry.value });
+                try applyHeader(&result, &saw_regular, entry.name, entry.value);
             } else if ((b & 0xd0) == 0x50) {
                 // Literal Field Line with Name Reference - Static (0101xxxx)
                 const integer = try decodePrefixedInteger(data, pos, 4);
                 pos = integer.next;
                 if (integer.value >= qpack_decoder.STATIC_TABLE.len) return error.InvalidStaticIndex;
-                const value = try decodeString(data, pos, 7, 0x80, a, &owned);
-                pos = value.next;
-                try headers.append(a, .{ .name = qpack_decoder.STATIC_TABLE[integer.value].name, .value = value.bytes });
+                const name = qpack_decoder.STATIC_TABLE[integer.value].name;
+                if (isNeededHeader(name)) {
+                    const value = try decodeString(data, pos, 7, 0x80, a, &owned);
+                    pos = value.next;
+                    try applyHeader(&result, &saw_regular, name, value.bytes);
+                } else {
+                    pos = try skipString(data, pos, 7);
+                    saw_regular = true;
+                }
             } else if ((b & 0xe0) == 0x20) {
                 // Literal Field Line without Name Reference (001xxxxx)
                 const name = try decodeString(data, pos, 3, 0x08, a, &owned);
                 pos = name.next;
-                const value = try decodeString(data, pos, 7, 0x80, a, &owned);
-                pos = value.next;
-                try headers.append(a, .{ .name = name.bytes, .value = value.bytes });
+                if (isNeededHeader(name.bytes)) {
+                    const value = try decodeString(data, pos, 7, 0x80, a, &owned);
+                    pos = value.next;
+                    try applyHeader(&result, &saw_regular, name.bytes, value.bytes);
+                } else {
+                    pos = try skipString(data, pos, 7);
+                    if (!std.mem.startsWith(u8, name.bytes, ":")) saw_regular = true;
+                }
             } else if ((b & 0xc0) == 0x80) {
                 // Indexed Field Line - Dynamic (10xxxxxx) — 需要动态表
                 if (dyn_table == null) return error.UnsupportedDynamicQpack;
                 const integer = try decodePrefixedInteger(data, pos, 6);
                 pos = integer.next;
                 const entry = dyn_table.?.lookup(integer.value) orelse return error.InvalidDynamicIndex;
-                try headers.append(a, .{ .name = entry.name, .value = entry.value });
+                try applyHeader(&result, &saw_regular, entry.name, entry.value);
             } else if ((b & 0xf0) == 0x40) {
                 // Literal Field Line with Name Reference - Dynamic (0100xxxx)
                 if (dyn_table == null) return error.UnsupportedDynamicQpack;
                 const integer = try decodePrefixedInteger(data, pos, 4);
                 pos = integer.next;
                 const entry = dyn_table.?.lookup(integer.value) orelse return error.InvalidDynamicIndex;
-                const value = try decodeString(data, pos, 7, 0x80, a, &owned);
-                pos = value.next;
-                try headers.append(a, .{ .name = entry.name, .value = value.bytes });
+                if (isNeededHeader(entry.name)) {
+                    const value = try decodeString(data, pos, 7, 0x80, a, &owned);
+                    pos = value.next;
+                    try applyHeader(&result, &saw_regular, entry.name, value.bytes);
+                } else {
+                    pos = try skipString(data, pos, 7);
+                    saw_regular = true;
+                }
             } else {
                 return error.UnsupportedDynamicQpack;
-            }
-        }
-        var result = DecodedResponseHeaders{};
-        var saw_regular = false;
-        for (headers.items) |header| {
-            if (std.mem.startsWith(u8, header.name, ":")) {
-                if (saw_regular) return error.PseudoHeaderAfterRegular;
-                if (!std.mem.eql(u8, header.name, ":status")) return error.InvalidPseudoHeader;
-                if (result.status != null or header.value.len != 3 or !isAsciiDigits(header.value)) return error.InvalidStatus;
-                const status = std.fmt.parseInt(u16, header.value, 10) catch return error.InvalidStatus;
-                if (status < 100 or status > 599) return error.InvalidStatus;
-                result.status = status;
-            } else {
-                saw_regular = true;
-                if (std.ascii.eqlIgnoreCase(header.name, "content-length")) {
-                    if (result.content_length != null) return error.DuplicateContentLength;
-                    if (!isAsciiDigits(header.value)) return error.InvalidContentLength;
-                    result.content_length = std.fmt.parseInt(u64, header.value, 10) catch return error.InvalidContentLength;
-                }
             }
         }
         _ = allocator;

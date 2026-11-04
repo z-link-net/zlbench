@@ -20,16 +20,14 @@ pub const StreamSlot = struct {
 };
 
 pub fn prepareStreamSlot(slot: *StreamSlot, stream_id: i64, start_ns: u64, sched_ns: u64, measured: bool, allocator: std.mem.Allocator) void {
-    slot.response.deinit(allocator);
-    slot.* = .{
-        .stream_id = stream_id,
-        .start_ns = start_ns,
-        .sched_ns = sched_ns,
-        .active = true,
-        .measured = measured,
-        .recv_offset = 0,
-        .response = .{},
-    };
+    slot.response.reset(allocator);
+    slot.stream_id = stream_id;
+    slot.start_ns = start_ns;
+    slot.sched_ns = sched_ns;
+    slot.active = true;
+    slot.measured = measured;
+    slot.recv_offset = 0;
+    slot.offered = 0;
 }
 
 pub fn retireStreamSlot(slot: *StreamSlot, allocator: std.mem.Allocator) void {

@@ -167,6 +167,19 @@ pub const H3ResponseParser = struct {
         self.header_len = 0;
     }
 
+    pub fn reset(self: *H3ResponseParser, allocator: std.mem.Allocator) void {
+        self.deinit(allocator);
+        self.state = .frame_type;
+        self.varint_have = 0;
+        self.varint_need = 0;
+        self.frame_type = 0;
+        self.frame_remaining = 0;
+        self.final_status = 0;
+        self.seen_trailers = false;
+        self.content_length = null;
+        self.data_bytes = 0;
+    }
+
     fn decodeQuicVarint(bytes: []const u8) u64 {
         var value: u64 = bytes[0] & 0x3f;
         for (bytes[1..]) |byte| value = (value << 8) | byte;
