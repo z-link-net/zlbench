@@ -126,33 +126,11 @@ pub fn recvCryptoDataCallback(
 
         // 解码对端 QUIC 传输参数
         if (self.tls.server_transport_params) |stp| {
-            var decoded: c.ngtcp2_transport_params = undefined;
-            const tp_rv = c.ngtcp2_transport_params_decode_versioned(c.NGTCP2_TRANSPORT_PARAMS_VERSION, &decoded, stp.ptr, stp.len);
-            std.debug.print("DEBUG H3 tp_rv={d} orig_dcid_present={d} orig_dcid={x} init_scid_present={d} init_scid={x} max_payload={d} act_limit={d}\n", .{
-                tp_rv,
-                decoded.original_dcid_present,
-                decoded.original_dcid.data[0..decoded.original_dcid.datalen],
-                decoded.initial_scid_present,
-                decoded.initial_scid.data[0..decoded.initial_scid.datalen],
-                decoded.max_udp_payload_size,
-                decoded.active_connection_id_limit,
-            });
-            const client_init_dcid = c.ngtcp2_conn_get_client_initial_dcid(conn.?);
-            const client_cur_dcid = c.ngtcp2_conn_get_dcid(conn.?);
-            if (client_init_dcid) |cid| {
-                std.debug.print("DEBUG H3 client_init_dcid={x}\n", .{cid.*.data[0..cid.*.datalen]});
-            }
-            if (client_cur_dcid) |cid| {
-                std.debug.print("DEBUG H3 client_cur_dcid={x}\n", .{cid.*.data[0..cid.*.datalen]});
-            }
-
             const dec_rv = c.ngtcp2_conn_decode_and_set_remote_transport_params(conn.?, stp.ptr, stp.len);
             if (dec_rv != 0) {
-                std.debug.print("DEBUG H3 decode_and_set_remote_transport_params failed: dec_rv={d} ({s})\n", .{ dec_rv, std.mem.span(c.ngtcp2_strerror(dec_rv)) });
                 return c.NGTCP2_ERR_CRYPTO;
             }
         } else {
-            std.debug.print("DEBUG H3 server_transport_params is null\n", .{});
             return c.NGTCP2_ERR_CRYPTO;
         }
 
