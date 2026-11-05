@@ -79,6 +79,13 @@ fn sharedCryptoProvider() !*cp.DefaultCryptoProvider {
     return shared_prov.?;
 }
 
+pub const PendingPacket = struct {
+    bytes: [1500]u8 = undefined,
+    len: usize = 0,
+    first_slot: ?*StreamSlot = null,
+    stream_id: i64 = -1,
+};
+
 pub const Http3Conn = struct {
     id: usize,
     fd: c_int = -1,
@@ -91,6 +98,7 @@ pub const Http3Conn = struct {
     remote_sa: c.sockaddr_storage = undefined,
     bind_ip: ?[]const u8 = null,
     host: []const u8,
+    verify_tls: bool = false,
     path: []const u8,
 
     /// 内核 socket 收发缓冲（0 = 协议默认 4MB）。由 worker 按 --sock-buf 注入。
@@ -109,12 +117,6 @@ pub const Http3Conn = struct {
     active_stream_count: usize = 0,
     stream_slots: []StreamSlot,
     awaiting_rate: bool = false,
-    // fillStreams 批处理暂存：sendmmsg 成功才提交 active/requests_sent，失败回滚流（P0-4）
-    fill_pend_sid: [16]i64 = undefined,
-    fill_pend_slot: [16]?*StreamSlot = undefined,
-    fill_pend_sched: [16]u64 = undefined,
-    fill_pend_first: [16]bool = undefined,
-
     // 复用的 msghdr/iovec 表：mmsghdr 的 hdr 字段（name/namelen/flags）只需
     // 初始化一次，避免每轮 fillStreams/driveSend/driveRead 都清零 16x64B
     // （perf 实测 compiler_rt.memset 占压测进程 4.3% CPU）。
@@ -146,7 +148,11 @@ pub const Http3Conn = struct {
 
     hs_start_ns: u64 = 0,
     hs_done: bool = false,
+    pending_packets: ?*[16]PendingPacket = null,
+    pending_count: usize = 0,
     control_streams_opened: bool = false,
+    control_stream_ids: [3]i64 = .{ -1, -1, -1 },
+    control_stream_offsets: [3]usize = .{ 0, 0, 0 },
     // 连接级指数退避与超时检测
     reconnect_attempts: u32 = 0,
     next_retry_ns: u64 = 0,
@@ -272,6 +278,7 @@ pub const Http3Conn = struct {
         }
         self.qpack_dyn_table.deinit(self.allocator);
         self.hs_flight.deinit(self.allocator);
+        if (self.pending_packets) |p| self.allocator.destroy(p);
         if (self.req_stream.len > 0) self.allocator.free(self.req_stream);
         // crypto_prov 是进程内单例，不随连接销毁（见 sharedCryptoProvider）
         self.allocator.free(self.stream_slots);
@@ -350,6 +357,51 @@ pub const Http3Conn = struct {
         try self.driveSend(epoll_fd, m);
     }
 
+    pub fn ensurePendingPackets(self: *Http3Conn) !void {
+        if (self.pending_packets == null) self.pending_packets = try self.allocator.create([16]PendingPacket);
+    }
+
+    /// Retain unsent datagrams, which ngtcp2 has already registered in flight.
+    pub fn flushPendingPackets(self: *Http3Conn, m: *metrics.WorkerMetrics) void {
+        self.flushPendingPacketsWith(m, struct {
+            fn send(fd: c_int, msgs: *[16]linux.mmsghdr, count: u32) usize {
+                return linux.sendmmsg(fd, msgs, count, 0);
+            }
+        }.send);
+    }
+
+    fn flushPendingPacketsWith(self: *Http3Conn, m: *metrics.WorkerMetrics, comptime send: fn (c_int, *[16]linux.mmsghdr, u32) usize) void {
+        if (self.pending_count == 0) return;
+        const packets = self.pending_packets.?;
+        for (0..self.pending_count) |i| {
+            self.send_iovs[i].base = &packets[i].bytes;
+            self.send_iovs[i].len = packets[i].len;
+            self.send_msgs[i].hdr.iov = @ptrCast(&self.send_iovs[i]);
+            self.send_msgs[i].hdr.iovlen = 1;
+            self.send_msgs[i].len = 0;
+        }
+        const result = send(self.fd, &self.send_msgs, @intCast(self.pending_count));
+        if (linux.errno(result) != .SUCCESS) {
+            if (linux.errno(result) != .AGAIN and linux.errno(result) != .INTR) m.recordReadWriteErrorAt(time.nanoTimestamp());
+            return;
+        }
+        const sent: usize = @min(result, self.pending_count);
+        const now = time.nanoTimestamp();
+        const counted = m.isMeasurementOpenAt(now);
+        for (0..sent) |i| {
+            if (packets[i].first_slot) |slot| {
+                if (slot.active and slot.stream_id == packets[i].stream_id) {
+                    slot.start_ns = now;
+                    slot.measured = counted;
+                    if (counted) m.requests_sent += 1;
+                }
+            }
+            if (counted) m.bytes_sent += self.send_msgs[i].len;
+        }
+        std.mem.copyForwards(PendingPacket, packets[0 .. self.pending_count - sent], packets[sent..self.pending_count]);
+        self.pending_count -= sent;
+    }
+
     /// 发射 HTTP/3 请求流，填充在途并发槽位。
     ///
     /// ngtcp2 writev_stream 的三态语义必须严格区分：
@@ -368,14 +420,21 @@ pub const Http3Conn = struct {
     /// 留在槽位里，下一轮从 offered=0 重试；首包已发出的流续传剩余字节。
     pub fn fillStreams(self: *Http3Conn, m: *metrics.WorkerMetrics) void {
         if (self.state != .active or self.conn == null) return;
-        openControlStreams(self);
+        self.ensurePendingPackets() catch {
+            m.recordReadWriteErrorAt(time.nanoTimestamp());
+            return;
+        };
+        self.flushPendingPackets(m);
+        if (self.pending_count != 0) return;
+        openControlStreams(self, m);
+        if (!self.control_streams_opened or self.pending_count != 0) return;
 
         const now = time.nanoTimestamp();
         if (m.measurement_end_ns != 0 and now >= m.measurement_end_ns) return;
 
         const req_len = self.req_stream_len;
         const BATCH_SIZE = 16;
-        var pkt_bufs: [BATCH_SIZE][1500]u8 = undefined;
+        const pkt_bufs = self.pending_packets.?;
         var batch_count: usize = 0;
 
         stream_loop: for (self.stream_slots) |*slot| {
@@ -414,8 +473,10 @@ pub const Http3Conn = struct {
             // 循环 writev_stream 生成该流剩余请求字节的包
             while (slot.offered < req_len) {
                 if (batch_count >= BATCH_SIZE) {
-                    self.flushRequestBatch(m, batch_count);
+                    self.pending_count = batch_count;
+                    self.flushPendingPackets(m);
                     batch_count = 0;
+                    if (self.pending_count != 0) break :stream_loop;
                     if (m.measurement_end_ns != 0 and time.nanoTimestamp() >= m.measurement_end_ns) break :stream_loop;
                 }
                 var vecs: [1]c.ngtcp2_vec = undefined;
@@ -429,8 +490,8 @@ pub const Http3Conn = struct {
                     &self.path_info,
                     c.NGTCP2_PKT_INFO_VERSION,
                     null,
-                    &pkt_bufs[batch_count],
-                    pkt_bufs[batch_count].len,
+                    &pkt_bufs[batch_count].bytes,
+                    pkt_bufs[batch_count].bytes.len,
                     &pdatalen,
                     c.NGTCP2_WRITE_STREAM_FLAG_FIN,
                     slot.stream_id,
@@ -453,15 +514,9 @@ pub const Http3Conn = struct {
                 const is_first_data_packet = carries_data and slot.offered == 0;
                 if (carries_data) slot.offered += @intCast(pdatalen);
 
-                self.send_iovs[batch_count].base = &pkt_bufs[batch_count];
-                self.send_iovs[batch_count].len = @intCast(nwrite);
-                self.send_msgs[batch_count].hdr.iov = @ptrCast(&self.send_iovs[batch_count]);
-                self.send_msgs[batch_count].hdr.iovlen = 1;
-                self.send_msgs[batch_count].len = 0;
-                self.fill_pend_sid[batch_count] = slot.stream_id;
-                self.fill_pend_slot[batch_count] = slot;
-                self.fill_pend_sched[batch_count] = slot.sched_ns;
-                self.fill_pend_first[batch_count] = is_first_data_packet;
+                pkt_bufs[batch_count].len = @intCast(nwrite);
+                pkt_bufs[batch_count].first_slot = if (is_first_data_packet) slot else null;
+                pkt_bufs[batch_count].stream_id = slot.stream_id;
                 batch_count += 1;
 
                 if (!carries_data) break; // 控制包：该流数据暂不可发，等下一轮
@@ -470,40 +525,13 @@ pub const Http3Conn = struct {
         }
 
         if (batch_count > 0) {
-            self.flushRequestBatch(m, batch_count);
+            self.pending_count = batch_count;
+            self.flushPendingPackets(m);
         }
         _ = c.ngtcp2_conn_update_pkt_tx_time(self.conn.?, now);
 
         // 续传待办计数：worker 只看 active_stream_count 会漏掉"槽位满但流没写完"
         self.resume_pending = slots_mod.countPendingRequests(self.stream_slots, req_len);
-    }
-
-    /// 提交一批已由 writev_stream 生成的数据包。
-    ///
-    /// sendmmsg 部分成功时不做任何回滚：ngtcp2 已把这些包计入 in-flight，
-    /// PTO 会重传；槽位保持 active 且 offered 已推进，下一轮 fillStreams
-    /// 续发剩余字节。绝不能 shutdown —— 那正是 open/reset 风暴的根因。
-    fn flushRequestBatch(self: *Http3Conn, m: *metrics.WorkerMetrics, count: usize) void {
-        if (count == 0) return;
-        const sent_at = time.nanoTimestamp();
-        const counted = m.isMeasurementOpenAt(sent_at);
-
-        const sent_raw = linux.sendmmsg(self.fd, &self.send_msgs, @intCast(count), 0);
-        var ok: usize = 0;
-        if (linux.errno(sent_raw) == .SUCCESS) ok = @intCast(sent_raw);
-        if (ok > count) ok = count;
-
-        var i: usize = 0;
-        while (i < ok) : (i += 1) {
-            if (self.fill_pend_first[i]) {
-                if (self.fill_pend_slot[i]) |slot| {
-                    slot.start_ns = sent_at;
-                    slot.measured = counted;
-                    if (slot.measured) m.requests_sent += 1;
-                }
-            }
-            if (counted) m.bytes_sent += @intCast(self.send_msgs[i].len);
-        }
     }
 
     /// 按 stream_id 定位槽位。用环形起点而非全量扫描：流完成顺序接近槽位
@@ -535,6 +563,9 @@ pub const Http3Conn = struct {
     pub fn driveSend(self: *Http3Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) anyerror!void {
         _ = epoll_fd;
         if (self.conn == null) return;
+        try self.ensurePendingPackets();
+        self.flushPendingPackets(m);
+        if (self.pending_count != 0) return;
 
         // 处理 ngtcp2 定时器到期（PTO/loss detection 等）
         const expiry = c.ngtcp2_conn_get_expiry(self.conn.?);
@@ -545,9 +576,9 @@ pub const Http3Conn = struct {
         }
 
         const BATCH_SIZE = 16;
-        var pkt_bufs: [BATCH_SIZE][1500]u8 = undefined;
+        const pkt_bufs = self.pending_packets.?;
 
-        while (true) {
+        for (0..64) |_| {
             var count: usize = 0;
             while (count < BATCH_SIZE) {
                 const nwrite = c.ngtcp2_conn_write_pkt_versioned(
@@ -555,36 +586,22 @@ pub const Http3Conn = struct {
                     &self.path_info,
                     c.NGTCP2_PKT_INFO_VERSION,
                     null,
-                    &pkt_bufs[count],
-                    pkt_bufs[count].len,
+                    &pkt_bufs[count].bytes,
+                    pkt_bufs[count].bytes.len,
                     now,
                 );
                 if (nwrite <= 0) break;
 
-                self.send_iovs[count].base = &pkt_bufs[count];
-                self.send_iovs[count].len = @intCast(nwrite);
-                self.send_msgs[count].hdr.iov = @ptrCast(&self.send_iovs[count]);
-                self.send_msgs[count].hdr.iovlen = 1;
-                self.send_msgs[count].len = 0;
+                pkt_bufs[count].len = @intCast(nwrite);
+                pkt_bufs[count].first_slot = null;
                 count += 1;
             }
 
             if (count == 0) break;
 
-            const sent = linux.sendmmsg(self.fd, &self.send_msgs, @intCast(count), 0);
-            const err = linux.errno(sent);
-            if (err != .SUCCESS) {
-                if (err == .AGAIN) break;
-                m.recordReadWriteErrorAt(time.nanoTimestamp());
-                break;
-            }
-
-            // 每批只取一次时间戳：原来每包一次 clock_gettime 是纯热路径浪费
-            if (m.isMeasurementOpenAt(time.nanoTimestamp())) {
-                for (0..sent) |i| m.bytes_sent += @intCast(self.send_msgs[i].len);
-            }
-
-            if (sent < count) break;
+            self.pending_count = count;
+            self.flushPendingPackets(m);
+            if (self.pending_count != 0) break;
         }
     }
 
@@ -754,7 +771,10 @@ pub const Http3Conn = struct {
         }
         self.state = .closed;
         self.active_stream_count = 0;
+        self.pending_count = 0;
         self.control_streams_opened = false;
+        self.control_stream_ids = .{ -1, -1, -1 };
+        self.control_stream_offsets = .{ 0, 0, 0 };
         self.qpack_dyn_table.clear(self.allocator);
         self.hs_flight.clearRetainingCapacity();
         self.last_activity_ns = 0;
@@ -763,3 +783,38 @@ pub const Http3Conn = struct {
         }
     }
 };
+
+test "pending UDP packets survive EAGAIN and partial submission" {
+    const a = std.testing.allocator;
+    var conn = try Http3Conn.initDefault(a, 0, "127.0.0.1", 443, null, "/", "localhost", 2);
+    defer conn.deinit();
+    try conn.ensurePendingPackets();
+    var m = metrics.WorkerMetrics{ .measurement_active = true };
+    var first = StreamSlot{ .active = true, .stream_id = 0 };
+    var second = StreamSlot{ .active = true, .stream_id = 4 };
+    const q = conn.pending_packets.?;
+    q[0] = .{ .len = 1, .first_slot = &first, .stream_id = 0 };
+    q[1] = .{ .len = 1, .first_slot = &second, .stream_id = 4 };
+    q[0].bytes[0] = 42;
+    q[1].bytes[0] = 43;
+    conn.pending_count = 2;
+    conn.flushPendingPacketsWith(&m, struct {
+        fn send(_: c_int, _: *[16]linux.mmsghdr, _: u32) usize { return @bitCast(@as(isize, -11)); }
+    }.send);
+    try std.testing.expectEqual(@as(usize, 2), conn.pending_count);
+    try std.testing.expectEqual(@as(u64, 0), m.requests_sent);
+    conn.flushPendingPacketsWith(&m, struct {
+        fn send(_: c_int, msgs: *[16]linux.mmsghdr, _: u32) usize { msgs[0].len = 1; return 1; }
+    }.send);
+    try std.testing.expectEqual(@as(usize, 1), conn.pending_count);
+    try std.testing.expectEqual(@as(u8, 43), q[0].bytes[0]);
+    try std.testing.expectEqual(@as(u64, 1), m.requests_sent);
+    try std.testing.expect(first.measured);
+    try std.testing.expect(!second.measured);
+    conn.flushPendingPacketsWith(&m, struct {
+        fn send(_: c_int, msgs: *[16]linux.mmsghdr, _: u32) usize { msgs[0].len = 1; return 1; }
+    }.send);
+    try std.testing.expectEqual(@as(usize, 0), conn.pending_count);
+    try std.testing.expectEqual(@as(u64, 2), m.requests_sent);
+    try std.testing.expect(second.measured);
+}

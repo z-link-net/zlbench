@@ -126,6 +126,7 @@ pub const Worker = struct {
                     config.data,
                 );
                 w.http3_conns.?[i].sock_buf_bytes = sockBufBytes(config);
+                w.http3_conns.?[i].verify_tls = config.verify_tls;
             }
         } else if (config.proto == .h2) {
             w.http2_conns = try allocator.alloc(http2.Http2Conn, conns_for_this_worker);
@@ -344,7 +345,7 @@ pub const Worker = struct {
                         if (needs_fill) {
                             conn.fillStreams(&self.metrics);
                         }
-                        if (needs_fill or timer_expired) {
+                        if (needs_fill or timer_expired or conn.pending_count > 0) {
                             conn.driveSend(self.epoll_fd, &self.metrics) catch {};
                         }
                     } else if (conn.state == .handshaking) {

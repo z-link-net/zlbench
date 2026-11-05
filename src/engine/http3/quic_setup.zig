@@ -128,81 +128,38 @@ pub fn initNgtcp2Client(self: *Http3Conn, m: *metrics.WorkerMetrics) !void {
 ///   - SETTINGS_QPACK_BLOCKED_STREAMS (0x07) = 100
 /// 这让服务端知道客户端可以解码动态表引用，从而在响应中复用动态表条目，
 /// 减少 benchmark 高并发场景下的响应头字节开销。
-pub fn openControlStreams(self: *Http3Conn) void {
+// ngtcp2 retains stream data until acknowledgment. These bytes must outlive
+// every connection and its retransmissions.
+const control_payload = [_]u8{ 0x00, 0x04, 0x0b, 0x01, 0x50, 0x00, 0x07, 0x40, 0x64, 0x06, 0x80, 0x00, 0x40, 0x00 };
+const encoder_payload = [_]u8{0x02};
+const decoder_payload = [_]u8{0x03};
+const control_payloads = [_][]const u8{ &control_payload, &encoder_payload, &decoder_payload };
+
+pub fn openControlStreams(self: *Http3Conn, m: *metrics.WorkerMetrics) void {
     if (self.control_streams_opened or self.conn == null) return;
-    self.control_streams_opened = true;
-
-    // HTTP/3 SETTINGS 帧 (RFC 9114 §7.2.4)
-    // 帧 type=0x04, length=变长, payload=键值对
-    // 键值对格式: identifier(QUIC varint) + value(QUIC varint)
-    // QUIC varint (RFC 9000 §16): 2-bit length prefix + N-bit value
-    //   < 64      → 1 byte (00xxxxxx)
-    //   < 16384   → 2 bytes (01xxxxxx xxxxxxxx)
-    //   < 2^30    → 4 bytes (10xxxxxx ...)
-    //
-    //   0x01 = SETTINGS_QPACK_MAX_TABLE_CAPACITY = 4096 → 0x50, 0x00
-    //   0x07 = SETTINGS_QPACK_BLOCKED_STREAMS = 100     → 0x40, 0x64
-    //   0x06 = SETTINGS_MAX_FIELD_SECTION_SIZE = 16384  → 0x80, 0x00, 0x40, 0x00
-    const settings_payload = [_]u8{
-        0x01, // identifier: QPACK_MAX_TABLE_CAPACITY (1-byte varint)
-        0x50, 0x00, // value: 4096 (2-byte QUIC varint)
-        0x07, // identifier: QPACK_BLOCKED_STREAMS (1-byte varint)
-        0x40, 0x64, // value: 100 (2-byte QUIC varint)
-        0x06, // identifier: MAX_FIELD_SECTION_SIZE (1-byte varint)
-        0x80, 0x00, 0x40, 0x00, // value: 16384 (4-byte QUIC varint)
-    };
-    // SETTINGS 帧 payload 长度 = 12 字节 → 1-byte varint: 0x0c
-    const control_stream_payload = [_]u8{ 0x00, 0x04, 0x0c } ++ settings_payload;
-
-    const payloads = [_][]const u8{
-        &control_stream_payload, // Control Stream + SETTINGS(含 QPACK 配置)
-        &[_]u8{0x02}, // QPACK Encoder stream type
-        &[_]u8{0x03}, // QPACK Decoder stream type
-    };
-
-    var pkt_bufs: [3][1500]u8 = undefined;
-    var iovs: [3]std.posix.iovec = undefined;
-    var msgs: [3]linux.mmsghdr = std.mem.zeroes([3]linux.mmsghdr);
-    var count: usize = 0;
     const now = time.nanoTimestamp();
-
-    for (payloads) |pl| {
-        var stream_id: i64 = -1;
-        if (c.ngtcp2_conn_open_uni_stream(self.conn.?, &stream_id, null) != 0) continue;
-        var vec = c.ngtcp2_vec{ .base = @constCast(pl.ptr), .len = pl.len };
-        var pdatalen: c.ngtcp2_ssize = 0;
-        const nwrite = c.ngtcp2_conn_writev_stream_versioned(
-            self.conn.?,
-            &self.path_info,
-            c.NGTCP2_PKT_INFO_VERSION,
-            null,
-            &pkt_bufs[count],
-            pkt_bufs[count].len,
-            &pdatalen,
-            c.NGTCP2_WRITE_STREAM_FLAG_NONE,
-            stream_id,
-            &vec,
-            1,
-            now,
-        );
-        if (nwrite <= 0 or pdatalen <= 0) continue;
-        iovs[count].base = &pkt_bufs[count];
-        iovs[count].len = @intCast(nwrite);
-        msgs[count].hdr.iov = @ptrCast(&iovs[count]);
-        msgs[count].hdr.iovlen = 1;
-        count += 1;
-    }
-
-    if (count > 0) {
-        const sent = linux.sendmmsg(self.fd, &msgs, @intCast(count), 0);
-        if (linux.errno(sent) == .SUCCESS) {
-            if (self.metrics) |m| {
-                var i: usize = 0;
-                while (i < sent) : (i += 1) {
-                    m.recordBytesSentAt(@intCast(msgs[i].len), time.nanoTimestamp());
-                }
-            }
+    for (control_payloads, 0..) |payload, i| {
+        if (self.control_stream_ids[i] < 0) {
+            var id: i64 = -1;
+            if (c.ngtcp2_conn_open_uni_stream(self.conn.?, &id, null) != 0) return;
+            self.control_stream_ids[i] = id;
+        }
+        while (self.control_stream_offsets[i] < payload.len) {
+            const packet = &self.pending_packets.?[0];
+            const tail = payload[self.control_stream_offsets[i]..];
+            var vec = c.ngtcp2_vec{ .base = @constCast(tail.ptr), .len = tail.len };
+            var consumed: c.ngtcp2_ssize = -1;
+            const nwrite = c.ngtcp2_conn_writev_stream_versioned(self.conn.?, &self.path_info, c.NGTCP2_PKT_INFO_VERSION, null, &packet.bytes, packet.bytes.len, &consumed, c.NGTCP2_WRITE_STREAM_FLAG_NONE, self.control_stream_ids[i], &vec, 1, now);
+            if (nwrite <= 0) return;
+            if (consumed > 0) self.control_stream_offsets[i] += @intCast(consumed);
+            packet.len = @intCast(nwrite);
+            packet.first_slot = null;
+            self.pending_count = 1;
+            self.flushPendingPackets(m);
+            _ = c.ngtcp2_conn_update_pkt_tx_time(self.conn.?, now);
+            if (self.pending_count != 0) return;
+            if (consumed <= 0) return;
         }
     }
-    _ = c.ngtcp2_conn_update_pkt_tx_time(self.conn.?, now);
+    self.control_streams_opened = true;
 }

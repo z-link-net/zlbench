@@ -20,7 +20,36 @@ pub const QuicKeySet = struct {
     hp: [16]u8 = undefined,
 };
 
+fn parseEncryptedExtensions(data: []const u8) ![]const u8 {
+    if (data.len < 2) return error.InvalidEncryptedExtensions;
+    const ext_len = std.mem.readInt(u16, data[0..2], .big);
+    if (ext_len != data.len - 2) return error.InvalidEncryptedExtensions;
+    var pos: usize = 2;
+    var alpn = false;
+    var params: ?[]const u8 = null;
+    while (pos < data.len) {
+        if (data.len - pos < 4) return error.InvalidEncryptedExtensions;
+        const ty = std.mem.readInt(u16, data[pos..][0..2], .big);
+        const len = std.mem.readInt(u16, data[pos + 2 ..][0..2], .big);
+        pos += 4;
+        if (len > data.len - pos) return error.InvalidEncryptedExtensions;
+        const value = data[pos..][0..len];
+        if (ty == 0x10) {
+            if (alpn or !std.mem.eql(u8, value, &.{ 0, 3, 2, 'h', '3' })) return error.InvalidAlpn;
+            alpn = true;
+        } else if (ty == 0x39 or ty == 0xffa5) {
+            if (params != null) return error.InvalidEncryptedExtensions;
+            params = value;
+        }
+        pos += len;
+    }
+    if (!alpn) return error.InvalidAlpn;
+    return params orelse error.MissingTransportParameters;
+}
+
 pub const QuicClientTls = struct {
+    verify_tls: bool = false,
+    peer_name: []const u8 = "",
     priv_key: [32]u8 = undefined,
     pub_key: [32]u8 = undefined,
     transcript: Sha256,
@@ -217,46 +246,55 @@ pub const QuicClientTls = struct {
     pub fn processServerHello(self: *QuicClientTls, sh: []const u8) !void {
         if (sh.len < 4 + 2 + 32) return error.ServerHelloTooShort;
         if (sh[0] != 0x02) return error.NotServerHello;
-
-        // 累加 ServerHello 到 transcript 哈希
-        self.transcript.update(sh);
+        const hs_len = (@as(usize, sh[1]) << 16) | (@as(usize, sh[2]) << 8) | sh[3];
+        if (hs_len != sh.len - 4 or sh[4] != 3 or sh[5] != 3) return error.ServerHelloMalformed;
 
         // 在 ServerHello 中定位 key_share extension (0x0033) 获取服务端的 X25519 公钥
         var pos: usize = 4 + 2 + 32; // 跳过 header + version + random
         if (pos >= sh.len) return error.ServerHelloMalformed;
         const session_id_len = sh[pos];
-        pos += 1 + session_id_len;
-        pos += 2; // cipher_suite
-        pos += 1; // compression
+        pos += 1;
+        if (session_id_len != 0 or sh.len - pos < 3) return error.ServerHelloMalformed;
+        if (std.mem.readInt(u16, sh[pos..][0..2], .big) != 0x1301 or sh[pos + 2] != 0) return error.ServerHelloMalformed;
+        pos += 3;
 
         if (pos + 2 > sh.len) return error.ServerHelloMalformed;
         const ext_len = std.mem.readInt(u16, sh[pos..][0..2], .big);
         pos += 2;
-        const ext_end = @min(sh.len, pos + ext_len);
+        if (ext_len != sh.len - pos) return error.ServerHelloMalformed;
+        const ext_end = sh.len;
 
         var server_pub_key: ?[32]u8 = null;
+        var tls13 = false;
 
         while (pos + 4 <= ext_end) {
             const ext_type = std.mem.readInt(u16, sh[pos..][0..2], .big);
             const e_len = std.mem.readInt(u16, sh[pos + 2 ..][0..2], .big);
             pos += 4;
-            if (pos + e_len > ext_end) break;
+            if (pos + e_len > ext_end) return error.ServerHelloMalformed;
 
             if (ext_type == 0x0033) { // key_share
                 const ks_data = sh[pos .. pos + e_len];
-                if (ks_data.len >= 4 + 32) {
+                if (server_pub_key != null) return error.ServerHelloMalformed;
+                if (ks_data.len == 4 + 32) {
                     const group = std.mem.readInt(u16, ks_data[0..2], .big);
-                    if (group == 0x001d) { // X25519
+                    if (group == 0x001d and std.mem.readInt(u16, ks_data[2..4], .big) == 32) { // X25519
                         var spk: [32]u8 = undefined;
                         @memcpy(&spk, ks_data[4 .. 4 + 32]);
                         server_pub_key = spk;
                     }
                 }
+            } else if (ext_type == 0x002b) {
+                if (tls13 or e_len != 2 or !std.mem.eql(u8, sh[pos..][0..2], &.{ 3, 4 })) return error.ServerHelloMalformed;
+                tls13 = true;
+            } else {
+                return error.ServerHelloMalformed;
             }
             pos += e_len;
         }
-
+        if (pos != ext_end or !tls13) return error.ServerHelloMalformed;
         const spk = server_pub_key orelse return error.NoServerKeyShare;
+        self.transcript.update(sh);
 
         // === ECDHE 共享密钥 ===
         const shared_secret = try X25519.scalarmult(self.priv_key, spk);
@@ -310,6 +348,8 @@ pub const QuicClientTls = struct {
         if (!has_finished) return error.ServerFinishedNotFound;
 
         var pos: usize = 0;
+        var stage: u8 = 0;
+        var certificate: ?[]const u8 = null;
 
         while (pos + 4 <= flight.len) {
             const msg_type = flight[pos];
@@ -318,24 +358,22 @@ pub const QuicClientTls = struct {
 
             const msg_data = flight[pos .. pos + 4 + msg_len];
 
-            // 1. 如果是 EncryptedExtensions (0x08)，解析其中的 QUIC transport parameters
-            if (msg_type == 0x08 and msg_len >= 2) {
-                var ee_pos: usize = pos + 4;
-                const ee_ext_len = std.mem.readInt(u16, flight[ee_pos..][0..2], .big);
-                ee_pos += 2;
-                const ee_ext_end = @min(pos + 4 + msg_len, ee_pos + ee_ext_len);
-
-                while (ee_pos + 4 <= ee_ext_end) {
-                    const ext_type = std.mem.readInt(u16, flight[ee_pos..][0..2], .big);
-                    const e_len = std.mem.readInt(u16, flight[ee_pos + 2 ..][0..2], .big);
-                    ee_pos += 4;
-                    if (ee_pos + e_len > ee_ext_end) break;
-
-                    if (ext_type == 0x0039 or ext_type == 0xffa5) {
-                        self.server_transport_params = flight[ee_pos .. ee_pos + e_len];
-                    }
-                    ee_pos += e_len;
-                }
+            const expected = switch (stage) {
+                0 => @as(u8, 0x08),
+                1 => 0x0b,
+                2 => 0x0f,
+                3 => 0x14,
+                else => return error.InvalidHandshakeOrder,
+            };
+            if (msg_type != expected) return error.InvalidHandshakeOrder;
+            stage += 1;
+            if (msg_type == 0x08) self.server_transport_params = try parseEncryptedExtensions(msg_data[4..]);
+            if (msg_type == 0x0b) certificate = msg_data[4..];
+            if (msg_type == 0x0f and self.verify_tls) {
+                var snapshot = self.transcript;
+                var digest: [32]u8 = undefined;
+                snapshot.final(&digest);
+                try @import("quic_peer_verify.zig").verify(certificate orelse return error.InvalidHandshakeOrder, msg_data[4..], self.peer_name, digest);
             }
 
             // 1. 如果收到 Finished (0x14)，先校验 Server Finished 的 verify_data (RFC 8446 §4.4.4)
@@ -348,7 +386,7 @@ pub const QuicClientTls = struct {
                 var expected_server_vd: [32]u8 = undefined;
                 HmacSha256.create(&expected_server_vd, &digest_before_sf, &s_finished_key);
 
-                const actual_server_vd = if (msg_data.len >= 36) msg_data[4..36] else return error.InvalidServerFinished;
+                const actual_server_vd = if (msg_data.len == 36) msg_data[4..36] else return error.InvalidServerFinished;
                 if (!std.mem.eql(u8, &expected_server_vd, actual_server_vd)) {
                     return error.TlsFinishedVerificationFailed;
                 }
@@ -411,4 +449,27 @@ test "QuicClientTls key generation and ClientHello" {
     // 容量守卫：过小缓冲必须报错而非越界写
     var small: [512]u8 = undefined;
     try std.testing.expectError(error.BufferTooSmall, tls_client.buildClientHello(&small, "x", &.{}));
+}
+
+test "encrypted extensions require one h3 ALPN and transport parameters" {
+    const valid = [_]u8{ 0, 14, 0, 0x10, 0, 5, 0, 3, 2, 'h', '3', 0, 0x39, 0, 1, 0 };
+    try std.testing.expectEqualSlices(u8, &.{0}, try parseEncryptedExtensions(&valid));
+    var bad = valid;
+    bad[10] = '2';
+    try std.testing.expectError(error.InvalidAlpn, parseEncryptedExtensions(&bad));
+    bad = valid;
+    bad[1] = 13;
+    try std.testing.expectError(error.InvalidEncryptedExtensions, parseEncryptedExtensions(&bad));
+    const missing_alpn = [_]u8{ 0, 5, 0, 0x39, 0, 1, 0 };
+    try std.testing.expectError(error.InvalidAlpn, parseEncryptedExtensions(&missing_alpn));
+    const missing_tp = [_]u8{ 0, 9, 0, 0x10, 0, 5, 0, 3, 2, 'h', '3' };
+    try std.testing.expectError(error.MissingTransportParameters, parseEncryptedExtensions(&missing_tp));
+}
+
+test "server Finished cannot precede the handshake messages" {
+    var client = try QuicClientTls.init();
+    var flight = [_]u8{0} ** 36;
+    flight[0] = 0x14;
+    flight[3] = 32;
+    try std.testing.expectError(error.InvalidHandshakeOrder, client.processHandshakeFlight(&flight));
 }
