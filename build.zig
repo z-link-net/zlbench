@@ -170,18 +170,23 @@ pub fn build(b: *std.Build) void {
     build_opts.addOption([]const u8, "git_sha", git_sha);
 
     // 依赖 zlcore (posix backend, 不需要 AF_XDP/zlstack 驱动，压机标准 Linux 协议栈)
+    // 引擎取值与下方 zlquic 依赖一致（hybrid）：zlcore 内部也引用 zlquic，
+    // 同一编译图内两侧必须同一取值，否则 zlquic 会被实例化为两个不同根模块。
     const Backend = enum { posix, zlstack };
     const zlcore_dep = b.dependency("zlcore", .{
         .target = target,
         .optimize = optimize,
         .backend = @as(Backend, .posix),
+        .engine = "hybrid",
     });
 
     // 依赖 zlquic (hybrid 引擎: ngtcp2 + crypto)
+    // zlbench 的 HTTP/3 压测引擎直接建在 ngtcp2 C 绑定上（engine/http3*），
+    // 必须显式固定 hybrid；zlquic 默认已是 native，不能依赖默认值。
     const zlquic_dep = b.dependency("zlquic", .{
         .target = target,
         .optimize = optimize,
-        .engine = "native",
+        .engine = "hybrid",
     });
 
     const bench_mod = b.createModule(.{
