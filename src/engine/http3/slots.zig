@@ -19,6 +19,24 @@ pub const StreamSlot = struct {
     response: H3ResponseParser = .{},
 };
 
+pub fn countPendingRequests(slots: []const StreamSlot, request_len: usize) usize {
+    var count: usize = 0;
+    for (slots) |slot| if (slot.active and slot.offered < request_len) {
+        count += 1;
+    };
+    return count;
+}
+
+test "a full slot with no offered bytes remains eligible for retry" {
+    const slots = [_]StreamSlot{
+        .{ .active = true, .offered = 0 },
+        .{ .active = true, .offered = 3 },
+        .{ .active = true, .offered = 8 },
+        .{ .active = false, .offered = 0 },
+    };
+    try std.testing.expectEqual(@as(usize, 2), countPendingRequests(&slots, 8));
+}
+
 pub fn prepareStreamSlot(slot: *StreamSlot, stream_id: i64, start_ns: u64, sched_ns: u64, measured: bool, allocator: std.mem.Allocator) void {
     slot.response.reset(allocator);
     slot.stream_id = stream_id;

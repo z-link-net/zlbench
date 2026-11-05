@@ -26,6 +26,7 @@ pub const parser_mod = @import("http3/parser.zig");
 pub const slots_mod = @import("http3/slots.zig");
 pub const callbacks_mod = @import("http3/callbacks.zig");
 const quic_setup = @import("http3/quic_setup.zig");
+const handshake_diag = @import("http3/handshake_diag.zig");
 // 建链装配两块逻辑迁出后，父文件按原名私有绑定，调用点写法不变可寻址。
 const initNgtcp2Client = quic_setup.initNgtcp2Client;
 const openControlStreams = quic_setup.openControlStreams;
@@ -474,11 +475,7 @@ pub const Http3Conn = struct {
         _ = c.ngtcp2_conn_update_pkt_tx_time(self.conn.?, now);
 
         // 续传待办计数：worker 只看 active_stream_count 会漏掉"槽位满但流没写完"
-        var pending: usize = 0;
-        for (self.stream_slots) |*slot| {
-            if (slot.active and slot.offered > 0 and slot.offered < req_len) pending += 1;
-        }
-        self.resume_pending = pending;
+        self.resume_pending = slots_mod.countPendingRequests(self.stream_slots, req_len);
     }
 
     /// 提交一批已由 writev_stream 生成的数据包。
@@ -660,6 +657,7 @@ pub const Http3Conn = struct {
         // 如果握手完成，将状态提升为 .active
         if (self.state == .handshaking and c.ngtcp2_conn_get_handshake_completed(self.conn.?) != 0) {
             self.state = .active;
+            handshake_diag.log(self.id, "handshake_completed", time.nanoTimestamp() - self.hs_start_ns, self.hs_flight.items.len);
             // 握手完成记账与退避清零收敛到 conn_fsm（metrics 可能尚未挂上，故传可空指针）
             conn_fsm.noteHandshakeDone(self, self.metrics, time.nanoTimestamp());
         }

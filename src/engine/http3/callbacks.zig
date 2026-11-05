@@ -10,6 +10,7 @@ pub const c = http3.c;
 pub const cp = http3.cp;
 pub const ngtcp2_crypto = http3.ngtcp2_crypto;
 pub const quic_tls = http3.quic_tls;
+const handshake_diag = @import("handshake_diag.zig");
 
 pub fn clientInitialCallback(conn: ?*c.ngtcp2_conn, user_data: ?*anyopaque) callconv(.c) c_int {
     if (conn == null or user_data == null) return c.NGTCP2_ERR_CALLBACK_FAILURE;
@@ -69,16 +70,17 @@ pub fn recvCryptoDataCallback(
     datalen: usize,
     user_data: ?*anyopaque,
 ) callconv(.c) c_int {
-    _ = offset;
     if (conn == null or data == null or datalen == 0 or user_data == null) return 0;
     const self: *Http3Conn = @ptrCast(@alignCast(user_data.?));
 
     if (encryption_level == c.NGTCP2_ENCRYPTION_LEVEL_INITIAL) {
         // 1. 解析 ServerHello 并派生 Handshake 密钥
+        handshake_diag.log(self.id, "server_hello_received", datalen, offset);
         self.tls.processServerHello(data[0..datalen]) catch |err| {
             std.debug.print("DEBUG H3 processServerHello failed: {any}\n", .{err});
             return c.NGTCP2_ERR_CRYPTO;
         };
+        handshake_diag.log(self.id, "server_hello_processed", datalen, offset);
 
         const rx_aead = ngtcp2_crypto.createAeadCtx(self.crypto_prov.provider(), &self.tls.hs_rx.key, false) orelse {
             std.debug.print("DEBUG H3 hs_rx createAeadCtx failed\n", .{});
@@ -114,23 +116,29 @@ pub fn recvCryptoDataCallback(
         const HS_FLIGHT_MAX = 512 * 1024;
         if (self.hs_flight.items.len + datalen > HS_FLIGHT_MAX) return c.NGTCP2_ERR_NOMEM;
         self.hs_flight.appendSlice(self.allocator, data[0..datalen]) catch return c.NGTCP2_ERR_NOMEM;
+        handshake_diag.log(self.id, "flight_chunk", datalen, self.hs_flight.items.len);
 
         const client_fin = self.tls.processHandshakeFlight(self.hs_flight.items) catch |err| {
             if (err == error.ServerFinishedNotFound) {
                 // 等待后续分片到达
+                handshake_diag.log(self.id, "flight_waiting_for_finished", self.hs_flight.items.len, offset);
                 return 0;
             }
             std.debug.print("DEBUG H3 processHandshakeFlight failed: {any}\n", .{err});
             return c.NGTCP2_ERR_CRYPTO;
         };
+        handshake_diag.log(self.id, "flight_complete", self.hs_flight.items.len, client_fin.len);
 
         // 解码对端 QUIC 传输参数
         if (self.tls.server_transport_params) |stp| {
             const dec_rv = c.ngtcp2_conn_decode_and_set_remote_transport_params(conn.?, stp.ptr, stp.len);
             if (dec_rv != 0) {
+                handshake_diag.log(self.id, "transport_params_decode_failed", stp.len, @as(u64, @intCast(-dec_rv)));
                 return c.NGTCP2_ERR_CRYPTO;
             }
+            handshake_diag.log(self.id, "transport_params_decoded", stp.len, 0);
         } else {
+            handshake_diag.log(self.id, "transport_params_missing", self.hs_flight.items.len, 0);
             return c.NGTCP2_ERR_CRYPTO;
         }
 

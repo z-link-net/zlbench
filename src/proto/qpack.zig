@@ -8,6 +8,38 @@ const qpack_decoder = zlquic.http3.qpack;
 const qpack_huffman = zlquic.http3.huffman;
 pub const qpack_dyn = @import("qpack_dyn.zig");
 
+/// Write an RFC 9204 prefixed integer, including continuation bytes when the
+/// value does not fit in the first octet's prefix.
+fn writePrefixedInteger(buf: []u8, idx: *usize, prefix_bits: u4, first_byte: u8, value: usize) !void {
+    const max_value: usize = (@as(usize, 1) << prefix_bits) - 1;
+    if (idx.* >= buf.len) return error.BufferTooSmall;
+    if (value < max_value) {
+        buf[idx.*] = first_byte | @as(u8, @intCast(value));
+        idx.* += 1;
+        return;
+    }
+
+    buf[idx.*] = first_byte | @as(u8, @intCast(max_value));
+    idx.* += 1;
+    var remaining = value - max_value;
+    while (remaining >= 128) {
+        if (idx.* >= buf.len) return error.BufferTooSmall;
+        buf[idx.*] = @as(u8, @intCast(remaining & 0x7f)) | 0x80;
+        idx.* += 1;
+        remaining >>= 7;
+    }
+    if (idx.* >= buf.len) return error.BufferTooSmall;
+    buf[idx.*] = @intCast(remaining);
+    idx.* += 1;
+}
+
+fn writeString(buf: []u8, idx: *usize, value: []const u8) !void {
+    try writePrefixedInteger(buf, idx, 7, 0, value.len);
+    if (value.len > buf.len - idx.*) return error.BufferTooSmall;
+    @memcpy(buf[idx.* .. idx.* + value.len], value);
+    idx.* += value.len;
+}
+
 pub const DecodedResponseHeaders = struct {
     status: ?u16 = null,
     content_length: ?u64 = null,
@@ -61,13 +93,8 @@ pub const Qpack = struct {
             idx += 1;
         } else {
             // Literal with name reference 15 (:method -> 0x50 | 15 = 0x5f)
-            if (idx + 2 + method.len > buf.len) return error.BufferTooSmall;
-            buf[idx] = 0x5f;
-            idx += 1;
-            buf[idx] = @intCast(method.len);
-            idx += 1;
-            @memcpy(buf[idx .. idx + method.len], method);
-            idx += method.len;
+            try writePrefixedInteger(buf, &idx, 4, 0x50, 15);
+            try writeString(buf, &idx, method);
         }
 
         // 3. :scheme https -> 0xd7 (0xc0 | 23)
@@ -83,36 +110,21 @@ pub const Qpack = struct {
             idx += 1;
         } else {
             // 名称引用索引 1 (:path)
-            if (idx + 2 + path.len > buf.len) return error.BufferTooSmall;
-            buf[idx] = 0x51; // 0x50 | 1
-            idx += 1;
-            buf[idx] = @intCast(path.len);
-            idx += 1;
-            @memcpy(buf[idx .. idx + path.len], path);
-            idx += path.len;
+            try writePrefixedInteger(buf, &idx, 4, 0x50, 1);
+            try writeString(buf, &idx, path);
         }
 
         // 5. :authority <host> (名称引用索引 0: :authority -> 0x50)
-        if (idx + 2 + host.len > buf.len) return error.BufferTooSmall;
-        buf[idx] = 0x50;
-        idx += 1;
-        buf[idx] = @intCast(host.len);
-        idx += 1;
-        @memcpy(buf[idx .. idx + host.len], host);
-        idx += host.len;
+        try writePrefixedInteger(buf, &idx, 4, 0x50, 0);
+        try writeString(buf, &idx, host);
 
         // 6. content-length (当且仅当包含请求体时添加)
         if (data_len > 0) {
             var cl_buf: [32]u8 = undefined;
             const cl_str = std.fmt.bufPrint(&cl_buf, "{d}", .{data_len}) catch return error.BufferTooSmall;
             // 静态表索引 4: content-length (0x54)
-            if (idx + 2 + cl_str.len > buf.len) return error.BufferTooSmall;
-            buf[idx] = 0x54; // 0x50 | 4
-            idx += 1;
-            buf[idx] = @intCast(cl_str.len);
-            idx += 1;
-            @memcpy(buf[idx .. idx + cl_str.len], cl_str);
-            idx += cl_str.len;
+            try writePrefixedInteger(buf, &idx, 4, 0x50, 4);
+            try writeString(buf, &idx, cl_str);
         }
 
         // 7. 自定义请求标头
@@ -122,19 +134,13 @@ pub const Qpack = struct {
                 const val = std.mem.trim(u8, hdr[colon + 1 ..], " \t");
                 if (name.len == 0) continue;
                 // Literal Header Field with Literal Name (0x20)
-                if (idx + 2 + name.len + 1 + val.len > buf.len) return error.BufferTooSmall;
-                buf[idx] = 0x20;
-                idx += 1;
-                buf[idx] = @intCast(name.len);
-                idx += 1;
+                try writePrefixedInteger(buf, &idx, 3, 0x20, name.len);
+                if (name.len > buf.len - idx) return error.BufferTooSmall;
                 for (name, 0..) |c, ci| {
                     buf[idx + ci] = std.ascii.toLower(c);
                 }
                 idx += name.len;
-                buf[idx] = @intCast(val.len);
-                idx += 1;
-                @memcpy(buf[idx .. idx + val.len], val);
-                idx += val.len;
+                try writeString(buf, &idx, val);
             }
         }
 
@@ -369,4 +375,32 @@ test "Qpack encodeRequest with POST, headers, and content-length" {
     try std.testing.expectEqual(@as(u8, 0xd4), buf[2]);
     // :scheme https -> 0xd7
     try std.testing.expectEqual(@as(u8, 0xd7), buf[3]);
+}
+
+test "QPACK encodes large literal lengths with prefixed integer continuations" {
+    const large_value = [_]u8{'v'} ** 1024;
+    const header = try std.fmt.allocPrint(std.testing.allocator, "x-padding: {s}", .{large_value[0..]});
+    defer std.testing.allocator.free(header);
+
+    var buf: [2048]u8 = undefined;
+    const len = try Qpack.encodeRequest(&buf, "GET", "example.com", "/", &.{header}, 0);
+    // Fixed request prefix and authority occupy 18 bytes for these inputs.
+    // The name length is 7 + 2; the value length is 127 + (1 | 0x80) + 7.
+    try std.testing.expectEqual(@as(usize, 1056), len);
+    const name_len_pos = 18;
+    try std.testing.expectEqual(@as(u8, 0x27), buf[name_len_pos]);
+    try std.testing.expectEqual(@as(u8, 0x02), buf[name_len_pos + 1]);
+    try std.testing.expectEqualStrings("x-padding", buf[name_len_pos + 2 .. name_len_pos + 11]);
+    const value_len_pos = name_len_pos + 11;
+    try std.testing.expectEqual(@as(u8, 0x7f), buf[value_len_pos]);
+    try std.testing.expectEqual(@as(u8, 0x81), buf[value_len_pos + 1]);
+    try std.testing.expectEqual(@as(u8, 0x07), buf[value_len_pos + 2]);
+    try std.testing.expectEqual(@as(u8, 'v'), buf[value_len_pos + 3]);
+    try std.testing.expectEqual(@as(u8, 'v'), buf[len - 1]);
+
+    var too_small: [1050]u8 = undefined;
+    try std.testing.expectError(
+        error.BufferTooSmall,
+        Qpack.encodeRequest(&too_small, "GET", "example.com", "/", &.{header}, 0),
+    );
 }
