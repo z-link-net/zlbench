@@ -340,7 +340,7 @@ test "job_store: escapeInto handles control bytes and overflow" {
 }
 
 fn tmpStorePath(buf: []u8, tag: []const u8) []const u8 {
-    return std.fmt.bufPrint(buf, "/tmp/zlbench-jobs-{s}-{d}.jsonl", .{ tag, time.nanoTimestamp() }) catch unreachable;
+    return std.fmt.bufPrint(buf, "/tmp/zlbench-jobs-{s}-{d}.jsonl", .{ tag, time.nanoTimestamp() }) catch unreachable; // unreachable-proof: buf is sized for the /tmp path
 }
 
 fn unlinkPath(path: []const u8) void {
