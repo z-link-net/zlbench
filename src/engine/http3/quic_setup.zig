@@ -34,6 +34,7 @@ const removeConnectionIdCallback = callbacks.removeConnectionIdCallback;
 const streamCloseCallback = callbacks.streamCloseCallback;
 const updateKeyCallback = callbacks.updateKeyCallback;
 const versionNegotiationCallback = callbacks.versionNegotiationCallback;
+const handshake_diag = @import("handshake_diag.zig");
 pub fn initNgtcp2Client(self: *Http3Conn, m: *metrics.WorkerMetrics) !void {
     _ = m;
     // 1. 初始化 Connection ID (8 字节随机)
@@ -141,7 +142,13 @@ pub fn openControlStreams(self: *Http3Conn, m: *metrics.WorkerMetrics) void {
     for (control_payloads, 0..) |payload, i| {
         if (self.control_stream_ids[i] < 0) {
             var id: i64 = -1;
-            if (c.ngtcp2_conn_open_uni_stream(self.conn.?, &id, null) != 0) return;
+            const rv = c.ngtcp2_conn_open_uni_stream(self.conn.?, &id, null);
+            if (rv != 0) {
+                // 控制流打不开 ⇒ control_streams_opened 永不为真 ⇒ fillStreams 直接返回，
+                // 整轮 0 请求且 0 错误（报表看起来像"链路不通"）。必须留下归因证据。
+                handshake_diag.log(self.id, "control_open_uni_failed", @intCast(i), @intCast(-rv));
+                return;
+            }
             self.control_stream_ids[i] = id;
         }
         while (self.control_stream_offsets[i] < payload.len) {
@@ -150,16 +157,53 @@ pub fn openControlStreams(self: *Http3Conn, m: *metrics.WorkerMetrics) void {
             var vec = c.ngtcp2_vec{ .base = @constCast(tail.ptr), .len = tail.len };
             var consumed: c.ngtcp2_ssize = -1;
             const nwrite = c.ngtcp2_conn_writev_stream_versioned(self.conn.?, &self.path_info, c.NGTCP2_PKT_INFO_VERSION, null, &packet.bytes, packet.bytes.len, &consumed, c.NGTCP2_WRITE_STREAM_FLAG_NONE, self.control_stream_ids[i], &vec, 1, now);
-            if (nwrite <= 0) return;
+            if (nwrite <= 0) {
+                logBlockState(self, "control_writev_stalled", i, @intCast(-nwrite));
+                return;
+            }
             if (consumed > 0) self.control_stream_offsets[i] += @intCast(consumed);
             packet.len = @intCast(nwrite);
             packet.first_slot = null;
             self.pending_count = 1;
             self.flushPendingPackets(m);
             _ = c.ngtcp2_conn_update_pkt_tx_time(self.conn.?, now);
-            if (self.pending_count != 0) return;
-            if (consumed <= 0) return;
+            if (self.pending_count != 0) {
+                logBlockState(self, "control_flush_pending", i, @intCast(self.pending_count));
+                return;
+            }
+            if (consumed <= 0) {
+                logBlockState(self, "control_no_progress", i, @intCast(consumed));
+                return;
+            }
         }
     }
     self.control_streams_opened = true;
+}
+
+/// 阻塞类诊断共用的连接态快照。只看 `nwrite == 0` 无法区分三类完全不同的病因：
+///   - cwnd 被未确认报文占满（要等 ACK）；
+///   - 定时器未到期（pacing / PTO 退避，要等时间）；
+///   - 协议状态不允许发流数据（FC 信用 / 握手未完成）。
+/// 因此把 conn_info + expiry + 控制流游标一次性打出来；env 未开启时零成本。
+fn logBlockState(self: *Http3Conn, event: []const u8, idx: usize, detail: i64) void {
+    if (!handshake_diag.enabled()) return;
+    var info: c.ngtcp2_conn_info = std.mem.zeroes(c.ngtcp2_conn_info);
+    c.ngtcp2_conn_get_conn_info_versioned(self.conn.?, c.NGTCP2_CONN_INFO_VERSION, &info);
+    const now: u64 = @intCast(time.nanoTimestamp());
+    const expiry = c.ngtcp2_conn_get_expiry(self.conn.?);
+    handshake_diag.logkv(self.id, event, "idx={d} detail={d} cwnd={d} inflight={d} cwnd_left={d} until_expiry_ns={d} latest_rtt_ns={d} min_rtt_ns={d} pkt_sent={d} pkt_recv={d} uni_id={d} uni_off={d} pending={d}", .{
+        idx,
+        detail,
+        info.cwnd,
+        info.bytes_in_flight,
+        c.ngtcp2_conn_get_cwnd_left(self.conn.?),
+        expiry - now,
+        info.latest_rtt,
+        info.min_rtt,
+        info.pkt_sent,
+        info.pkt_recv,
+        self.control_stream_ids[idx],
+        self.control_stream_offsets[idx],
+        self.pending_count,
+    });
 }

@@ -454,7 +454,11 @@ pub const Http3Conn = struct {
                     m.awaiting_rate_count -= 1;
                 }
                 var stream_id: i64 = -1;
-                if (c.ngtcp2_conn_open_bidi_stream(self.conn.?, &stream_id, null) != 0) {
+                const open_rv = c.ngtcp2_conn_open_bidi_stream(self.conn.?, &stream_id, null);
+                if (open_rv != 0) {
+                    // 服务端流信用未授予 / 已达上限：这里必须退还令牌并留下证据，
+                    // 否则表现为整轮 0 请求 0 错误，无法与链路故障区分。
+                    handshake_diag.log(self.id, "bidi_open_failed", self.active_stream_count, @intCast(-open_rv));
                     m.refundRequestTokens(1);
                     break;
                 }
@@ -799,12 +803,17 @@ test "pending UDP packets survive EAGAIN and partial submission" {
     q[1].bytes[0] = 43;
     conn.pending_count = 2;
     conn.flushPendingPacketsWith(&m, struct {
-        fn send(_: c_int, _: *[16]linux.mmsghdr, _: u32) usize { return @bitCast(@as(isize, -11)); }
+        fn send(_: c_int, _: *[16]linux.mmsghdr, _: u32) usize {
+            return @bitCast(@as(isize, -11));
+        }
     }.send);
     try std.testing.expectEqual(@as(usize, 2), conn.pending_count);
     try std.testing.expectEqual(@as(u64, 0), m.requests_sent);
     conn.flushPendingPacketsWith(&m, struct {
-        fn send(_: c_int, msgs: *[16]linux.mmsghdr, _: u32) usize { msgs[0].len = 1; return 1; }
+        fn send(_: c_int, msgs: *[16]linux.mmsghdr, _: u32) usize {
+            msgs[0].len = 1;
+            return 1;
+        }
     }.send);
     try std.testing.expectEqual(@as(usize, 1), conn.pending_count);
     try std.testing.expectEqual(@as(u8, 43), q[0].bytes[0]);
@@ -812,7 +821,10 @@ test "pending UDP packets survive EAGAIN and partial submission" {
     try std.testing.expect(first.measured);
     try std.testing.expect(!second.measured);
     conn.flushPendingPacketsWith(&m, struct {
-        fn send(_: c_int, msgs: *[16]linux.mmsghdr, _: u32) usize { msgs[0].len = 1; return 1; }
+        fn send(_: c_int, msgs: *[16]linux.mmsghdr, _: u32) usize {
+            msgs[0].len = 1;
+            return 1;
+        }
     }.send);
     try std.testing.expectEqual(@as(usize, 0), conn.pending_count);
     try std.testing.expectEqual(@as(u64, 2), m.requests_sent);
