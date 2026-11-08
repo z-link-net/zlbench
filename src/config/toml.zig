@@ -385,7 +385,7 @@ fn parseValue(allocator: std.mem.Allocator, val_str: []const u8) !TomlValue {
     return TomlValue{ .string = try allocator.dupe(u8, val_str) };
 }
 
-test "toml basic parsing" {
+test "toml: toml basic parsing" {
     const allocator = std.testing.allocator;
     const toml_text =
         \\# ZLBench test configuration
@@ -423,7 +423,7 @@ test "toml basic parsing" {
     try std.testing.expectEqualStrings("192.168.2.32", hosts[1]);
 }
 
-test "parse table arrays" {
+test "toml: parse table arrays" {
     const text =
         \\[[cluster.generators]]
         \\ip = "192.168.2.31"
@@ -449,7 +449,7 @@ test "parse table arrays" {
     try std.testing.expectEqualStrings("192.168.2.36", vips1[0]);
 }
 
-test "toml string array with commas inside quotes" {
+test "toml: toml string array with commas inside quotes" {
     const allocator = std.testing.allocator;
     const text =
         \\[network]

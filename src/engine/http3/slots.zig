@@ -27,7 +27,7 @@ pub fn countPendingRequests(slots: []const StreamSlot, request_len: usize) usize
     return count;
 }
 
-test "a full slot with no offered bytes remains eligible for retry" {
+test "slots: a full slot with no offered bytes remains eligible for retry" {
     const slots = [_]StreamSlot{
         .{ .active = true, .offered = 0 },
         .{ .active = true, .offered = 3 },
@@ -70,7 +70,7 @@ pub fn completeStreamSlot(slot: *StreamSlot, status: u16, now: u64, m: *metrics.
     return true;
 }
 
-test "HTTP/3 reused stream slot resets response parser and receive offset" {
+test "slots: HTTP/3 reused stream slot resets response parser and receive offset" {
     var slot = StreamSlot{};
     prepareStreamSlot(&slot, 0, 10, 10, true, std.testing.allocator);
     slot.recv_offset = 123;
@@ -82,7 +82,7 @@ test "HTTP/3 reused stream slot resets response parser and receive offset" {
     retireStreamSlot(&slot, std.testing.allocator);
 }
 
-test "HTTP/3 FIN and close duplicate terminal callback counts once" {
+test "slots: HTTP/3 FIN and close duplicate terminal callback counts once" {
     var slot = StreamSlot{};
     prepareStreamSlot(&slot, 0, 10, 10, true, std.testing.allocator);
     var m = metrics.WorkerMetrics{ .measurement_active = true };

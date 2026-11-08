@@ -273,7 +273,7 @@ fn decodeString(data: []const u8, start: usize, allocator: std.mem.Allocator) !D
     return .{ .bytes = decoded, .next = encoded.next + encoded.value };
 }
 
-test "QPACK dynamic table insert and lookup" {
+test "qpack_dyn: QPACK dynamic table insert and lookup" {
     var dt = DynTable{};
     defer dt.deinit(std.testing.allocator);
     try dt.insertDupe("content-type", "application/json", std.testing.allocator);
@@ -284,7 +284,7 @@ test "QPACK dynamic table insert and lookup" {
     try std.testing.expectEqualStrings("application/json", entry.value);
 }
 
-test "QPACK RIC=0 means no dynamic dependency" {
+test "qpack_dyn: QPACK RIC=0 means no dynamic dependency" {
     const ric = try DynTable.decodeRequiredInsertCount(&[_]u8{ 0x00, 0x00 });
     try std.testing.expectEqual(@as(u64, 0), ric.ric);
     var dt = DynTable{};

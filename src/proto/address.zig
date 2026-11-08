@@ -158,7 +158,7 @@ pub fn resolveHostDualStack(allocator: std.mem.Allocator, raw_host: []const u8, 
     }
 }
 
-test "parseIpLiteral dual stack and guards" {
+test "address: parseIpLiteral dual stack and guards" {
     const v4 = parseIpLiteral("127.0.0.1", 8080).?;
     try std.testing.expectEqual(c.AF_INET, v4.family());
     try std.testing.expectEqual(@as(c.socklen_t, @sizeOf(c.sockaddr_in)), v4.len);
@@ -175,7 +175,7 @@ test "parseIpLiteral dual stack and guards" {
     try std.testing.expect(parseIpLiteral(&big, 80) == null);
 }
 
-test "IPv4 and IPv6 literal resolution" {
+test "address: IPv4 and IPv6 literal resolution" {
     const allocator = std.testing.allocator;
 
     const r1 = try resolveHostDualStack(allocator, "127.0.0.1", false);

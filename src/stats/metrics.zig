@@ -1032,7 +1032,7 @@ pub const AggregatedMetrics = struct {
     }
 };
 
-test "LatencyHistogram basic records and percentiles" {
+test "metrics: LatencyHistogram basic records and percentiles" {
     var hist = LatencyHistogram{};
     // 记录 100 个 1ms (1,000,000ns) 的请求
     for (0..100) |_| {
@@ -1050,7 +1050,7 @@ test "LatencyHistogram basic records and percentiles" {
     try std.testing.expect(p90 >= 9_000_000);
 }
 
-test "LatencyHistogram linear interpolation smooths percentile values" {
+test "metrics: LatencyHistogram linear interpolation smooths percentile values" {
     // P3-12: 测试线性插值在相邻桶之间产生更平滑的百分位值
     var hist = LatencyHistogram{};
     // 记录 10 个 5ms (5,000,000ns) 的请求
@@ -1072,7 +1072,7 @@ test "LatencyHistogram linear interpolation smooths percentile values" {
     try std.testing.expect(hist.percentile(50.0) > 0);
 }
 
-test "LatencyHistogram merge combines two histograms" {
+test "metrics: LatencyHistogram merge combines two histograms" {
     var hist1 = LatencyHistogram{};
     var hist2 = LatencyHistogram{};
     for (0..50) |_| hist1.record(1_000_000);
@@ -1083,7 +1083,7 @@ test "LatencyHistogram merge combines two histograms" {
     try std.testing.expect(p50 > 0);
 }
 
-test "fractional per-worker rate composes to aggregate rate without startup burst" {
+test "metrics: fractional per-worker rate composes to aggregate rate without startup burst" {
     var workers: [8]WorkerMetrics = undefined;
     for (&workers) |*worker| worker.* = .{};
     for (&workers, 0..) |*worker, i| {
@@ -1109,7 +1109,7 @@ test "fractional per-worker rate composes to aggregate rate without startup burs
     try std.testing.expectEqual(@as(u64, 10), dispatched);
 }
 
-test "sample validity rejects transport errors and request failures" {
+test "metrics: sample validity rejects transport errors and request failures" {
     var worker = WorkerMetrics{ .requests_sent = 1, .requests_completed = 1, .status_2xx = 1 };
     worker.latency.record(1_000_000);
     try std.testing.expect(AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, 1, 1, 1, false).valid);
@@ -1120,7 +1120,7 @@ test "sample validity rejects transport errors and request failures" {
     try std.testing.expect(!AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, 1, 1, 1, false).valid);
 }
 
-test "sample validity rejects nonpositive or nonfinite measurement windows" {
+test "metrics: sample validity rejects nonpositive or nonfinite measurement windows" {
     const worker = WorkerMetrics{
         .requests_sent = 1,
         .requests_completed = 1,
@@ -1135,7 +1135,7 @@ test "sample validity rejects nonpositive or nonfinite measurement windows" {
     try std.testing.expectEqualStrings("invalid_measurement_window", AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, std.math.nan(f64), 1, 1, false).validity_reason);
 }
 
-test "terminals at cutoff are aborted and excluded from response latency" {
+test "metrics: terminals at cutoff are aborted and excluded from response latency" {
     var worker = WorkerMetrics{
         .requests_sent = 2,
         .measurement_active = true,
@@ -1152,7 +1152,7 @@ test "terminals at cutoff are aborted and excluded from response latency" {
     try std.testing.expectEqual(@as(u64, 0), agg.requests_inflight);
 }
 
-test "tolerate-errors relaxes gating but keeps conservation" {
+test "metrics: tolerate-errors relaxes gating but keeps conservation" {
     var worker = WorkerMetrics{ .requests_sent = 1, .requests_completed = 1, .status_5xx = 1, .errors_connect = 1 };
     worker.latency.record(1_000_000);
     try std.testing.expect(!AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, 1, 1, 1, false).valid);
@@ -1161,7 +1161,7 @@ test "tolerate-errors relaxes gating but keeps conservation" {
     try std.testing.expect(!AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, 1, 1, 1, true).valid);
 }
 
-test "coordinated omission records wait plus service latency when rate limited" {
+test "metrics: coordinated omission records wait plus service latency when rate limited" {
     var worker = WorkerMetrics{
         .rate_limit_per_worker = 100.0, // 100 req/sec = 10ms interval
         .rate_tokens = 1.0,
@@ -1188,14 +1188,14 @@ test "coordinated omission records wait plus service latency when rate limited" 
     try std.testing.expectEqual(@as(u64, 25_000_000), agg.latency_co.min_ns);
 }
 
-test "status 101 switching protocols is counted as status_2xx" {
+test "metrics: status 101 switching protocols is counted as status_2xx" {
     var worker = WorkerMetrics{};
     worker.recordCompletion(101, 1000);
     try std.testing.expectEqual(@as(u64, 1), worker.status_2xx);
     try std.testing.expectEqual(@as(u64, 0), worker.status_other);
 }
 
-test "histogram with count but empty buckets is detected as inconsistent" {
+test "metrics: histogram with count but empty buckets is detected as inconsistent" {
     // 旧分布式聚合的缺陷形态：只设置 count 而不填 buckets。
     // 此时 percentile() 会穿过整个桶数组后落到 max_ns 兜底，所有分位都等于 max。
     var hist = LatencyHistogram{};
@@ -1205,7 +1205,7 @@ test "histogram with count but empty buckets is detected as inconsistent" {
     try std.testing.expectEqual(@as(u64, 42), hist.percentile(50.0));
 }
 
-test "sparse bucket transport preserves distribution across merge" {
+test "metrics: sparse bucket transport preserves distribution across merge" {
     // 模拟两个节点各自的真实直方图
     var node_a = LatencyHistogram{};
     var node_b = LatencyHistogram{};
@@ -1239,7 +1239,7 @@ test "sparse bucket transport preserves distribution across merge" {
     try std.testing.expect(p50 < 12_000_000); // 中位数落在第一簇
 }
 
-test "intervalFrom subtracts cumulative buckets" {
+test "metrics: intervalFrom subtracts cumulative buckets" {
     var prev = LatencyHistogram{};
     prev.record(500_000); // 0.5ms
     prev.record(600_000);
@@ -1256,14 +1256,14 @@ test "intervalFrom subtracts cumulative buckets" {
     try std.testing.expect(itv.percentile(99.0) >= 2_000_000);
 }
 
-test "intervalFrom is empty when nothing new completed" {
+test "metrics: intervalFrom is empty when nothing new completed" {
     var cur = LatencyHistogram{};
     cur.record(1_000_000);
     const itv = LatencyHistogram.intervalFrom(&cur, &cur);
     try std.testing.expectEqual(@as(u64, 0), itv.count);
 }
 
-test "HistogramSnapshot publishes and reads consistent copies" {
+test "metrics: HistogramSnapshot publishes and reads consistent copies" {
     var snap = HistogramSnapshot{};
     var hist = LatencyHistogram{};
     var out = LatencyHistogram{};
@@ -1283,7 +1283,7 @@ test "HistogramSnapshot publishes and reads consistent copies" {
     try std.testing.expectEqual(hist.bucketTotal(), out.bucketTotal());
 }
 
-test "quoteJsonField escapes control chars and fails closed on overflow" {
+test "metrics: quoteJsonField escapes control chars and fails closed on overflow" {
     var buf: [32]u8 = undefined;
     const a = quoteJsonField(&buf, "192.168.2.31").?;
     try std.testing.expectEqualStrings("\"192.168.2.31\"", a);
@@ -1302,7 +1302,7 @@ test "quoteJsonField escapes control chars and fails closed on overflow" {
     try std.testing.expect(quoteJsonField(&tiny, "toolong") == null);
 }
 
-test "freePerNode releases dupe'd error_msg and the array" {
+test "metrics: freePerNode releases dupe'd error_msg and the array" {
     const a = std.testing.allocator;
     const nodes = try a.alloc(PerNodeMetric, 2);
     nodes[0] = .{

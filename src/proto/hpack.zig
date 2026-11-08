@@ -277,7 +277,7 @@ pub const Hpack = struct {
     }
 };
 
-test "Hpack GET encoding" {
+test "hpack: Hpack GET encoding" {
     var buf: [256]u8 = undefined;
     const len = try Hpack.encodeGetRequest(&buf, "192.168.2.148", "/", true);
     try std.testing.expect(len > 10);
@@ -290,7 +290,7 @@ test "Hpack GET encoding" {
     try std.testing.expectEqual(@as(u8, 0x86), buf[1]);
 }
 
-test "Hpack parseStatus decodes static indexed status codes" {
+test "hpack: Hpack parseStatus decodes static indexed status codes" {
     try std.testing.expectEqual(@as(u16, 200), Hpack.parseStatus(&[_]u8{0x88}));
     try std.testing.expectEqual(@as(u16, 204), Hpack.parseStatus(&[_]u8{0x89}));
     try std.testing.expectEqual(@as(u16, 206), Hpack.parseStatus(&[_]u8{0x8a}));
@@ -300,7 +300,7 @@ test "Hpack parseStatus decodes static indexed status codes" {
     try std.testing.expectEqual(@as(u16, 500), Hpack.parseStatus(&[_]u8{0x8e}));
 }
 
-test "Hpack parseStatus decodes literal status with indexed name" {
+test "hpack: Hpack parseStatus decodes literal status with indexed name" {
     // 0x48 = Literal with incremental indexing, name index 8 (:status)
     // 0x03 = Raw string length 3
     // "302" = Status 302
@@ -314,7 +314,7 @@ test "Hpack parseStatus decodes literal status with indexed name" {
     try std.testing.expectEqual(@as(u16, 503), Hpack.parseStatus(&data_503));
 }
 
-test "Hpack parseStatus ignores embedded 0x88 byte inside another header" {
+test "hpack: Hpack parseStatus ignores embedded 0x88 byte inside another header" {
     // 0x76 (index 54: server), raw string length 5: 't','e','s','t',0x88
     // then followed by :status 204 (0x89)
     const data = [_]u8{ 0x76, 0x05, 't', 'e', 's', 't', 0x88, 0x89 };
@@ -322,7 +322,7 @@ test "Hpack parseStatus ignores embedded 0x88 byte inside another header" {
     try std.testing.expectEqual(@as(u16, 204), Hpack.parseStatus(&data));
 }
 
-test "Hpack encodeRequest with POST, headers, and content-length" {
+test "hpack: Hpack encodeRequest with POST, headers, and content-length" {
     var buf: [512]u8 = undefined;
     const headers = [_][]const u8{ "Authorization: Bearer my-token", "X-Custom: 123" };
     const len = try Hpack.encodeRequest(&buf, "POST", "example.com", "/api/v1", true, &headers, 42);

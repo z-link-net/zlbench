@@ -450,7 +450,7 @@ pub const Worker = struct {
     }
 };
 
-test "unexpected epoll exit is reported as a measured generator error" {
+test "worker: unexpected epoll exit is reported as a measured generator error" {
     var w = Worker{
         .worker_id = 0,
         .epoll_fd = -1,
@@ -465,7 +465,7 @@ test "unexpected epoll exit is reported as a measured generator error" {
     try std.testing.expectEqual(@as(u64, 1), w.metrics.errors_read_write);
 }
 
-test "selectBindIp single ip and multi-ip list round robin" {
+test "worker: selectBindIp single ip and multi-ip list round robin" {
     // 单 IP
     try std.testing.expectEqualStrings("10.0.0.1", Worker.selectBindIp("10.0.0.1", 0).?);
     try std.testing.expectEqualStrings("10.0.0.1", Worker.selectBindIp("10.0.0.1", 5).?);

@@ -709,7 +709,7 @@ fn drainResponses(conn: *GrpcConn, metrics: *metrics_mod.WorkerMetrics) void {
     }
 }
 
-test "gRPC h2 frame header encode roundtrip" {
+test "grpc: gRPC h2 frame header encode roundtrip" {
     var hdr: [9]u8 = undefined;
     writeH2Header(&hdr, 0x010203, FRAME_HEADERS, FLAG_END_HEADERS, 0x11223344);
     try std.testing.expectEqual(@as(u8, 0x01), hdr[0]);
@@ -721,21 +721,21 @@ test "gRPC h2 frame header encode roundtrip" {
     try std.testing.expectEqual(@as(u32, 0x11223344), sid);
 }
 
-test "gRPC trailer grpc-status best-effort extraction" {
+test "grpc: gRPC trailer grpc-status best-effort extraction" {
     // 模拟 HPACK 字面量 trailer 块中出现的 grpc-status: 5
     const block = "\x00\x0b" ++ "grpc-status" ++ "\x01" ++ "5";
     try std.testing.expectEqual(@as(?u32, 5), extractGrpcStatus(block));
     try std.testing.expectEqual(@as(?u32, null), extractGrpcStatus("nothing-here"));
 }
 
-test "gRPC backoff delay matches conn_fsm formula" {
+test "grpc: gRPC backoff delay matches conn_fsm formula" {
     // 确保 gRPC 退避公式与 conn_fsm 一致
     try std.testing.expectEqual(conn_fsm.backoffDelayNs(0), @as(u64, 100_000_000));
     try std.testing.expectEqual(conn_fsm.backoffDelayNs(1), @as(u64, 200_000_000));
     try std.testing.expectEqual(conn_fsm.backoffDelayNs(6), @as(u64, 5_000_000_000));
 }
 
-test "gRPC token bucket rate limiting" {
+test "grpc: gRPC token bucket rate limiting" {
     var conn = GrpcConn{};
     // 无限速（rate=0）时永远返回 true
     try std.testing.expect(tryAcquireToken(&conn, 0.0));

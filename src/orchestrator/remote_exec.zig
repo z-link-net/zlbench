@@ -149,7 +149,7 @@ pub fn renderCommand(allocator: std.mem.Allocator, spec: CommandSpec, argv: *con
     return buf.toOwnedSlice(allocator);
 }
 
-test "isSafeUrlForShell whitelist rejects shell metacharacters" {
+test "remote_exec: isSafeUrlForShell whitelist rejects shell metacharacters" {
     try std.testing.expect(isSafeUrlForShell("http://10.0.0.1:8080/a?b=1&c=2#x"));
     for ([_][]const u8{ "", "http://x/`;id`", "http://x/;rm -rf /", "http://x/$(id)", "http://x/a b", "http://x/'q'" }) |bad| {
         try std.testing.expect(!isSafeUrlForShell(bad));
@@ -160,7 +160,7 @@ test "isSafeUrlForShell whitelist rejects shell metacharacters" {
     try std.testing.expect(!isSafeUrlForShell(huge));
 }
 
-test "Argv renders every token quoted, embedded single quote escaped" {
+test "remote_exec: Argv renders every token quoted, embedded single quote escaped" {
     const a = std.testing.allocator;
     var argv = Argv.init(a);
     defer argv.deinit();
@@ -176,7 +176,7 @@ test "Argv renders every token quoted, embedded single quote escaped" {
     );
 }
 
-test "diagnostics carries exit code and truncated stderr" {
+test "remote_exec: diagnostics carries exit code and truncated stderr" {
     const a = std.testing.allocator;
     var res = std.process.RunResult{ .term = .{ .exited = 3 }, .stdout = "", .stderr = "" };
     const d1 = diagnostics(a, res, "ssh failed") orelse return error.DiagMissing;
@@ -191,7 +191,7 @@ test "diagnostics carries exit code and truncated stderr" {
     try std.testing.expectEqual(@as(usize, 4 + 9 + 2 + 200), d2.len);
 }
 
-test "normalizeHostKeyPolicy keeps ssh vocabulary and falls back on typos" {
+test "remote_exec: normalizeHostKeyPolicy keeps ssh vocabulary and falls back on typos" {
     for ([_][]const u8{ "no", "accept-new", "yes", "strict" }) |k| {
         try std.testing.expectEqualStrings(k, normalizeHostKeyPolicy(k));
     }

@@ -853,7 +853,7 @@ pub fn runDistributedCapacity(
     return agg;
 }
 
-test "buildRemoteCapacityCommand quotes every variable arg" {
+test "capacity: buildRemoteCapacityCommand quotes every variable arg" {
     const gpa = std.testing.allocator;
     const cmd = try buildRemoteCapacityCommand(gpa, .{
         .remote_bin = "/usr/local/bin/zlbench",

@@ -326,7 +326,7 @@ pub const Qpack = struct {
     }
 };
 
-test "Qpack GET encoding" {
+test "qpack: Qpack GET encoding" {
     var buf: [256]u8 = undefined;
     const len = try Qpack.encodeGetRequest(&buf, "192.168.2.148", "/");
     try std.testing.expect(len > 5);
@@ -343,7 +343,7 @@ test "Qpack GET encoding" {
     try std.testing.expectError(error.UnsupportedDynamicQpack, Qpack.decodeStatus(&[_]u8{ 0, 0, 0x80 }, std.testing.allocator));
 }
 
-test "QPACK literal custom name uses three-bit name length and Huffman value" {
+test "qpack: QPACK literal custom name uses three-bit name length and Huffman value" {
     const block = [_]u8{
         0x00, 0x00,
         0xd9, // :status 200
@@ -354,7 +354,7 @@ test "QPACK literal custom name uses three-bit name length and Huffman value" {
     try std.testing.expectEqual(@as(?u16, 200), decoded.status);
 }
 
-test "QPACK static name reference accepts never-index bit and strict decimal fields" {
+test "qpack: QPACK static name reference accepts never-index bit and strict decimal fields" {
     const never_indexed_content_length = [_]u8{ 0x00, 0x00, 0x74, 0x01, '3' };
     const decoded = try Qpack.decodeResponseHeaders(&never_indexed_content_length, std.testing.allocator);
     try std.testing.expectEqual(@as(?u64, 3), decoded.content_length);
@@ -363,7 +363,7 @@ test "QPACK static name reference accepts never-index bit and strict decimal fie
     try std.testing.expectError(error.InvalidContentLength, Qpack.decodeResponseHeaders(&signed_content_length, std.testing.allocator));
 }
 
-test "Qpack encodeRequest with POST, headers, and content-length" {
+test "qpack: Qpack encodeRequest with POST, headers, and content-length" {
     var buf: [512]u8 = undefined;
     const headers = [_][]const u8{ "Authorization: Bearer test", "X-Custom: val" };
     const len = try Qpack.encodeRequest(&buf, "POST", "example.com", "/api/v1", &headers, 128);
@@ -377,7 +377,7 @@ test "Qpack encodeRequest with POST, headers, and content-length" {
     try std.testing.expectEqual(@as(u8, 0xd7), buf[3]);
 }
 
-test "QPACK encodes large literal lengths with prefixed integer continuations" {
+test "qpack: QPACK encodes large literal lengths with prefixed integer continuations" {
     const large_value = [_]u8{'v'} ** 1024;
     const header = try std.fmt.allocPrint(std.testing.allocator, "x-padding: {s}", .{large_value[0..]});
     defer std.testing.allocator.free(header);

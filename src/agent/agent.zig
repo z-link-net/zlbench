@@ -877,7 +877,7 @@ fn selfExePath(allocator: std.mem.Allocator) ![]u8 {
     return allocator.dupe(u8, buf[0..@intCast(n)]);
 }
 
-test "agent parseTaskSpec requires target_url and reads numerics" {
+test "agent: agent parseTaskSpec requires target_url and reads numerics" {
     const gpa = std.testing.allocator;
     const req = "POST /agent/v1/task/dispatch HTTP/1.1\r\n\r\n{\"target_url\":\"http://10.0.0.1:8080/\",\"concurrency\":2000,\"duration_s\":5.5,\"t0_ns\":123456}";
     const spec = parseTaskSpec(gpa, req).?;
@@ -893,7 +893,7 @@ test "agent parseTaskSpec requires target_url and reads numerics" {
     try std.testing.expect(parseTaskSpec(gpa, "GET /x\r\n\r\nnot-json") == null);
 }
 
-test "parseTaskSpec passes extra_args through and skips non-strings" {
+test "agent: parseTaskSpec passes extra_args through and skips non-strings" {
     // 生产路径同样用 arena 解析（handleDispatch），这里保持同一所有权口径
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -918,7 +918,7 @@ test "parseTaskSpec passes extra_args through and skips non-strings" {
     try std.testing.expectEqual(@as(usize, 0), bad.extra_args.len);
 }
 
-test "storeReportLocked owns slot heap memory and drops oversized reports honestly" {
+test "agent: storeReportLocked owns slot heap memory and drops oversized reports honestly" {
     const st = &global_agent_state;
     st.acquire();
     defer st.release();
@@ -947,7 +947,7 @@ test "storeReportLocked owns slot heap memory and drops oversized reports honest
     storeReportLocked(&slot, "");
 }
 
-test "drainRunningSlots stops running tasks before shutdown" {
+test "agent: drainRunningSlots stops running tasks before shutdown" {
     const st = &global_agent_state;
     resetSlotsForTest(st);
     st.acquire();
@@ -970,7 +970,7 @@ test "drainRunningSlots stops running tasks before shutdown" {
     resetSlotsForTest(st);
 }
 
-test "agent slot gate enforces max_tasks and refuses busy slots" {
+test "agent: agent slot gate enforces max_tasks and refuses busy slots" {
     const st = &global_agent_state;
     resetSlotsForTest(st);
     st.max_tasks = 2;
@@ -1011,7 +1011,7 @@ test "agent slot gate enforces max_tasks and refuses busy slots" {
     resetSlotsForTest(st);
 }
 
-test "agent stop targets one slot by id and never touches siblings" {
+test "agent: agent stop targets one slot by id and never touches siblings" {
     const st = &global_agent_state;
     resetSlotsForTest(st);
     st.max_tasks = 2;
@@ -1034,7 +1034,7 @@ test "agent stop targets one slot by id and never touches siblings" {
     resetSlotsForTest(st);
 }
 
-test "agent status without task id reads the last allocated slot" {
+test "agent: agent status without task id reads the last allocated slot" {
     const st = &global_agent_state;
     resetSlotsForTest(st);
     st.acquire();
@@ -1056,7 +1056,7 @@ test "agent status without task id reads the last allocated slot" {
     resetSlotsForTest(st);
 }
 
-test "resolveMaxTasks clamps into [1, MAX_TASK_SLOTS] and keeps CLI precedence" {
+test "agent: resolveMaxTasks clamps into [1, MAX_TASK_SLOTS] and keeps CLI precedence" {
     // 越界与非法输入都必须落在合法区间，不能退化成"永远拒绝"
     try std.testing.expectEqual(@as(usize, 1), resolveMaxTasks(0));
     try std.testing.expectEqual(@as(usize, 1), resolveMaxTasks(1));
@@ -1064,7 +1064,7 @@ test "resolveMaxTasks clamps into [1, MAX_TASK_SLOTS] and keeps CLI precedence" 
     try std.testing.expectEqual(@as(usize, MAX_TASK_SLOTS), resolveMaxTasks(MAX_TASK_SLOTS + 100));
 }
 
-test "parseTaskIdParam reads query and ignores junk" {
+test "agent: parseTaskIdParam reads query and ignores junk" {
     try std.testing.expectEqual(@as(?u64, null), parseTaskIdParam("/agent/v1/task/status"));
     try std.testing.expectEqual(@as(?u64, 42), parseTaskIdParam("/agent/v1/task/status?task=42"));
     try std.testing.expectEqual(@as(?u64, 7), parseTaskIdParam("/agent/v1/task/stop?foo=1&task=7&bar=2"));

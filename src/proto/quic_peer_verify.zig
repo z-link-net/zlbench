@@ -101,7 +101,7 @@ pub fn verify(certificate: []const u8, cv: []const u8, host: []const u8, transcr
     if (c.EVP_DigestVerify(md_ctx, cv[4..].ptr, sig_len, &signed, signed.len) != 1) return error.CertificateVerifyFailed;
 }
 
-test "rejects malformed certificate and empty peer identity" {
+test "quic_peer_verify: rejects malformed certificate and empty peer identity" {
     const zero = [_]u8{0} ** 32;
     try std.testing.expectError(error.InvalidPeerName, verify(&.{}, &.{}, "", zero));
     try std.testing.expectError(error.InvalidCertificateMessage, verify(&.{ 0, 0, 0, 4, 0 }, &.{}, "localhost", zero));

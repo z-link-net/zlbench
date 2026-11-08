@@ -2,6 +2,8 @@
 
 > 本文面向 zlbench 的贡献者与维护者，描述代码约定、Zig 0.16 注意事项、
 > 测试规范与 PR 审查清单。架构与模块职责见 [架构总览](01-architecture.md)。
+> 通用命名/注释/错误处理/日志/测试写法见跨仓基线 [docs/coding-conventions.md](../../../docs/coding-conventions.md)；
+> 本文只保留 zlbench 特有约定（零分配、comptime、JSON stdout 等）。
 
 ---
 

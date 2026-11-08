@@ -85,7 +85,7 @@ pub fn commitResponseSample(self: *Http1Conn, m: *metrics.WorkerMetrics, status:
     }
 }
 
-test "H1 FIFO keeps warmup and measurement epochs through pipelining" {
+test "session: H1 FIFO keeps warmup and measurement epochs through pipelining" {
     var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 3);
     defer conn.deinit();
     var m: metrics.WorkerMetrics = .{};
@@ -118,7 +118,7 @@ test "H1 FIFO keeps warmup and measurement epochs through pipelining" {
     try std.testing.expectEqual(@as(usize, 0), conn.sample_count);
 }
 
-test "H1 partial write retry preserves one token and request epoch" {
+test "session: H1 partial write retry preserves one token and request epoch" {
     var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 2);
     defer conn.deinit();
     var m: metrics.WorkerMetrics = .{ .measurement_active = true, .rate_limit_per_worker = 1, .rate_tokens = 1 };
@@ -135,7 +135,7 @@ test "H1 partial write retry preserves one token and request epoch" {
     try std.testing.expect(conn.request_samples[conn.sample_head].measured);
 }
 
-test "H1 cleanup fails only sent measurement requests and clears FIFO" {
+test "session: H1 cleanup fails only sent measurement requests and clears FIFO" {
     var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 3);
     defer conn.deinit();
     var m: metrics.WorkerMetrics = .{};

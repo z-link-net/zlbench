@@ -439,7 +439,7 @@ pub const QuicClientTls = struct {
     }
 };
 
-test "QuicClientTls key generation and ClientHello" {
+test "quic_client_tls: QuicClientTls key generation and ClientHello" {
     var tls_client = try QuicClientTls.init();
     var buf: [4096]u8 = undefined;
     const len = try tls_client.buildClientHello(&buf, "192.168.2.148", &.{ 0x04, 0x04, 0x80, 0x10, 0x00, 0x00 });
@@ -451,7 +451,7 @@ test "QuicClientTls key generation and ClientHello" {
     try std.testing.expectError(error.BufferTooSmall, tls_client.buildClientHello(&small, "x", &.{}));
 }
 
-test "encrypted extensions require one h3 ALPN and transport parameters" {
+test "quic_client_tls: encrypted extensions require one h3 ALPN and transport parameters" {
     const valid = [_]u8{ 0, 14, 0, 0x10, 0, 5, 0, 3, 2, 'h', '3', 0, 0x39, 0, 1, 0 };
     try std.testing.expectEqualSlices(u8, &.{0}, try parseEncryptedExtensions(&valid));
     var bad = valid;
@@ -466,7 +466,7 @@ test "encrypted extensions require one h3 ALPN and transport parameters" {
     try std.testing.expectError(error.MissingTransportParameters, parseEncryptedExtensions(&missing_tp));
 }
 
-test "server Finished cannot precede the handshake messages" {
+test "quic_client_tls: server Finished cannot precede the handshake messages" {
     var client = try QuicClientTls.init();
     var flight = [_]u8{0} ** 36;
     flight[0] = 0x14;

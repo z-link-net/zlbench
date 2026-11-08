@@ -203,7 +203,7 @@ pub const Monitor = struct {
     }
 };
 
-test "cpu ceiling needs consecutive critical intervals" {
+test "saturation: cpu ceiling needs consecutive critical intervals" {
     var m = Monitor{ .cores = 4 };
     m.limits.cpu_streak = 2;
     // 一次尖峰不足以判定（启动抖动/编译噪声）
@@ -216,7 +216,7 @@ test "cpu ceiling needs consecutive critical intervals" {
     try std.testing.expectEqualStrings("client_cpu_saturated", reasonToken(m.level(), m.why()));
 }
 
-test "idle client is not saturated" {
+test "saturation: idle client is not saturated" {
     var m = Monitor{ .cores = 16 };
     m.observe(.{ .interval_s = 1, .cpu_pct = 40, .delta_requests = 5000, .rss_kb = 20000, .fds = 64 });
     m.observe(.{ .interval_s = 1, .cpu_pct = 55, .delta_requests = 5000, .rss_kb = 20000, .fds = 64 });
@@ -224,7 +224,7 @@ test "idle client is not saturated" {
     try std.testing.expectEqualStrings("valid", reasonToken(m.level(), m.why()));
 }
 
-test "softnet drops alone can saturate the client" {
+test "saturation: softnet drops alone can saturate the client" {
     var m = Monitor{ .cores = 16 };
     m.observe(.{ .interval_s = 1, .cpu_pct = 10, .delta_requests = 1000, .softnet_drops = 0, .retrans_segs = 0 });
     m.observe(.{ .interval_s = 1, .cpu_pct = 12, .delta_requests = 1000, .softnet_drops = 5000, .retrans_segs = 0 });
@@ -234,7 +234,7 @@ test "softnet drops alone can saturate the client" {
     try std.testing.expectApproxEqAbs(@as(f64, 2500.0), m.drop_rate_hz, 1e-6);
 }
 
-test "retransmission ratio is computed against completed requests" {
+test "saturation: retransmission ratio is computed against completed requests" {
     var m = Monitor{ .cores = 16 };
     m.observe(.{ .interval_s = 1, .delta_requests = 1000, .retrans_segs = 100 });
     m.observe(.{ .interval_s = 1, .delta_requests = 1000, .retrans_segs = 200 });
@@ -244,14 +244,14 @@ test "retransmission ratio is computed against completed requests" {
     try std.testing.expectEqual(Why.retrans, m.why());
 }
 
-test "fd exhaustion is judged against the rlimit" {
+test "saturation: fd exhaustion is judged against the rlimit" {
     var m = Monitor{ .cores = 16, .fd_limit = 1000 };
     m.observe(.{ .interval_s = 1, .cpu_pct = 10, .delta_requests = 10, .fds = 960 });
     try std.testing.expectEqual(Level.critical, m.level());
     try std.testing.expectEqual(Why.fds, m.why());
 }
 
-test "no samples means no verdict" {
+test "saturation: no samples means no verdict" {
     const m = Monitor{ .cores = 8 };
     try std.testing.expectEqual(Level.none, m.level());
     var buf: [192]u8 = undefined;

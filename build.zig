@@ -187,6 +187,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .engine = "hybrid",
+        .@"native-tracked-packets" = 64,
     });
 
     const bench_mod = b.createModule(.{

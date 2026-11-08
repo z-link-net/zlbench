@@ -159,7 +159,7 @@ fn valueFromLatencyBucket(idx: usize) u64 {
     return 30_000_000_000;
 }
 
-test "DDSketch basic records and percentiles" {
+test "ddsketch: DDSketch basic records and percentiles" {
     var sketch = DDSketch.initDefault();
     for (0..100) |_| sketch.record(1_000_000); // 1ms
     for (0..100) |_| sketch.record(10_000_000); // 10ms
@@ -171,7 +171,7 @@ test "DDSketch basic records and percentiles" {
     try std.testing.expect(p90 >= 5_000_000); // ~10ms
 }
 
-test "DDSketch merge combines two sketches exactly" {
+test "ddsketch: DDSketch merge combines two sketches exactly" {
     var s1 = DDSketch.initDefault();
     var s2 = DDSketch.initDefault();
     for (0..50) |_| s1.record(1_000_000);
@@ -184,7 +184,7 @@ test "DDSketch merge combines two sketches exactly" {
     try std.testing.expect(p50 <= 2_000_000);
 }
 
-test "DDSketch relative error within alpha bound" {
+test "ddsketch: DDSketch relative error within alpha bound" {
     var sketch = DDSketch.init(0.01); // 1% relative error
     // 记录已知分布：100 个 1ms，100 个 100ms
     for (0..100) |_| sketch.record(1_000_000);
@@ -198,7 +198,7 @@ test "DDSketch relative error within alpha bound" {
     try std.testing.expect(p99 > 50_000_000);
 }
 
-test "DDSketch fromHistogram conversion" {
+test "ddsketch: DDSketch fromHistogram conversion" {
     const LatencyHistogram = @import("metrics.zig").LatencyHistogram;
     var hist = LatencyHistogram{};
     for (0..100) |_| hist.record(1_000_000);

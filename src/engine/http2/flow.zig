@@ -55,7 +55,7 @@ pub fn trySendWindowUpdates(self: *Http2Conn) void {
     }
 }
 
-test "H2 WINDOW_UPDATE queued at threshold" {
+test "flow: H2 WINDOW_UPDATE queued at threshold" {
     var conn = try Http2Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, null, "/", "127.0.0.1", 1);
     defer conn.deinit();
     conn.stream_slots[0].active = true;
@@ -78,7 +78,7 @@ test "H2 WINDOW_UPDATE queued at threshold" {
     try std.testing.expectEqual(@as(u64, 0), conn.stream_slots[0].wu_pending);
 }
 
-test "H2 WINDOW_UPDATE below threshold not sent" {
+test "flow: H2 WINDOW_UPDATE below threshold not sent" {
     var conn = try Http2Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, null, "/", "127.0.0.1", 1);
     defer conn.deinit();
     conn.send_len = 0;

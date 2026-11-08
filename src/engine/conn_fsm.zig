@@ -239,7 +239,7 @@ const TestConn = struct {
 
 // 注意 attempts 语义：调用方是「先 attempts += 1，再按 attempts 算延迟」，
 // 所以首次重连拿到的就是 200ms 而非 100ms —— 这是 HEAD 的既有行为，此处原样保留。
-test "conn_fsm backoff curve grows exponentially and clamps at 5s" {
+test "conn_fsm: conn_fsm backoff curve grows exponentially and clamps at 5s" {
     try std.testing.expectEqual(@as(u64, 100_000_000), backoffDelayNs(0));
     try std.testing.expectEqual(@as(u64, 200_000_000), backoffDelayNs(1));
     try std.testing.expectEqual(@as(u64, 400_000_000), backoffDelayNs(2));
@@ -249,7 +249,7 @@ test "conn_fsm backoff curve grows exponentially and clamps at 5s" {
     try std.testing.expectEqual(@as(u64, 5_000_000_000), backoffDelayNs(50));
 }
 
-test "conn_fsm gateReconnect 只拦重连，非重连路径不留痕迹" {
+test "conn_fsm: conn_fsm gateReconnect 只拦重连，非重连路径不留痕迹" {
     var t = TestConn{};
     try std.testing.expect(!gateReconnect(&t, 1_000));
     t.state = .connecting_tcp;
@@ -269,7 +269,7 @@ test "conn_fsm gateReconnect 只拦重连，非重连路径不留痕迹" {
     try std.testing.expectEqual(@as(u64, 1_000 + 400_000_000), t.next_retry_ns);
 }
 
-test "conn_fsm backoffExpired 与 isIdleTimeout 判据" {
+test "conn_fsm: conn_fsm backoffExpired 与 isIdleTimeout 判据" {
     const t = TestConn{ .next_retry_ns = 500, .last_activity_ns = 100 };
     try std.testing.expect(!backoffExpired(&t, 499));
     try std.testing.expect(backoffExpired(&t, 500));
@@ -280,7 +280,7 @@ test "conn_fsm backoffExpired 与 isIdleTimeout 判据" {
     try std.testing.expect(isIdleTimeout(&t, 801, 600));
 }
 
-test "conn_fsm growBuf 倍增到上限后不再增长" {
+test "conn_fsm: conn_fsm growBuf 倍增到上限后不再增长" {
     var buf = try std.testing.allocator.alloc(u8, recv_buf_initial);
     defer std.testing.allocator.free(buf);
     @memset(buf, 'a');
@@ -296,7 +296,7 @@ test "conn_fsm growBuf 倍增到上限后不再增长" {
     try std.testing.expectEqual(buf.ptr, again.ptr);
 }
 
-test "conn_fsm noteHandshakeDone 只记账一次且清零退避计数" {
+test "conn_fsm: conn_fsm noteHandshakeDone 只记账一次且清零退避计数" {
     var t = TestConn{ .hs_done = false, .hs_start_ns = 10, .reconnect_attempts = 4 };
     noteHandshakeDone(&t, null, 20);
     try std.testing.expect(t.hs_done);

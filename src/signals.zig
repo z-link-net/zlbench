@@ -31,7 +31,7 @@ pub fn reset() void {
     stop_requested.store(false, .release);
 }
 
-test "signals default off, set via reset/requested roundtrip" {
+test "signals: signals default off, set via reset/requested roundtrip" {
     try std.testing.expect(!requested());
     stop_requested.store(true, .release);
     try std.testing.expect(requested());

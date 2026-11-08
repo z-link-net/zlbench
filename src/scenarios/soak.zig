@@ -393,7 +393,7 @@ pub fn runSoak(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli_cfg
     if (!all_passed) std.process.exit(3);
 }
 
-test "soak sampler converts interval deltas into rate and error percentage" {
+test "soak: soak sampler converts interval deltas into rate and error percentage" {
     var sampler = Sampler{ .allocator = std.testing.allocator };
     defer sampler.samples.deinit(std.testing.allocator);
 

@@ -279,7 +279,7 @@ pub fn runAdaptive(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli
     return result;
 }
 
-test "AdaptiveResult safe concurrency and knee-point logic" {
+test "adaptive: AdaptiveResult safe concurrency and knee-point logic" {
     const allocator = std.testing.allocator;
     const samples = try allocator.alloc(AdaptiveSample, 3);
     defer allocator.free(samples);

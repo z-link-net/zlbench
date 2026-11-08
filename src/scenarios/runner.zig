@@ -165,7 +165,7 @@ fn intervalPercentiles(
     return .{ interval.percentile(50.0), interval.percentile(99.0) };
 }
 
-test "intervalPercentiles treats the first sample as a full interval" {
+test "runner: intervalPercentiles treats the first sample as a full interval" {
     const allocator = std.testing.allocator;
     const snapshots = try allocator.alloc(metrics.HistogramSnapshot, 1);
     defer allocator.free(snapshots);

@@ -66,7 +66,7 @@ pub fn extractJsonString(json: []const u8, field: []const u8, out: []u8) ?[]cons
     return null;
 }
 
-test "extractJsonString tolerates whitespace and escapes" {
+test "transaction: extractJsonString tolerates whitespace and escapes" {
     // 带缩进/空格的格式化 JSON
     const pretty = "{\n  \"token\":  \"abc\",\n  \"uid\": 100\n}";
     var buf: [64]u8 = undefined;
@@ -79,7 +79,7 @@ test "extractJsonString tolerates whitespace and escapes" {
     try std.testing.expectEqualStrings("x\"y\\z", got);
 }
 
-test "JSON field extraction" {
+test "transaction: JSON field extraction" {
     const json = "{\"status\":\"ok\",\"token\":\"jwt_auth_token_9999\",\"uid\":10086}";
     var out: [64]u8 = undefined;
     const token = extractJsonString(json, "token", &out);
@@ -87,7 +87,7 @@ test "JSON field extraction" {
     try std.testing.expectEqualStrings("jwt_auth_token_9999", token.?);
 }
 
-test "Multi-step transaction chaining simulation" {
+test "transaction: Multi-step transaction chaining simulation" {
     var session_ctx = tmpl.VariableContext{};
 
     // Step 1: 模拟登录并提取 Token

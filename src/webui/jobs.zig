@@ -516,7 +516,7 @@ pub fn parseJobSpecFromHttp(allocator: std.mem.Allocator, req: []const u8) Parse
     return spec;
 }
 
-test "restoreJobHistory merges event lines per job and marks interrupted runs failed" {
+test "jobs: restoreJobHistory merges event lines per job and marks interrupted runs failed" {
     var pb: [128]u8 = undefined;
     const path = try std.fmt.bufPrint(&pb, "/tmp/zlbench-ui-jobs-{d}.jsonl", .{time.nanoTimestamp()});
     const path_z = std.fmt.allocPrintSentinel(std.testing.allocator, "{s}", .{path}, 0) catch return;
@@ -562,7 +562,7 @@ test "restoreJobHistory merges event lines per job and marks interrupted runs fa
     try std.testing.expectEqual(JobStatus.FAILED, jobs.global_ui_state.jobs[0].status);
 }
 
-test "putFixedField refuses oversized input instead of truncating" {
+test "jobs: putFixedField refuses oversized input instead of truncating" {
     var buf: [8]u8 = undefined;
     var len: usize = 0;
     try std.testing.expect(putFixedField(&buf, &len, "12345678")); // 恰好装满
@@ -572,7 +572,7 @@ test "putFixedField refuses oversized input instead of truncating" {
     try std.testing.expectEqual(@as(usize, 3), len); // 拒绝时不改动原长度
 }
 
-test "parseJobSpecFromHttp reads aliases, numbers, distributed and nodes" {
+test "jobs: parseJobSpecFromHttp reads aliases, numbers, distributed and nodes" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -598,7 +598,7 @@ test "parseJobSpecFromHttp reads aliases, numbers, distributed and nodes" {
     try std.testing.expectEqual(default_spec.concurrency, nobody.concurrency); // 无 body=全默认
 }
 
-test "jobSpecTooLong mirrors the fixed storage sizes" {
+test "jobs: jobSpecTooLong mirrors the fixed storage sizes" {
     var spec = ParsedJobSpec{};
     try std.testing.expect(jobSpecTooLong(spec) == null);
     const proto = comptime std.mem.zeroes(BenchmarkJob);
@@ -613,14 +613,14 @@ test "jobSpecTooLong mirrors the fixed storage sizes" {
     try std.testing.expectEqualStrings("project", jobSpecTooLong(spec).?);
 }
 
-test "JobStatus.asString matches the API contract" {
+test "jobs: JobStatus.asString matches the API contract" {
     try std.testing.expectEqualStrings("QUEUED", JobStatus.QUEUED.asString());
     try std.testing.expectEqualStrings("RUNNING", JobStatus.RUNNING.asString());
     try std.testing.expectEqualStrings("COMPLETED", JobStatus.COMPLETED.asString());
     try std.testing.expectEqualStrings("FAILED", JobStatus.FAILED.asString());
 }
 
-test "WebUiState ring buffer wraps cleanly" {
+test "jobs: WebUiState ring buffer wraps cleanly" {
     var state = WebUiState{};
     try std.testing.expect(state.latestJob() == null);
 

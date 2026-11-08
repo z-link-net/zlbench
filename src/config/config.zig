@@ -399,7 +399,7 @@ pub const ZlbenchConfig = struct {
     }
 };
 
-test "config parse from string" {
+test "config: config parse from string" {
     const allocator = std.testing.allocator;
     var cfg = try ZlbenchConfig.parseContent(allocator, ZlbenchConfig.template());
     defer cfg.deinit();

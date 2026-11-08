@@ -362,7 +362,7 @@ pub fn parseChunk(self: *Http1Conn) !bool {
     }
 }
 
-test "H1 fixed Content-Length response parsed" {
+test "response: H1 fixed Content-Length response parsed" {
     var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
     defer conn.deinit();
     var m: metrics.WorkerMetrics = .{};
@@ -374,7 +374,7 @@ test "H1 fixed Content-Length response parsed" {
     try std.testing.expectEqual(@as(usize, 0), conn.recv_len);
 }
 
-test "H1 large fixed body streamed across reads" {
+test "response: H1 large fixed body streamed across reads" {
     var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
     defer conn.deinit();
     var m: metrics.WorkerMetrics = .{};
@@ -391,7 +391,7 @@ test "H1 large fixed body streamed across reads" {
     try std.testing.expectEqual(@as(usize, 0), conn.recv_len);
 }
 
-test "H1 chunked response parsed" {
+test "response: H1 chunked response parsed" {
     var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
     defer conn.deinit();
     var m: metrics.WorkerMetrics = .{};
@@ -402,7 +402,7 @@ test "H1 chunked response parsed" {
     try std.testing.expectEqual(@as(usize, 0), conn.recv_len);
 }
 
-test "H1 chunked preserves leftover next response" {
+test "response: H1 chunked preserves leftover next response" {
     var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
     defer conn.deinit();
     var m: metrics.WorkerMetrics = .{};
@@ -414,7 +414,7 @@ test "H1 chunked preserves leftover next response" {
     try std.testing.expectEqualStrings("HTTP/1.1 204", conn.recv_buf[0..conn.recv_len]);
 }
 
-test "H1 case-insensitive Content-Length header" {
+test "response: H1 case-insensitive Content-Length header" {
     var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
     defer conn.deinit();
     var m: metrics.WorkerMetrics = .{};
@@ -425,7 +425,7 @@ test "H1 case-insensitive Content-Length header" {
     try std.testing.expectEqual(@as(usize, 0), conn.recv_len);
 }
 
-test "H1 204 without Content-Length completes immediately" {
+test "response: H1 204 without Content-Length completes immediately" {
     var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
     defer conn.deinit();
     var m: metrics.WorkerMetrics = .{};
@@ -437,7 +437,7 @@ test "H1 204 without Content-Length completes immediately" {
     try std.testing.expectEqual(@as(usize, 0), conn.recv_len);
 }
 
-test "H1 304 without Content-Length completes immediately" {
+test "response: H1 304 without Content-Length completes immediately" {
     var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
     defer conn.deinit();
     var m: metrics.WorkerMetrics = .{};
@@ -449,7 +449,7 @@ test "H1 304 without Content-Length completes immediately" {
     try std.testing.expectEqual(@as(usize, 0), conn.recv_len);
 }
 
-test "H1 HEAD response with Content-Length has no body" {
+test "response: H1 HEAD response with Content-Length has no body" {
     var conn = try Http1Conn.init(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1, "HEAD", &.{}, null);
     defer conn.deinit();
     var m: metrics.WorkerMetrics = .{};
@@ -461,7 +461,7 @@ test "H1 HEAD response with Content-Length has no body" {
     try std.testing.expectEqual(@as(usize, 0), conn.recv_len);
 }
 
-test "H1 1xx interim response is skipped and final response parsed" {
+test "response: H1 1xx interim response is skipped and final response parsed" {
     var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
     defer conn.deinit();
     var m: metrics.WorkerMetrics = .{};
@@ -473,7 +473,7 @@ test "H1 1xx interim response is skipped and final response parsed" {
     try std.testing.expectEqual(@as(usize, 0), conn.recv_len);
 }
 
-test "H1 chunked body completes when final CRLF arrives in a later read" {
+test "response: H1 chunked body completes when final CRLF arrives in a later read" {
     var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
     defer conn.deinit();
     var m: metrics.WorkerMetrics = .{};
@@ -489,7 +489,7 @@ test "H1 chunked body completes when final CRLF arrives in a later read" {
 
 // 服务端收链宣告必须被识别：否则闭环会把下一个请求写进必关的连接，该请求 100% 变成
 // requests_failed（而读侧 EOF 分支不记 errors_read_write，现象上就是无来由的尾数失败）。
-test "H1 Connection close arms server_requested_close" {
+test "response: H1 Connection close arms server_requested_close" {
     var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
     defer conn.deinit();
     var m: metrics.WorkerMetrics = .{};
@@ -500,7 +500,7 @@ test "H1 Connection close arms server_requested_close" {
     try std.testing.expect(conn.server_requested_close);
 }
 
-test "H1 keep-alive response clears stale server_requested_close" {
+test "response: H1 keep-alive response clears stale server_requested_close" {
     var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
     defer conn.deinit();
     var m: metrics.WorkerMetrics = .{};
@@ -518,7 +518,7 @@ test "H1 keep-alive response clears stale server_requested_close" {
     try std.testing.expect(!conn.server_requested_close);
 }
 
-test "H1 204 with Connection close still arms server_requested_close" {
+test "response: H1 204 with Connection close still arms server_requested_close" {
     var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
     defer conn.deinit();
     var m: metrics.WorkerMetrics = .{};
@@ -530,7 +530,7 @@ test "H1 204 with Connection close still arms server_requested_close" {
     try std.testing.expect(conn.server_requested_close);
 }
 
-test "H1 chunked trailers are skipped and do not corrupt next response" {
+test "response: H1 chunked trailers are skipped and do not corrupt next response" {
     var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
     defer conn.deinit();
     var m: metrics.WorkerMetrics = .{};
@@ -545,7 +545,7 @@ test "H1 chunked trailers are skipped and do not corrupt next response" {
     try std.testing.expectEqual(@as(usize, 0), conn.recv_len);
 }
 
-test "H1 chunked trailer line split across reads" {
+test "response: H1 chunked trailer line split across reads" {
     var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
     defer conn.deinit();
     var m: metrics.WorkerMetrics = .{};
@@ -561,7 +561,7 @@ test "H1 chunked trailer line split across reads" {
 
 // ---- 评审 P3-15：解析边界样本（chunk-extension / obs-fold / TE 混淆）----
 
-test "chunkSizeFromLine accepts extensions/case/OWS and rejects garbage" {
+test "response: chunkSizeFromLine accepts extensions/case/OWS and rejects garbage" {
     try std.testing.expectEqual(@as(?usize, 5), chunkSizeFromLine("5"));
     try std.testing.expectEqual(@as(?usize, 10), chunkSizeFromLine("A"));
     try std.testing.expectEqual(@as(?usize, 10), chunkSizeFromLine("a;ext=1"));
@@ -579,7 +579,7 @@ test "chunkSizeFromLine accepts extensions/case/OWS and rejects garbage" {
     try std.testing.expectEqual(@as(?usize, null), chunkSizeFromLine("FFFFFFFFFFFFFFFFFF"));
 }
 
-test "classifyTransferEncoding requires chunked exactly once and last" {
+test "response: classifyTransferEncoding requires chunked exactly once and last" {
     try std.testing.expectEqual(TeFraming.chunked_final, classifyTransferEncoding("chunked"));
     try std.testing.expectEqual(TeFraming.chunked_final, classifyTransferEncoding(" Chunked , "));
     try std.testing.expectEqual(TeFraming.chunked_final, classifyTransferEncoding("gzip,chunked"));
@@ -590,7 +590,7 @@ test "classifyTransferEncoding requires chunked exactly once and last" {
     try std.testing.expectEqual(TeFraming.no_chunked, classifyTransferEncoding(""));
 }
 
-test "parseContentLength only accepts an unambiguous value list" {
+test "response: parseContentLength only accepts an unambiguous value list" {
     try std.testing.expectEqual(@as(?usize, 5), parseContentLength("5"));
     try std.testing.expectEqual(@as(?usize, 5), parseContentLength(" 5 , 5 ")); // 重复同值是合并形态
     try std.testing.expectEqual(@as(?usize, null), parseContentLength("5, 6")); // 歧义：绝不挑一个来分帧
@@ -598,7 +598,7 @@ test "parseContentLength only accepts an unambiguous value list" {
     try std.testing.expectEqual(@as(?usize, null), parseContentLength(""));
 }
 
-test "headerValue unfolds obs-fold and merges duplicate header lines" {
+test "response: headerValue unfolds obs-fold and merges duplicate header lines" {
     const hdr = "HTTP/1.1 200 OK\r\nTransfer-Encoding:\r\n chunked\r\nX-Other: 1\r\n\t tail\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\n";
     var buf: [128]u8 = undefined;
     try std.testing.expectEqualStrings("chunked", headerValue(&buf, hdr, "transfer-encoding").?);
@@ -635,7 +635,7 @@ test "framing: folded and duplicated framing headers reach the right body mode" 
     try std.testing.expect(conn.server_requested_close);
 }
 
-test "H1 chunk with quoted extension parses end to end" {
+test "response: H1 chunk with quoted extension parses end to end" {
     var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
     defer conn.deinit();
     var m: metrics.WorkerMetrics = .{};
@@ -646,7 +646,7 @@ test "H1 chunk with quoted extension parses end to end" {
     try std.testing.expectEqual(@as(usize, 0), conn.recv_len);
 }
 
-test "H1 smuggling-shaped Transfer-Encoding fails closed instead of mis-framing" {
+test "response: H1 smuggling-shaped Transfer-Encoding fails closed instead of mis-framing" {
     var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 1);
     defer conn.deinit();
     var m: metrics.WorkerMetrics = .{};

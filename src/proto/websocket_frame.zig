@@ -152,7 +152,7 @@ pub fn decodeFrameHeader(data: []const u8) !?struct { header: FrameHeader, heade
     };
 }
 
-test "WebSocket Key and Accept computation" {
+test "websocket_frame: WebSocket Key and Accept computation" {
     // RFC 6455 官方标准测试用例:
     // Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
     // Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
@@ -162,7 +162,7 @@ test "WebSocket Key and Accept computation" {
     try std.testing.expectEqualStrings("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", &accept);
 }
 
-test "WebSocket frame encode and decode" {
+test "websocket_frame: WebSocket frame encode and decode" {
     const payload = "Hello, ZLBench WebSocket Engine!";
     var out: [256]u8 = undefined;
 

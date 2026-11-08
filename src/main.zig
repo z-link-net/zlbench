@@ -682,7 +682,7 @@ fn handleJsonReportConversion(allocator: std.mem.Allocator, input_path: []const 
     try report.exportRunReports(allocator, config.html_output, config.prom_output, config.markdown_output, meta, &agg);
 }
 
-test "ignoreSigPipe 让写已关闭管道返回 EPIPE 而不是打死进程" {
+test "main: ignoreSigPipe 让写已关闭管道返回 EPIPE 而不是打死进程" {
     ignoreSigPipe();
     var old = std.mem.zeroes(std.c.Sigaction);
     _ = std.c.sigaction(std.c.SIG.PIPE, null, &old);

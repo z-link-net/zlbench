@@ -412,7 +412,7 @@ test "writeRunPrometheus: 直方图桶单调不减且以 +Inf 收口" {
     try std.testing.expect(std.mem.indexOf(u8, out, "le=\"0.005\"} 15") != null);
 }
 
-test "promEsc escapes backslash/quote/newline and fails closed on overflow" {
+test "prometheus: promEsc escapes backslash/quote/newline and fails closed on overflow" {
     var buf: [64]u8 = undefined;
     try std.testing.expectEqualStrings("plain", try promEsc(&buf, "plain"));
     try std.testing.expectEqualStrings("a\\\\b", try promEsc(&buf, "a\\b")); // 单反斜杠 → 两个

@@ -1121,7 +1121,7 @@ pub const Config = struct {
     }
 };
 
-test "ParsedUrl with port and path" {
+test "cli: ParsedUrl with port and path" {
     const u = try ParsedUrl.parse("https://192.168.2.148:8443/api/test");
     try std.testing.expectEqualStrings("https", u.scheme);
     try std.testing.expectEqualStrings("192.168.2.148", u.host);
@@ -1130,7 +1130,7 @@ test "ParsedUrl with port and path" {
     try std.testing.expect(u.is_tls);
 }
 
-test "Config argument parsing default run" {
+test "cli: Config argument parsing default run" {
     const args = [_][]const u8{
         "zlbench",
         "-c",
@@ -1159,7 +1159,7 @@ test "Config argument parsing default run" {
     try std.testing.expectEqual(@as(u16, 8443), cfg.url.port);
 }
 
-test "Config subcommand ladder parsing" {
+test "cli: Config subcommand ladder parsing" {
     const args = [_][]const u8{
         "zlbench",
         "ladder",
@@ -1184,7 +1184,7 @@ test "Config subcommand ladder parsing" {
     try std.testing.expectEqual(@as(f64, 5.0), cfg.duration_s);
 }
 
-test "Config subcommand soak parsing" {
+test "cli: Config subcommand soak parsing" {
     const args = [_][]const u8{
         "zlbench",
         "soak",
@@ -1205,7 +1205,7 @@ test "Config subcommand soak parsing" {
     try std.testing.expectEqual(@as(f64, 10.0), cfg.interval_s.?);
 }
 
-test "Config subcommand init and version" {
+test "cli: Config subcommand init and version" {
     const args_init = [_][]const u8{ "zlbench", "init", "-o", "test.toml" };
     var cfg_init = try Config.parseArgs(std.testing.allocator, &args_init);
     defer cfg_init.deinit(std.testing.allocator);
@@ -1231,7 +1231,7 @@ test "Config subcommand init and version" {
     try std.testing.expectEqual(Subcommand.version, cfg_ver.subcommand);
 }
 
-test "parseDuration supports h/d/us and bare seconds" {
+test "cli: parseDuration supports h/d/us and bare seconds" {
     try std.testing.expectEqual(@as(f64, 3600.0), try Config.parseDuration("1h"));
     try std.testing.expectEqual(@as(f64, 86400.0), try Config.parseDuration("1d"));
     try std.testing.expectEqual(@as(f64, 90.0), try Config.parseDuration("1.5m"));
@@ -1239,18 +1239,18 @@ test "parseDuration supports h/d/us and bare seconds" {
     try std.testing.expectApproxEqAbs(@as(f64, 0.000001), try Config.parseDuration("1us"), 1e-12);
 }
 
-test "Config rejects zero connections" {
+test "cli: Config rejects zero connections" {
     const args = [_][]const u8{ "zlbench", "-c", "0", "http://127.0.0.1/" };
     try std.testing.expectError(error.InvalidArgument, Config.parseArgs(std.testing.allocator, &args));
 }
 
 // H3 不具备证书校验能力，--verify-tls 对它是空转，必须拒绝而不是默不作声。
-test "Config rejects --verify-tls with h3" {
+test "cli: Config rejects --verify-tls with h3" {
     const args = [_][]const u8{ "zlbench", "--h3", "--verify-tls", "-d", "1s", "https://127.0.0.1/" };
     try std.testing.expectError(error.InvalidArgument, Config.parseArgs(std.testing.allocator, &args));
 }
 
-test "Config accepts --verify-tls for h2 and plain h3" {
+test "cli: Config accepts --verify-tls for h2 and plain h3" {
     const with_h2 = [_][]const u8{ "zlbench", "--h2", "--verify-tls", "-d", "1s", "https://127.0.0.1/" };
     var cfg = try Config.parseArgs(std.testing.allocator, &with_h2);
     defer cfg.deinit(std.testing.allocator);
@@ -1262,21 +1262,21 @@ test "Config accepts --verify-tls for h2 and plain h3" {
     try std.testing.expect(!cfg3.verify_tls);
 }
 
-test "Config accepts --warmup" {
+test "cli: Config accepts --warmup" {
     const args = [_][]const u8{ "zlbench", "--warmup", "2s", "-d", "10s", "http://127.0.0.1/" };
     var cfg = try Config.parseArgs(std.testing.allocator, &args);
     defer cfg.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(f64, 2.0), cfg.warmup_s);
 }
 
-test "Config accepts --cpu-offset" {
+test "cli: Config accepts --cpu-offset" {
     const args = [_][]const u8{ "zlbench", "--cpu-offset", "4", "-d", "10s", "http://127.0.0.1/" };
     var cfg = try Config.parseArgs(std.testing.allocator, &args);
     defer cfg.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 4), cfg.cpu_offset);
 }
 
-test "Config accepts -H, -X, and --data" {
+test "cli: Config accepts -H, -X, and --data" {
     const args = [_][]const u8{
         "zlbench",
         "-X",

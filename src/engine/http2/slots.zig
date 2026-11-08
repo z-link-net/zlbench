@@ -57,7 +57,7 @@ pub fn hasMeasuredInflight(self: *const Http2Conn) bool {
     return false;
 }
 
-test "canOpenStream gate" {
+test "slots: canOpenStream gate" {
     // 默认放行：远未到流 ID / 并发 / 缓冲上限
     try std.testing.expect(canOpenStream(1, 0, 100, 0, 64, 32768));
 

@@ -261,7 +261,7 @@ pub fn completeStream(self: *Http2Conn, stream_id: u32, payload: []const u8, m: 
     }
 }
 
-test "H2 GOAWAY stops new streams without error" {
+test "frames: H2 GOAWAY stops new streams without error" {
     var conn = try Http2Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, null, "/", "127.0.0.1", 4);
     defer conn.deinit();
     var m: metrics.WorkerMetrics = .{};
@@ -278,7 +278,7 @@ test "H2 GOAWAY stops new streams without error" {
     try std.testing.expectEqual(@as(u64, 0), m.requests_sent);
 }
 
-test "H2 WINDOW_UPDATE unlocks blocked DATA resume" {
+test "frames: H2 WINDOW_UPDATE unlocks blocked DATA resume" {
     var conn = try Http2Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, null, "/", "127.0.0.1", 2);
     defer conn.deinit();
     conn.data = "payload";

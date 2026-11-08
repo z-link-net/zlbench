@@ -121,14 +121,14 @@ pub const Sink = struct {
     }
 };
 
-test "formatForPath picks jsonl only for jsonl extensions" {
+test "timeseries: formatForPath picks jsonl only for jsonl extensions" {
     try std.testing.expectEqual(Format.jsonl, formatForPath("run.jsonl"));
     try std.testing.expectEqual(Format.jsonl, formatForPath("run.ndjson"));
     try std.testing.expectEqual(Format.csv, formatForPath("run.csv"));
     try std.testing.expectEqual(Format.csv, formatForPath("run.tsv"));
 }
 
-test "formatRow emits one complete csv line with milliseconds" {
+test "timeseries: formatRow emits one complete csv line with milliseconds" {
     var buf: [512]u8 = undefined;
     const row = Row{
         .t_s = 2.0,
@@ -148,7 +148,7 @@ test "formatRow emits one complete csv line with milliseconds" {
     try std.testing.expectEqual(@as(u8, '\n'), csv[csv.len - 1]);
 }
 
-test "formatRow emits parseable jsonl" {
+test "timeseries: formatRow emits parseable jsonl" {
     var buf: [512]u8 = undefined;
     const line = formatRow(Row{ .t_s = 1.0, .interval_s = 1.0, .qps = 10.0, .p99_ns = 2_000_000 }, .jsonl, &buf);
     try std.testing.expect(std.mem.endsWith(u8, line, "\n"));
@@ -157,7 +157,7 @@ test "formatRow emits parseable jsonl" {
     try std.testing.expect(std.mem.indexOf(u8, trimmed, "\"p99_ms\":2.000") != null);
 }
 
-test "Sink writes header then rows to a real file" {
+test "timeseries: Sink writes header then rows to a real file" {
     const allocator = std.testing.allocator;
     var path_buf: [128]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "/tmp/zlbench-ts-{d}.csv", .{time.nanoTimestamp()});

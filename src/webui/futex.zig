@@ -77,7 +77,7 @@ pub const FutexMutex = struct {
     }
 };
 
-test "Mutex and WebUI static asset validity" {
+test "futex: Mutex and WebUI static asset validity" {
     var lock = FutexMutex{};
     lock.lock();
     lock.unlock();

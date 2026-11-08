@@ -156,7 +156,7 @@ pub fn flushSend(self: *Http2Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) a
     return true;
 }
 
-test "H2 slots use per-dispatch timestamps and stop at the window cutoff" {
+test "request: H2 slots use per-dispatch timestamps and stop at the window cutoff" {
     var m: metrics.WorkerMetrics = .{
         .measurement_active = true,
         .measurement_start_ns = 10,
@@ -190,7 +190,7 @@ test "H2 slots use per-dispatch timestamps and stop at the window cutoff" {
     try std.testing.expect(conn.stream_slots[0].active);
 }
 
-test "H2 DATA frames respect MAX_FRAME_SIZE and flow control windows" {
+test "request: H2 DATA frames respect MAX_FRAME_SIZE and flow control windows" {
     const body = [_]u8{'b'} ** 20000;
     var conn = try Http2Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, null, "/", "127.0.0.1", 2);
     defer conn.deinit();
@@ -224,7 +224,7 @@ test "H2 DATA frames respect MAX_FRAME_SIZE and flow control windows" {
     try std.testing.expectEqual(@as(u24, 3616), (@as(u24, conn.send_buf[last_hdr]) << 16) | (@as(u24, conn.send_buf[last_hdr + 1]) << 8) | @as(u24, conn.send_buf[last_hdr + 2]));
 }
 
-test "H2 DATA blocked at zero flow control window" {
+test "request: H2 DATA blocked at zero flow control window" {
     var conn = try Http2Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, null, "/", "127.0.0.1", 2);
     defer conn.deinit();
     conn.data = "payload";

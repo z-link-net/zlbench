@@ -532,7 +532,7 @@ pub fn printChaosJson(res: ChaosResult) !void {
     }
 }
 
-test "ChaosType.parse handles all chaos types" {
+test "chaos: ChaosType.parse handles all chaos types" {
     try std.testing.expectEqual(ChaosType.kill, ChaosType.parse("kill").?);
     try std.testing.expectEqual(ChaosType.stall, ChaosType.parse("stall").?);
     try std.testing.expectEqual(ChaosType.flood, ChaosType.parse("flood").?);

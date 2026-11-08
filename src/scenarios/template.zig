@@ -126,7 +126,7 @@ pub fn interpolateTemplate(ctx: *VariableContext, template: []const u8, out: []u
     return out_idx;
 }
 
-test "Template dynamic variable interpolation" {
+test "template: Template dynamic variable interpolation" {
     var ctx = VariableContext{};
     ctx.set("auth_token", "secret_jwt_xyz789");
     ctx.set("user_id", "u_4096");
@@ -142,7 +142,7 @@ test "Template dynamic variable interpolation" {
     try std.testing.expect(std.mem.indexOf(u8, result, "seq 1") != null);
 }
 
-test "UUID v4 generation format" {
+test "template: UUID v4 generation format" {
     var uuid: [36]u8 = undefined;
     generateUuidV4(&uuid);
     try std.testing.expectEqual(@as(usize, 36), uuid.len);

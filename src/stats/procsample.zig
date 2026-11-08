@@ -182,7 +182,7 @@ pub const Sampler = struct {
     }
 };
 
-test "parseVmRssKb reads the VmRSS field only" {
+test "procsample: parseVmRssKb reads the VmRSS field only" {
     const text =
         \\Name:   zlbench
         \\VmPeak:   100000 kB
@@ -193,13 +193,13 @@ test "parseVmRssKb reads the VmRSS field only" {
     try std.testing.expectEqual(@as(u64, 0), parseVmRssKb("no such field"));
 }
 
-test "parseStatTicks sums utime and stime after the comm field" {
+test "procsample: parseStatTicks sums utime and stime after the comm field" {
     // comm 里带空格和括号也不能影响字段计数
     const text = "1234 (zl bench) S 1 1234 1234 0 -1 4194304 100 0 0 0 7 5 0 0 20 0 1 0 100 200 300";
     try std.testing.expectEqual(@as(u64, 12), parseStatTicks(text));
 }
 
-test "parseSoftnetDrops sums the second hex column per cpu" {
+test "procsample: parseSoftnetDrops sums the second hex column per cpu" {
     const text =
         \\0000001a 00000003 00000000 00000000
         \\000000ff 00000002 00000000 00000001
@@ -207,7 +207,7 @@ test "parseSoftnetDrops sums the second hex column per cpu" {
     try std.testing.expectEqual(@as(u64, 5), parseSoftnetDrops(text));
 }
 
-test "parseRetransSegs locates the column from the Tcp header" {
+test "procsample: parseRetransSegs locates the column from the Tcp header" {
     const text =
         \\Tcp: RtoAlgorithm RtoMin RtoMax MaxConn ActiveOpens PassiveOpens AttemptFails EstabResets CurrEstab InSegs OutSegs RetransSegs InErrs OutRsts InCsumErrors
         \\Tcp: 1 200 120000 -1 10 20 0 0 5 1000 2000 43 0 0 0
@@ -217,7 +217,7 @@ test "parseRetransSegs locates the column from the Tcp header" {
     try std.testing.expectEqual(@as(u64, 43), parseRetransSegs(text));
 }
 
-test "Sampler returns live process metrics" {
+test "procsample: Sampler returns live process metrics" {
     var sampler = Sampler.init();
     _ = sampler.sample(1.0);
     const s = sampler.sample(1.0);

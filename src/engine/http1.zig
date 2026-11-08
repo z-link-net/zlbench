@@ -526,7 +526,7 @@ pub const Http1Conn = struct {
     }
 };
 
-test "H1 startConnect applies backoff gate on closed state" {
+test "http1: H1 startConnect applies backoff gate on closed state" {
     var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 9, null, false, null, "/", "127.0.0.1", 1);
     defer conn.deinit();
     var m: metrics.WorkerMetrics = .{};
@@ -540,7 +540,7 @@ test "H1 startConnect applies backoff gate on closed state" {
     try std.testing.expectEqual(@as(c_int, -1), conn.fd);
 }
 
-test "H1 backoff grows across consecutive failures" {
+test "http1: H1 backoff grows across consecutive failures" {
     var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 9, null, false, null, "/", "127.0.0.1", 1);
     defer conn.deinit();
     conn.reconnect_attempts = 0;

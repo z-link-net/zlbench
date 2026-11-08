@@ -291,7 +291,7 @@ pub const Environment = struct {
     }
 };
 
-test "environment capture fills run_id, timestamp and host identity" {
+test "environ: environment capture fills run_id, timestamp and host identity" {
     const env = Environment.capture("h1", "10.0.0.1,10.0.0.2", 12345);
     try std.testing.expect(env.run_id.slice().len >= 16);
     try std.testing.expectEqual(@as(usize, 20), env.timestamp_utc.slice().len); // YYYY-MM-DDTHH:MM:SSZ
@@ -312,7 +312,7 @@ test "environment capture fills run_id, timestamp and host identity" {
     try std.testing.expect(parsed.value.object.get("somaxconn") != null);
 }
 
-test "formatUtc matches known epoch" {
+test "environ: formatUtc matches known epoch" {
     var buf: [32]u8 = undefined;
     // 2026-10-26T00:00:00Z
     const ns: u64 = 1_792_972_800 * std.time.ns_per_s;

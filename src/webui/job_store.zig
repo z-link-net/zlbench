@@ -296,7 +296,7 @@ pub fn pathFromEnv(buf: []u8) []const u8 {
     return resolveStorePath(env_val, buf);
 }
 
-test "formatLine escapes quotes and backslashes and round-trips" {
+test "job_store: formatLine escapes quotes and backslashes and round-trips" {
     const allocator = std.testing.allocator;
     var buf: [4096]u8 = undefined;
     const rec = Record{
@@ -326,12 +326,12 @@ test "formatLine escapes quotes and backslashes and round-trips" {
     try std.testing.expectEqual(@as(i64, 1700000000), parsed.value.created_at_s);
 }
 
-test "formatLine refuses instead of emitting a half line" {
+test "job_store: formatLine refuses instead of emitting a half line" {
     var buf: [32]u8 = undefined;
     try std.testing.expectError(error.NoSpaceLeft, formatLine(.{ .job_id = "job-100000", .target_url = "http://example.com/very/long/path" }, &buf));
 }
 
-test "escapeInto handles control bytes and overflow" {
+test "job_store: escapeInto handles control bytes and overflow" {
     var d: [32]u8 = undefined;
     const got = try escapeInto(&d, "a\tb\x01c");
     try std.testing.expectEqualStrings("a\\tb\\u0001c", got);
@@ -354,7 +354,7 @@ pub fn freeRecords(allocator: std.mem.Allocator, recs: []Record) void {
     allocator.free(recs);
 }
 
-test "append then loadTail returns newest records in order" {
+test "job_store: append then loadTail returns newest records in order" {
     const allocator = std.testing.allocator;
     var pb: [128]u8 = undefined;
     const path = tmpStorePath(&pb, "tail");
@@ -385,7 +385,7 @@ test "append then loadTail returns newest records in order" {
     try std.testing.expectEqual(@as(usize, 0), none.len);
 }
 
-test "loadTail skips corrupt lines and reports missing file" {
+test "job_store: loadTail skips corrupt lines and reports missing file" {
     const allocator = std.testing.allocator;
     var pb: [128]u8 = undefined;
     const path = tmpStorePath(&pb, "bad");
@@ -404,7 +404,7 @@ test "loadTail skips corrupt lines and reports missing file" {
     try std.testing.expectError(error.NotFound, loadTail(allocator, "/tmp/zlbench-jobs-definitely-missing.jsonl", 8));
 }
 
-test "compactToTail keeps the newest lines only" {
+test "job_store: compactToTail keeps the newest lines only" {
     const allocator = std.testing.allocator;
     var pb: [128]u8 = undefined;
     const path = tmpStorePath(&pb, "compact");
@@ -424,7 +424,7 @@ test "compactToTail keeps the newest lines only" {
     try std.testing.expectEqualStrings("job-3009", recs[3].job_id);
 }
 
-test "seqOf and resolveStorePath stay honest on junk input" {
+test "job_store: seqOf and resolveStorePath stay honest on junk input" {
     try std.testing.expectEqual(@as(?u64, 1001), seqOf("job-1001"));
     try std.testing.expectEqual(@as(?u64, null), seqOf("job-abc"));
     try std.testing.expectEqual(@as(?u64, null), seqOf(""));

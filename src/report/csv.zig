@@ -289,7 +289,7 @@ pub fn writeLadderJunitXml(bw: *report.BufferWriter, meta: report.ReportMetadata
     try bw.print("</testsuite>\n", .{});
 }
 
-test "csvCell passes plain text, quotes special chars, fails closed on overflow" {
+test "csv: csvCell passes plain text, quotes special chars, fails closed on overflow" {
     var buf: [64]u8 = undefined;
     try std.testing.expectEqualStrings("abc", try csvCell(&buf, "abc"));
     try std.testing.expectEqualStrings("\"a,b\"", try csvCell(&buf, "a,b"));
@@ -305,7 +305,7 @@ test "csvCell passes plain text, quotes special chars, fails closed on overflow"
     try std.testing.expectError(error.FieldTooLong, csvCell(&tight, "a,\"b,c"));
 }
 
-test "xmlEsc escapes ampersand/angle/quote and fails closed on overflow" {
+test "csv: xmlEsc escapes ampersand/angle/quote and fails closed on overflow" {
     var buf: [128]u8 = undefined;
     try std.testing.expectEqualStrings("a&amp;b", try xmlEsc(&buf, "a&b"));
     try std.testing.expectEqualStrings("&lt;x&gt;", try xmlEsc(&buf, "<x>"));
@@ -315,7 +315,7 @@ test "xmlEsc escapes ampersand/angle/quote and fails closed on overflow" {
     try std.testing.expectError(error.FieldTooLong, xmlEsc(&tiny, "a&b")); // & → 5 字节
 }
 
-test "writeRunCsv quotes a URL containing comma and double quote" {
+test "csv: writeRunCsv quotes a URL containing comma and double quote" {
     var bw = report.BufferWriter{ .allocator = std.testing.allocator };
     defer bw.deinit();
     const meta = report.ReportMetadata{ .target_url = "http://h/p?a=1,2&x=\"q\"", .proto = "h1" };
@@ -344,7 +344,7 @@ test "writeRunCsv quotes a URL containing comma and double quote" {
     try std.testing.expectEqual(Counter.count(header), Counter.count(data));
 }
 
-test "writeRunJunitXml escapes & and <> so the XML stays well-formed" {
+test "csv: writeRunJunitXml escapes & and <> so the XML stays well-formed" {
     var bw = report.BufferWriter{ .allocator = std.testing.allocator };
     defer bw.deinit();
     const meta = report.ReportMetadata{ .target_url = "http://h/a?x=1&y=<2>", .proto = "h1" };

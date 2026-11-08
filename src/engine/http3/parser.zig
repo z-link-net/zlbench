@@ -187,7 +187,7 @@ pub const H3ResponseParser = struct {
     }
 };
 
-test "HTTP/3 response parser spans callbacks and requires complete headers" {
+test "parser: HTTP/3 response parser spans callbacks and requires complete headers" {
     var parser = H3ResponseParser{};
     defer parser.deinit(std.testing.allocator);
     try std.testing.expect((try parser.feed(&[_]u8{ 0x01, 0x03, 0x00 }, false, std.testing.allocator)) == null);
@@ -227,7 +227,7 @@ test "HTTP/3 response parser spans callbacks and requires complete headers" {
     }, true, std.testing.allocator));
 }
 
-test "HTTP/3 response parser rejects reserved frames and 204 bodies" {
+test "parser: HTTP/3 response parser rejects reserved frames and 204 bodies" {
     for ([_]u8{ 0x02, 0x06, 0x08, 0x09 }) |frame_type| {
         var parser = H3ResponseParser{};
         defer parser.deinit(std.testing.allocator);
@@ -248,7 +248,7 @@ test "HTTP/3 response parser rejects reserved frames and 204 bodies" {
     }, true, std.testing.allocator));
 }
 
-test "HTTP/3 informational headers and trailers cannot change final metadata" {
+test "parser: HTTP/3 informational headers and trailers cannot change final metadata" {
     var informational = H3ResponseParser{};
     defer informational.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(?u16, 200), try informational.feed(&[_]u8{

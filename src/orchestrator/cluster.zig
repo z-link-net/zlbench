@@ -56,7 +56,7 @@ fn hasAddress(output: []const u8, addr_text: []const u8) bool {
     return false;
 }
 
-test "hasAddress compares binary addresses, not substrings" {
+test "cluster: hasAddress compares binary addresses, not substrings" {
     const out =
         \\2: eth0    inet 10.0.0.10/24 brd 10.0.0.255 scope global eth0
         \\2: eth0    inet 10.0.0.11/32 scope global eth0
@@ -1311,7 +1311,7 @@ pub fn runDistributed(
     return agg;
 }
 
-test "parseRemoteBuildSha accepts new-binary json and rejects everything else" {
+test "cluster: parseRemoteBuildSha accepts new-binary json and rejects everything else" {
     const gpa = std.testing.allocator;
     const ok = try parseRemoteBuildSha(gpa, "{\"version\":\"0.5.0\",\"git_sha\":\"86377419b24e\"}\n");
     defer gpa.free(ok);
@@ -1327,7 +1327,7 @@ test "parseRemoteBuildSha accepts new-binary json and rejects everything else" {
     try std.testing.expectError(error.BadJson, parseRemoteBuildSha(gpa, "{oops}"));
 }
 
-test "remote client diagnostics are copied and remote invalidity remains fail-closed" {
+test "cluster: remote client diagnostics are copied and remote invalidity remains fail-closed" {
     const a = std.testing.allocator;
     var parsed = try std.json.parseFromSlice(std.json.Value, a,
         "{\"valid\":false,\"client_samples\":12,\"client_cpu_pct_peak\":399.2,\"client_saturation\":\"critical\"}", .{});
@@ -1357,7 +1357,7 @@ test "remote client diagnostics are copied and remote invalidity remains fail-cl
     try std.testing.expect(legacy_result.remote_valid);
 }
 
-test "distributed client diagnostics sum samples and keep the worst process peak" {
+test "cluster: distributed client diagnostics sum samples and keep the worst process peak" {
     var agg = metrics.AggregatedMetrics{};
     const first = NodeResult{
         .endpoint = .{ .ssh_host = "192.0.2.1", .bind_ip = "192.0.2.1" },
@@ -1382,7 +1382,7 @@ test "distributed client diagnostics sum samples and keep the worst process peak
     try std.testing.expectEqualStrings("critical", agg.client_saturation);
 }
 
-test "normalizeHostKeyPolicy accepts ssh vocabulary and falls back" {
+test "cluster: normalizeHostKeyPolicy accepts ssh vocabulary and falls back" {
     try std.testing.expectEqualStrings("accept-new", normalizeHostKeyPolicy("accept-new"));
     try std.testing.expectEqualStrings("yes", normalizeHostKeyPolicy("yes"));
     try std.testing.expectEqualStrings("no", normalizeHostKeyPolicy("no"));
@@ -1390,7 +1390,7 @@ test "normalizeHostKeyPolicy accepts ssh vocabulary and falls back" {
     try std.testing.expectEqualStrings("no", normalizeHostKeyPolicy(""));
 }
 
-test "buildRemoteCommand keeps flag/value pairing and quotes hostile args" {
+test "cluster: buildRemoteCommand keeps flag/value pairing and quotes hostile args" {
     const a = std.testing.allocator;
     var p = std.mem.zeroes(RemoteParams);
     p.url = "http://10.0.0.1:8080/";
@@ -1417,7 +1417,7 @@ test "buildRemoteCommand keeps flag/value pairing and quotes hostile args" {
     try std.testing.expect(std.mem.startsWith(u8, cmd, "timeout ")); // 外层硬超时兜底仍在
 }
 
-test "buildRemoteCommand + buildAgentBody forward prefer_ipv6 and explicit seed" {
+test "cluster: buildRemoteCommand + buildAgentBody forward prefer_ipv6 and explicit seed" {
     const a = std.testing.allocator;
     var p = std.mem.zeroes(RemoteParams);
     p.url = "http://10.0.0.1/";
@@ -1451,7 +1451,7 @@ test "buildRemoteCommand + buildAgentBody forward prefer_ipv6 and explicit seed"
     try std.testing.expect(std.mem.indexOf(u8, body2, "--seed") == null);
 }
 
-test "parseSha256Hex normalizes case and rejects non-digest output" {
+test "cluster: parseSha256Hex normalizes case and rejects non-digest output" {
     const hex = "0123456789abcdefABCDEF00112233445566778899aabbccddeeff0011223344556677";
     const got = parseSha256Hex(hex).?;
     try std.testing.expectEqualStrings("0123456789abcdefabcd", got[0..20]);

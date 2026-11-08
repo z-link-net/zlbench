@@ -148,7 +148,7 @@ pub fn decodeGrpcMessage(data: []const u8) !?struct { compressed: bool, payload:
     };
 }
 
-test "Protobuf encoding and decoding" {
+test "protobuf: Protobuf encoding and decoding" {
     var buf: [256]u8 = undefined;
     var writer = ProtoWriter.init(&buf);
 
@@ -183,7 +183,7 @@ test "Protobuf encoding and decoding" {
     try std.testing.expect(parsed_active);
 }
 
-test "gRPC 5-byte message envelope framing" {
+test "protobuf: gRPC 5-byte message envelope framing" {
     const raw_proto = "\x08\x96\x01"; // Varint field 1 = 150
     var framed: [64]u8 = undefined;
 

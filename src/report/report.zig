@@ -264,7 +264,7 @@ pub fn exportGrafanaDashboard(allocator: std.mem.Allocator, path: []const u8) !v
     std.debug.print("  [✓] Grafana Dashboard JSON exported: {s}\n", .{path});
 }
 
-test "report formatting generators" {
+test "report: report formatting generators" {
     const allocator = std.testing.allocator;
     var agg = metrics.AggregatedMetrics{};
     agg.duration_s = 5.0;

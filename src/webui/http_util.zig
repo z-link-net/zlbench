@@ -223,28 +223,28 @@ pub fn sendNotFound(fd: c_int) !void {
 }
 
 // 返回配置的集群节点列表 JSON，供前端渲染节点选择复选框
-test "escapeJsonString escapes quotes and backslashes" {
+test "http_util: escapeJsonString escapes quotes and backslashes" {
     const allocator = std.testing.allocator;
     const escaped = try escapeJsonString(allocator, "hello\"world\\test");
     defer allocator.free(escaped);
     try std.testing.expectEqualStrings("hello\\\"world\\\\test", escaped);
 }
 
-test "escapeJsonString escapes control characters" {
+test "http_util: escapeJsonString escapes control characters" {
     const allocator = std.testing.allocator;
     const escaped = try escapeJsonString(allocator, "a\nb\rc\td");
     defer allocator.free(escaped);
     try std.testing.expectEqualStrings("a\\nb\\rc\\td", escaped);
 }
 
-test "escapeJsonString passes through normal text" {
+test "http_util: escapeJsonString passes through normal text" {
     const allocator = std.testing.allocator;
     const escaped = try escapeJsonString(allocator, "normal text 123");
     defer allocator.free(escaped);
     try std.testing.expectEqualStrings("normal text 123", escaped);
 }
 
-test "httpHeader is case-insensitive and never matches the request line" {
+test "http_util: httpHeader is case-insensitive and never matches the request line" {
     const req = "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nCoNtEnT-lEnGtH:  42 \r\nX-Empty:\r\n\r\n";
     try std.testing.expectEqualStrings("127.0.0.1", httpHeader(req, "host").?);
     try std.testing.expectEqualStrings("42", httpHeader(req, "content-length").?);
@@ -256,7 +256,7 @@ test "httpHeader is case-insensitive and never matches the request line" {
     try std.testing.expectEqualStrings("b", httpHeader(req2, "a").?);
 }
 
-test "authorized enforces token only when configured" {
+test "http_util: authorized enforces token only when configured" {
     const saved = http_util.g_api_token;
     defer http_util.g_api_token = saved;
 
@@ -270,7 +270,7 @@ test "authorized enforces token only when configured" {
     try std.testing.expect(!authorized("POST /api/jobs HTTP/1.1\r\n\r\n"));
 }
 
-test "static asset routing blocks traversal and maps content types" {
+test "http_util: static asset routing blocks traversal and maps content types" {
     try std.testing.expectEqualStrings("text/css; charset=utf-8", contentTypeForPath("a/b.css"));
     try std.testing.expectEqualStrings("application/octet-stream", contentTypeForPath("mystery"));
     // 路径穿越与非法前缀必须在读文件之前就被拒（不接触文件系统）

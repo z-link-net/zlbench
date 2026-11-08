@@ -82,7 +82,7 @@ fn mockHttp1Server(port: u16, stop_flag: *std.atomic.Value(bool)) !void {
 }
 
 // 端到端 HTTP/1 集成测试：mock 服务端 + zlbench HTTP/1 引擎
-test "integration HTTP/1 mock server end-to-end" {
+test "integration: integration HTTP/1 mock server end-to-end" {
     const port: u16 = 19345;
     var stop_flag = std.atomic.Value(bool).init(false);
 
@@ -239,7 +239,7 @@ fn mockWsServer(port: u16, stop_flag: *std.atomic.Value(bool)) !void {
     }
 }
 
-test "integration WebSocket mock server end-to-end" {
+test "integration: integration WebSocket mock server end-to-end" {
     const port: u16 = 19346;
     var stop_flag = std.atomic.Value(bool).init(false);
 
@@ -347,7 +347,7 @@ test "integration WebSocket mock server end-to-end" {
 // P3-13: DDSketch 合并集成测试
 // ============================================================
 
-test "integration DDSketch merge from multiple histograms" {
+test "integration: integration DDSketch merge from multiple histograms" {
     const ddsketch = @import("../stats/ddsketch.zig");
     const LatencyHistogram = metrics.LatencyHistogram;
 
@@ -386,7 +386,7 @@ test "integration DDSketch merge from multiple histograms" {
 // P3-13: Chaos JSON 输出集成测试
 // ============================================================
 
-test "integration chaos JSON output includes type-specific fields" {
+test "integration: integration chaos JSON output includes type-specific fields" {
     const chaos = @import("../scenarios/chaos.zig");
 
     // 测试 flood 类型 JSON 输出
@@ -449,7 +449,7 @@ test "integration chaos JSON output includes type-specific fields" {
 // P3-13: CSV/JUnit XML 报告集成测试
 // ============================================================
 
-test "integration CSV and JUnit XML report generation" {
+test "integration: integration CSV and JUnit XML report generation" {
     const report = @import("../report/report.zig");
 
     var agg = metrics.AggregatedMetrics{};

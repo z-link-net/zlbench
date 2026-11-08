@@ -788,7 +788,7 @@ pub const Http3Conn = struct {
     }
 };
 
-test "pending UDP packets survive EAGAIN and partial submission" {
+test "http3: pending UDP packets survive EAGAIN and partial submission" {
     const a = std.testing.allocator;
     var conn = try Http3Conn.initDefault(a, 0, "127.0.0.1", 443, null, "/", "localhost", 2);
     defer conn.deinit();

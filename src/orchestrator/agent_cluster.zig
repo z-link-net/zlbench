@@ -60,7 +60,7 @@ pub const AgentClusterManager = struct {
     }
 };
 
-test "Agent Cluster Manager node addition and metrics aggregation" {
+test "agent_cluster: Agent Cluster Manager node addition and metrics aggregation" {
     const allocator = std.testing.allocator;
     var mgr = AgentClusterManager.init(allocator);
     defer mgr.deinit();

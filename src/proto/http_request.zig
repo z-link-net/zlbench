@@ -73,7 +73,7 @@ pub fn readResponse(fd: std.posix.fd_t, buf: []u8) Error![]u8 {
     }
 }
 
-fn write_all(fd: std.posix.fd_t, bytes: []const u8) void {
+fn writeAll(fd: std.posix.fd_t, bytes: []const u8) void {
     var left = bytes;
     while (left.len > 0) {
         const w = c.send(fd, @ptrCast(left.ptr), left.len, 0);
@@ -84,12 +84,12 @@ fn write_all(fd: std.posix.fd_t, bytes: []const u8) void {
 
 /// 半关闭：只发 FIN 不丢弃缓冲。socketpair 为共享缓冲语义——对写端 close/RDWR shutdown
 /// 会在读端尚未取走数据时触发 RST 丢数据（实测），优雅 EOF 只能用 shutdown(SHUT_WR)。
-fn write_eof(fd: std.posix.fd_t, bytes: []const u8) void {
-    write_all(fd, bytes);
+fn writeEof(fd: std.posix.fd_t, bytes: []const u8) void {
+    writeAll(fd, bytes);
     _ = std.c.shutdown(fd, std.posix.SHUT.WR);
 }
 
-test "readRequest reassembles fragmented headers and body" {
+test "http_request: readRequest reassembles fragmented headers and body" {
     const sp = blk: {
         var fds: [2]std.c.fd_t = undefined;
         if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds) != 0) return error.Unexpected;
@@ -100,9 +100,9 @@ test "readRequest reassembles fragmented headers and body" {
         _ = std.c.close(sp[1]);
     }
     // 故意三段写：半个 header、header 尾 + 半个 body、body 尾——内核缓冲后一次读
-    write_all(sp[1], "POST /api/v1/jobs HTTP/1.1\r\nContent-Len");
-    write_all(sp[1], "gth: 11\r\n\r\n{\"a\":1,");
-    write_all(sp[1], "\"b\":2}");
+    writeAll(sp[1], "POST /api/v1/jobs HTTP/1.1\r\nContent-Len");
+    writeAll(sp[1], "gth: 11\r\n\r\n{\"a\":1,");
+    writeAll(sp[1], "\"b\":2}");
     var buf: [4096]u8 = undefined;
     const req = try readRequest(sp[0], &buf);
     try std.testing.expectEqualStrings(
@@ -111,7 +111,7 @@ test "readRequest reassembles fragmented headers and body" {
     );
 }
 
-test "readRequest handles bodyless GET and rejects oversized" {
+test "http_request: readRequest handles bodyless GET and rejects oversized" {
     const sp = blk: {
         var fds: [2]std.c.fd_t = undefined;
         if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds) != 0) return error.Unexpected;
@@ -121,7 +121,7 @@ test "readRequest handles bodyless GET and rejects oversized" {
         _ = std.c.close(sp[0]);
         _ = std.c.close(sp[1]);
     }
-    write_all(sp[1], "GET /api/status HTTP/1.1\r\nHost: x\r\n\r\n");
+    writeAll(sp[1], "GET /api/status HTTP/1.1\r\nHost: x\r\n\r\n");
     var buf: [4096]u8 = undefined;
     const req = try readRequest(sp[0], &buf);
     try std.testing.expect(std.mem.endsWith(u8, req, "\r\n\r\n"));
@@ -136,32 +136,32 @@ test "readRequest handles bodyless GET and rejects oversized" {
         _ = std.c.close(sp2[0]);
         _ = std.c.close(sp2[1]);
     }
-    write_all(sp2[1], "POST /x HTTP/1.1\r\nContent-Length: 100000\r\n\r\n");
+    writeAll(sp2[1], "POST /x HTTP/1.1\r\nContent-Length: 100000\r\n\r\n");
     var small: [128]u8 = undefined;
     try std.testing.expectError(Error.TooLarge, readRequest(sp2[0], &small));
 }
 
-test "readRequest detects peer close mid-header" {
+test "http_request: readRequest detects peer close mid-header" {
     const sp = blk: {
         var fds: [2]std.c.fd_t = undefined;
         if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds) != 0) return error.Unexpected;
         break :blk fds;
     };
-    write_eof(sp[1], "GET /pi"); // FIN 语义对：recv 读到 0 → Closed（裸 close 会 RST 吞数据）
+    writeEof(sp[1], "GET /pi"); // FIN 语义对：recv 读到 0 → Closed（裸 close 会 RST 吞数据）
     var buf: [128]u8 = undefined;
     try std.testing.expectError(Error.Closed, readRequest(sp[0], &buf));
     _ = std.c.close(sp[0]);
     _ = std.c.close(sp[1]);
 }
 
-test "readResponse honors Content-Length and EOF mode" {
+test "http_request: readResponse honors Content-Length and EOF mode" {
     const sp = blk: {
         var fds: [2]std.c.fd_t = undefined;
         if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds) != 0) return error.Unexpected;
         break :blk fds;
     };
     defer _ = std.c.close(sp[1]); // 读完后才关写端：先关闭会触发 RST 丢弃共享缓冲
-    write_eof(sp[1], "HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}");
+    writeEof(sp[1], "HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}");
     var buf: [4096]u8 = undefined;
     const resp = try readResponse(sp[0], &buf);
     try std.testing.expectEqualStrings("HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}", resp);
@@ -173,14 +173,14 @@ test "readResponse honors Content-Length and EOF mode" {
         break :blk fds;
     };
     defer _ = std.c.close(sp2[1]);
-    write_eof(sp2[1], "HTTP/1.1 200 OK\r\n\r\nbody-to-eof");
+    writeEof(sp2[1], "HTTP/1.1 200 OK\r\n\r\nbody-to-eof");
     var buf2: [4096]u8 = undefined;
     const resp2 = try readResponse(sp2[0], &buf2);
     try std.testing.expect(std.mem.endsWith(u8, resp2, "body-to-eof"));
     _ = std.c.close(sp2[0]);
 }
 
-test "contentLength is case-insensitive and tolerant" {
+test "http_request: contentLength is case-insensitive and tolerant" {
     try std.testing.expectEqual(@as(?usize, 42), contentLength("GET /x HTTP/1.1\r\nContent-Length: 42\r\n"));
     try std.testing.expectEqual(@as(?usize, 7), contentLength("GET /x HTTP/1.1\r\ncoNTENT-leNGTH:7\r\n"));
     try std.testing.expectEqual(@as(?usize, null), contentLength("GET /x HTTP/1.1\r\nConnection: close\r\n"));
