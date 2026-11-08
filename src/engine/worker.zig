@@ -5,6 +5,7 @@ pub const time = @import("../stats/time.zig");
 pub const http1 = @import("http1.zig");
 pub const http2 = @import("http2.zig");
 pub const http3 = @import("http3.zig");
+const swallowed = @import("../swallowed.zig");
 
 pub const c = http1.c;
 
@@ -213,7 +214,7 @@ pub const Worker = struct {
         const bit_idx = (target_cpu % 1024) % bits_per_word;
         cpuset[word_idx] |= (@as(usize, 1) << @truncate(bit_idx));
 
-        _ = std.os.linux.sched_setaffinity(0, &cpuset) catch {};
+        _ = std.os.linux.sched_setaffinity(0, &cpuset) catch { swallowed.note(.sched_setaffinity); };
     }
 
     pub fn run(
@@ -346,10 +347,10 @@ pub const Worker = struct {
                             conn.fillStreams(&self.metrics);
                         }
                         if (needs_fill or timer_expired or conn.pending_count > 0) {
-                            conn.driveSend(self.epoll_fd, &self.metrics) catch {};
+                            conn.driveSend(self.epoll_fd, &self.metrics) catch { swallowed.note(.worker_drive); };
                         }
                     } else if (conn.state == .handshaking) {
-                        conn.driveSend(self.epoll_fd, &self.metrics) catch {};
+                        conn.driveSend(self.epoll_fd, &self.metrics) catch { swallowed.note(.worker_drive); };
                     }
                 }
             }

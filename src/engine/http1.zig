@@ -13,6 +13,7 @@ pub const ChunkState = response.ChunkState;
 
 // C 绑定统一收口在 engine/csys.zig：跨模块传递的 opaque 类型必须来自同一个 @cImport 块。
 pub const c = @import("csys.zig").c;
+const swallowed = @import("../swallowed.zig");
 
 pub const Http1State = enum {
     idle,
@@ -239,7 +240,7 @@ pub const Http1Conn = struct {
         switch (self.state) {
             .backoff => {
                 if (conn_fsm.backoffExpired(self, now)) {
-                    self.startConnect(epoll_fd, m) catch {};
+                    self.startConnect(epoll_fd, m) catch { swallowed.note(.http_connect); };
                 }
             },
             .connecting_tcp, .tls_handshaking, .reading_response => {
@@ -483,7 +484,7 @@ pub const Http1Conn = struct {
     /// 空闲时由 Worker 调用，retry 因限速挂起的请求
     pub fn tick(self: *Http1Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) void {
         if (self.awaiting_rate) {
-            self.driveLoop(epoll_fd, m) catch {};
+            self.driveLoop(epoll_fd, m) catch { swallowed.note(.http_drive); };
         }
     }
 

@@ -27,6 +27,7 @@ pub const slots_mod = @import("http3/slots.zig");
 pub const callbacks_mod = @import("http3/callbacks.zig");
 const quic_setup = @import("http3/quic_setup.zig");
 const handshake_diag = @import("http3/handshake_diag.zig");
+const swallowed = @import("../swallowed.zig");
 // 建链装配两块逻辑迁出后，父文件按原名私有绑定，调用点写法不变可寻址。
 const initNgtcp2Client = quic_setup.initNgtcp2Client;
 const openControlStreams = quic_setup.openControlStreams;
@@ -70,7 +71,7 @@ var shared_prov_lock: std.atomic.Mutex = .unlocked;
 var shared_prov: ?*cp.DefaultCryptoProvider = null;
 
 fn sharedCryptoProvider() !*cp.DefaultCryptoProvider {
-    while (!shared_prov_lock.tryLock()) std.Thread.yield() catch {};
+    while (!shared_prov_lock.tryLock()) std.Thread.yield() catch { swallowed.note(.thread_yield); };
     defer shared_prov_lock.unlock();
     if (shared_prov == null) {
         const p = try cp.DefaultCryptoProvider.create(std.heap.c_allocator);
@@ -697,7 +698,7 @@ pub const Http3Conn = struct {
     pub fn tick(self: *Http3Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) void {
         if (self.awaiting_rate and self.state == .active and self.conn != null) {
             self.fillStreams(m);
-            self.driveSend(epoll_fd, m) catch {};
+            self.driveSend(epoll_fd, m) catch { swallowed.note(.http_drive); };
         }
     }
 
@@ -710,7 +711,7 @@ pub const Http3Conn = struct {
         switch (self.state) {
             .backoff => {
                 if (conn_fsm.backoffExpired(self, now)) {
-                    self.startConnect(epoll_fd, m) catch {};
+                    self.startConnect(epoll_fd, m) catch { swallowed.note(.http_connect); };
                 }
             },
             .handshaking, .active => {

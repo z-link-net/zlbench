@@ -1,5 +1,6 @@
 const std = @import("std");
 const time = @import("../stats/time.zig");
+const swallowed = @import("../swallowed.zig");
 
 pub const c = @cImport({
     @cInclude("openssl/rand.h");
@@ -25,7 +26,7 @@ pub fn generateUuidV4(out: *[36]u8) void {
         b[4],  b[5],  b[6],  b[7],
         b[8],  b[9],  b[10], b[11],
         b[12], b[13], b[14], b[15],
-    }) catch {};
+    }) catch { swallowed.note(.template_render); };
 }
 
 pub const VariableContext = struct {

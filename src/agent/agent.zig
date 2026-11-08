@@ -6,6 +6,7 @@ const time = @import("../stats/time.zig");
 const cli = @import("../cli.zig");
 const metrics_mod = @import("../stats/metrics.zig");
 const security = @import("../security/guard.zig");
+const swallowed = @import("../swallowed.zig");
 
 pub const c = @cImport({
     @cInclude("sys/socket.h");
@@ -276,7 +277,7 @@ pub fn startAgentDaemon(allocator: std.mem.Allocator, bind_ip: []const u8, port:
         const snd_tv = c.timeval{ .tv_sec = 10, .tv_usec = 0 };
         _ = c.setsockopt(client_fd, c.SOL_SOCKET, c.SO_SNDTIMEO, &snd_tv, @sizeOf(c.timeval));
 
-        handleAgentRpc(allocator, client_fd) catch {};
+        handleAgentRpc(allocator, client_fd) catch { swallowed.note(.agent_rpc); };
     }
 }
 

@@ -1,5 +1,6 @@
 const std = @import("std");
 const time = @import("../stats/time.zig");
+const swallowed = @import("../swallowed.zig");
 
 const c = @cImport({
     @cInclude("fcntl.h");
@@ -161,7 +162,7 @@ test "timeseries: Sink writes header then rows to a real file" {
     const allocator = std.testing.allocator;
     var path_buf: [128]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "/tmp/zlbench-ts-{d}.csv", .{time.nanoTimestamp()});
-    defer std.Io.Dir.cwd().deleteFile(std.Io.Threaded.global_single_threaded.io(), path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.Io.Threaded.global_single_threaded.io(), path) catch { swallowed.note(.temp_cleanup); };
 
     var sink = try Sink.open(allocator, path);
     sink.emit(.{ .t_s = 1.0, .interval_s = 1.0, .qps = 10.0 });

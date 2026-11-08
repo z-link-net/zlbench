@@ -15,6 +15,7 @@ pub const flow = @import("http2/flow.zig");
 pub const request = @import("http2/request.zig");
 pub const frames = @import("http2/frames.zig");
 const h2_diag = @import("http2/diag.zig");
+const swallowed = @import("../swallowed.zig");
 // 再导出：保持 engine/http2.zig 对外符号不变（StreamSlot/canOpenStream 原本即 pub）。
 pub const StreamSlot = slots.StreamSlot;
 pub const canOpenStream = slots.canOpenStream;
@@ -264,7 +265,7 @@ pub const Http2Conn = struct {
         switch (self.state) {
             .backoff => {
                 if (conn_fsm.backoffExpired(self, now)) {
-                    self.startConnect(epoll_fd, m) catch {};
+                    self.startConnect(epoll_fd, m) catch { swallowed.note(.http_connect); };
                 }
             },
             .connecting_tcp, .tls_handshaking, .sending_preface, .active => {
@@ -458,7 +459,7 @@ pub const Http2Conn = struct {
     /// 空闲时由 Worker 调用，retry 因限速挂起的流填充
     pub fn tick(self: *Http2Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) void {
         if (self.awaiting_rate and self.state == .active) {
-            self.driveLoop(epoll_fd, m) catch {};
+            self.driveLoop(epoll_fd, m) catch { swallowed.note(.http_drive); };
         }
     }
 

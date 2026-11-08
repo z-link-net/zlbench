@@ -11,6 +11,7 @@ pub const cp = http3.cp;
 pub const ngtcp2_crypto = http3.ngtcp2_crypto;
 pub const quic_tls = http3.quic_tls;
 const handshake_diag = @import("handshake_diag.zig");
+const swallowed = @import("../../swallowed.zig");
 
 pub fn clientInitialCallback(conn: ?*c.ngtcp2_conn, user_data: ?*anyopaque) callconv(.c) c_int {
     if (conn == null or user_data == null) return c.NGTCP2_ERR_CALLBACK_FAILURE;
@@ -202,7 +203,7 @@ pub fn recvStreamDataCallback(
         }
         if (self.qpack_encoder_stream_id == stream_id and pos < slice.len) {
             // 喂给 DynTable 处理动态表插入指令
-            _ = self.qpack_dyn_table.feedEncoderStream(slice[pos..], self.allocator) catch {};
+            _ = self.qpack_dyn_table.feedEncoderStream(slice[pos..], self.allocator) catch { swallowed.note(.qpack_feed); };
         }
         // 单向流不走请求/响应路径，直接返回
         return 0;

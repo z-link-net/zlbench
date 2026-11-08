@@ -1,0 +1,43 @@
+// swallowed.zig — zlbench 压测引擎/工具路径的吞错计数点。
+//
+// 规范：禁止裸 `catch {}`。连接驱动、协议回调、清理等失败没有返回通道时，
+// 至少累加原子计数，避免压测结果被静默偏差污染。
+
+const std = @import("std");
+
+pub const Site = enum(u8) {
+    agent_rpc,
+    grpc_connect,
+    http_connect,
+    http_drive,
+    qpack_feed,
+    ws_connect,
+    worker_drive,
+    sched_setaffinity,
+    temp_cleanup,
+    template_render,
+    webui_send,
+    thread_yield,
+};
+
+const SLOT_COUNT = 16;
+
+var counters = [_]std.atomic.Value(u64){std.atomic.Value(u64).init(0)} ** SLOT_COUNT;
+
+comptime {
+    if (@typeInfo(Site).@"enum".fields.len > SLOT_COUNT) @compileError("Site 分类超过 SLOT_COUNT");
+}
+
+pub inline fn note(site: Site) void {
+    _ = counters[@intFromEnum(site)].fetchAdd(1, .monotonic);
+}
+
+pub inline fn count(site: Site) u64 {
+    return counters[@intFromEnum(site)].load(.monotonic);
+}
+
+test "swallowed: worker drive counter accumulates" {
+    const before = count(.worker_drive);
+    note(.worker_drive);
+    try std.testing.expectEqual(before + 1, count(.worker_drive));
+}

@@ -7,6 +7,7 @@ const address = @import("../proto/address.zig");
 const csys = @import("csys.zig");
 pub const c = csys.c;
 const conn_fsm = @import("conn_fsm.zig");
+const swallowed = @import("../swallowed.zig");
 
 pub const WsState = enum {
     DISCONNECTED,
@@ -518,7 +519,7 @@ fn maintainWs(
     // 退避到期：尝试重连
     if (conn.state == .BACKOFF) {
         if (now >= conn.next_retry_ns) {
-            startWsConnect(conn, cfg, conn.ssl_ctx != null, conn.ssl_ctx, epoll_fd, idx) catch {};
+            startWsConnect(conn, cfg, conn.ssl_ctx != null, conn.ssl_ctx, epoll_fd, idx) catch { swallowed.note(.ws_connect); };
         }
         return;
     }
@@ -564,7 +565,7 @@ fn reconnectWs(conn: *WsConnection, cfg: cli.Config, epoll_fd: c_int, idx: u64) 
     const ssl_ctx = conn.ssl_ctx;
     closeWs(conn);
     // 退避门：CLOSED 状态进入 startWsConnect 时会检查退避
-    _ = startWsConnect(conn, cfg, ssl_ctx != null, ssl_ctx, epoll_fd, idx) catch {};
+    _ = startWsConnect(conn, cfg, ssl_ctx != null, ssl_ctx, epoll_fd, idx) catch { swallowed.note(.ws_connect); };
 }
 
 fn closeWs(conn: *WsConnection) void {

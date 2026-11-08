@@ -8,6 +8,7 @@ const address = @import("../proto/address.zig");
 const csys = @import("csys.zig");
 pub const c = csys.c;
 const conn_fsm = @import("conn_fsm.zig");
+const swallowed = @import("../swallowed.zig");
 
 pub const GrpcStatus = enum(u32) {
     ok = 0,
@@ -475,7 +476,7 @@ fn maintainGrpc(
     // 退避到期：尝试重连
     if (conn.phase == .backoff) {
         if (now >= conn.next_retry_ns) {
-            openGrpcConn(conn, cfg, parsed, ssl_ctx, epoll_fd, idx) catch {};
+            openGrpcConn(conn, cfg, parsed, ssl_ctx, epoll_fd, idx) catch { swallowed.note(.grpc_connect); };
         }
         return;
     }
@@ -588,7 +589,7 @@ fn openGrpcConn(conn: *GrpcConn, cfg: cli.Config, parsed: address.SockAddr, ssl_
 fn reconnectGrpc(conn: *GrpcConn, cfg: cli.Config, parsed: address.SockAddr, ssl_ctx: ?*c.SSL_CTX, epoll_fd: c_int, idx: u64) void {
     closeGrpcConn(conn);
     // 尝试立即重连（openGrpcConn 内部有退避门）
-    openGrpcConn(conn, cfg, parsed, ssl_ctx, epoll_fd, idx) catch {};
+    openGrpcConn(conn, cfg, parsed, ssl_ctx, epoll_fd, idx) catch { swallowed.note(.grpc_connect); };
 }
 
 fn closeGrpcConn(conn: *GrpcConn) void {

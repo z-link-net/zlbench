@@ -22,6 +22,7 @@ const c = @cImport({
 /// 比纯自旋锁在大规模并发下节能且吞吐稳定；临界区很短时首次仍走快速 cmpxchg 无争用路径。
 const http_util = @import("http_util.zig");
 const jobs = @import("jobs.zig");
+const swallowed = @import("../swallowed.zig");
 const BenchmarkJob = jobs.BenchmarkJob;
 const MAX_JOBS = jobs.MAX_JOBS;
 const authorized = http_util.authorized;
@@ -103,7 +104,7 @@ pub fn handleClient(allocator: std.mem.Allocator, fd: c_int, fd_owned: *bool) !v
             // 序列化失败（如 OOM）必须回显式 500，禁止静默回 0 字节。
             sendJobListJson(allocator, fd) catch |err| {
                 std.debug.print("WebUI job list error: {any}\n", .{err});
-                sendJsonResponse(fd, 500, "{\"status\":\"error\",\"message\":\"job list serialization failed\"}") catch {};
+                sendJsonResponse(fd, 500, "{\"status\":\"error\",\"message\":\"job list serialization failed\"}") catch { swallowed.note(.webui_send); };
                 return;
             };
             return;
