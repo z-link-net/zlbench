@@ -455,7 +455,7 @@ pub fn runEngineWithHook(
     // abort 时窗口必须截短到实际结束时刻，否则 QPS 分母仍是标称时长（虚假低吞吐）
     const measured_end = if (aborted) time.nanoTimestamp() else end_time;
     measurement_end_ns.store(measured_end, .release);
-    stop_flag.store(true, .release);
+    if (aborted) stop_flag.store(true, .release);
     for (threads) |t| {
         t.join();
     }
@@ -470,6 +470,7 @@ pub fn runEngineWithHook(
 
     const measured_duration = @as(f64, @floatFromInt(measured_end - start_time)) / 1_000_000_000.0;
     var agg = metrics.AggregatedMetrics.aggregate(worker_metrics, measured_duration, config.connections, config.streams, config.tolerate_errors);
+    agg.drain_duration_s = @as(f64, @floatFromInt(time.nanoTimestamp() - measured_end)) / 1_000_000_000.0;
     agg.aborted = aborted;
     return agg;
 }

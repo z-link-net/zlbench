@@ -431,8 +431,6 @@ pub const Http3Conn = struct {
         if (!self.control_streams_opened or self.pending_count != 0) return;
 
         const now = time.nanoTimestamp();
-        if (m.measurement_end_ns != 0 and now >= m.measurement_end_ns) return;
-
         const req_len = self.req_stream_len;
         const BATCH_SIZE = 16;
         const pkt_bufs = self.pending_packets.?;
@@ -442,6 +440,7 @@ pub const Http3Conn = struct {
             const is_resume = slot.active and slot.offered < req_len;
             if (slot.active and !is_resume) continue;
             if (!slot.active) {
+                if (m.measurement_end_ns != 0 and time.nanoTimestamp() >= m.measurement_end_ns) break;
                 if (self.active_stream_count >= self.max_streams) break;
                 if (!m.tryAcquireRequest()) {
                     if (!self.awaiting_rate) {
@@ -482,7 +481,6 @@ pub const Http3Conn = struct {
                     self.flushPendingPackets(m);
                     batch_count = 0;
                     if (self.pending_count != 0) break :stream_loop;
-                    if (m.measurement_end_ns != 0 and time.nanoTimestamp() >= m.measurement_end_ns) break :stream_loop;
                 }
                 var vecs: [1]c.ngtcp2_vec = undefined;
                 vecs[0] = c.ngtcp2_vec{

@@ -2,7 +2,7 @@
 //!
 //! 从 engine/http2.zig 拆出。这一段是热路径：fillStreams 决定本轮开几条流，
 //! writeDataFrames 按 MAX_FRAME_SIZE 与服务端窗口切 DATA，flushSend 处理半包与
-//! 测量窗口截止（槽位必须逐请求记时戳，否则跨窗口的请求会被错计）。
+//! 测量窗口截止后排空已提交的发送缓冲（槽位逐请求记时戳）。
 const std = @import("std");
 const http2 = @import("../http2.zig");
 const Http2Conn = http2.Http2Conn;
@@ -122,9 +122,7 @@ pub fn writeDataFrames(self: *Http2Conn, slot: *StreamSlot) void {
 
 pub fn flushSend(self: *Http2Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) anyerror!bool {
     while (self.send_pos < self.send_len) {
-        // Requests already committed to slots remain active so worker stop
-        // can mark them aborted; never issue a new write past the window.
-        if (m.measurement_end_ns != 0 and time.nanoTimestamp() >= m.measurement_end_ns) return false;
+        // Already committed slots must finish writing during the bounded drain.
         const to_send = self.send_len - self.send_pos;
         const ptr = self.send_buf[self.send_pos..].ptr;
 
@@ -177,6 +175,10 @@ test "request: H2 slots use per-dispatch timestamps and stop at the window cutof
     conn.send_len = 1;
     conn.stream_slots[0] = preset[0];
     conn.active_stream_count = 1;
+    var pipe_fds: [2]c_int = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), c.pipe(&pipe_fds));
+    defer _ = c.close(pipe_fds[0]);
+    conn.fd = pipe_fds[1];
     var expired = metrics.WorkerMetrics{
         .measurement_active = true,
         .measurement_start_ns = 1,
@@ -184,10 +186,13 @@ test "request: H2 slots use per-dispatch timestamps and stop at the window cutof
         .requests_sent = 1,
     };
     const flushed = try flushSend(&conn, -1, &expired);
-    try std.testing.expect(!flushed);
-    try std.testing.expectEqual(@as(usize, 1), conn.send_len);
+    try std.testing.expect(flushed);
+    try std.testing.expectEqual(@as(usize, 0), conn.send_len);
     try std.testing.expectEqual(@as(usize, 0), conn.send_pos);
     try std.testing.expect(conn.stream_slots[0].active);
+    var byte: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(isize, 1), c.read(pipe_fds[0], &byte, 1));
+    try std.testing.expectEqual(@as(u8, 0xaa), byte[0]);
 }
 
 test "request: H2 DATA frames respect MAX_FRAME_SIZE and flow control windows" {

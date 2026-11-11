@@ -61,6 +61,7 @@ pub fn commitPendingRequest(self: *Http1Conn, m: *metrics.WorkerMetrics) void {
     };
     self.sample_count += 1;
     self.in_flight += 1;
+    self.last_activity_ns = now;
     if (measured) m.requests_sent += 1;
     self.pending_request = false;
     self.pending_measured = false;
@@ -129,8 +130,10 @@ test "session: H1 partial write retry preserves one token and request epoch" {
     try std.testing.expect(beginPendingRequest(&conn, &m));
     try std.testing.expectEqual(tokens_after_first_acquire, m.rate_tokens);
     try std.testing.expect(conn.pending_measured);
+    conn.last_activity_ns = 1;
     commitPendingRequest(&conn, &m);
     try std.testing.expectEqual(@as(u64, 1), m.requests_sent);
+    try std.testing.expect(conn.last_activity_ns > 1);
     try std.testing.expectEqual(@as(usize, 1), conn.sample_count);
     try std.testing.expect(conn.request_samples[conn.sample_head].measured);
 }

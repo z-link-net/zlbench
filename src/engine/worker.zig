@@ -258,7 +258,10 @@ pub const Worker = struct {
             } else {
                 self.metrics.measurement_active = false;
             }
-            if (self.metrics.measurement_active and self.metrics.measurement_end_ns != 0 and time.nanoTimestamp() >= self.metrics.measurement_end_ns) break;
+            if (self.metrics.measurement_active and self.metrics.measurement_end_ns != 0 and time.nanoTimestamp() >= self.metrics.measurement_end_ns) {
+                const drain_deadline = self.metrics.measurement_end_ns +| @min(self.timeout_ns, 5_000_000_000);
+                if (time.nanoTimestamp() >= drain_deadline or self.measuredInflight() == 0) break;
+            }
             const rate_limited = self.metrics.rate_limit_per_worker > 0;
             const any_awaiting = self.metrics.awaiting_rate_count > 0;
             const timeout: c_int = blk: {
@@ -302,7 +305,6 @@ pub const Worker = struct {
             }
 
             for (0..@intCast(n)) |i| {
-                if (self.metrics.measurement_end_ns != 0 and time.nanoTimestamp() >= self.metrics.measurement_end_ns) break;
                 const ev = events[i];
                 const conn_id = ev.data.u64;
                 if (self.http3_conns) |conns| {
@@ -428,6 +430,13 @@ pub const Worker = struct {
                 conn.active_stream_count = 0;
             }
         }
+    }
+
+    fn measuredInflight(self: *const Worker) u64 {
+        const terminal = self.metrics.requests_completed + self.metrics.requests_failed +
+            self.metrics.requests_drained_completed + self.metrics.requests_drained_failed +
+            self.metrics.requests_aborted_at_stop;
+        return self.metrics.requests_sent -| terminal;
     }
 
     fn tickAwaitingConns(self: *Worker) void {

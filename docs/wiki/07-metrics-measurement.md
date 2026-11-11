@@ -82,6 +82,17 @@ zlbench 输出**区间分位**：
 
 ---
 
+## 测量截止后的排空
+
+H1/H2/H3 在测量截止时停止新请求，最多再处理 `min(--timeout, 5s)` 的已发请求。
+`duration_s`、QPS、吞吐、响应状态和延迟只统计测量窗口；`drain_duration_s`、
+`requests_drained_completed`、`requests_drained_failed` 单独报告排空结果。
+守恒式为 `requests_sent = requests_completed + requests_failed + requests_drained_completed +
+requests_drained_failed + requests_aborted_at_stop`。排空上限后仍未终结的请求计入
+`requests_aborted_at_stop`，结果标为 `drain_incomplete`。
+
+WebSocket/gRPC 使用独立运行器，不适用上述 HTTP 排空计数。
+
 ## 7. 重复与置信区间（ladder）
 
 单次测量无法区分"真的提升 3%"和"跑动噪声"。`ladder` 默认 `repeat=3`：

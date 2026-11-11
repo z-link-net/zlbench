@@ -250,6 +250,9 @@ pub const WorkerMetrics = struct {
     requests_completed: u64 = 0,
     requests_failed: u64 = 0,
     requests_aborted_at_stop: u64 = 0,
+    requests_drained_completed: u64 = 0,
+    requests_drained_failed: u64 = 0,
+    requests_drained_non_2xx: u64 = 0,
     status_2xx: u64 = 0,
     status_3xx: u64 = 0,
     status_4xx: u64 = 0,
@@ -374,7 +377,8 @@ pub const WorkerMetrics = struct {
 
     pub fn recordCompletionAtWithCo(self: *WorkerMetrics, status: u16, latency_ns: u64, latency_co_ns: u64, terminal_ns: u64) void {
         if (self.measurement_end_ns != 0 and terminal_ns >= self.measurement_end_ns) {
-            self.requests_aborted_at_stop += 1;
+            self.requests_drained_completed += 1;
+            if (!((status >= 200 and status < 300) or status == 101)) self.requests_drained_non_2xx += 1;
             return;
         }
         self.recordCompletion(status, latency_ns);
@@ -395,7 +399,7 @@ pub const WorkerMetrics = struct {
     pub fn recordFailureAtWithCo(self: *WorkerMetrics, latency_ns: u64, latency_co_ns: u64, terminal_ns: u64) void {
         _ = latency_co_ns;
         if (self.measurement_end_ns != 0 and terminal_ns >= self.measurement_end_ns) {
-            self.requests_aborted_at_stop += 1;
+            self.requests_drained_failed += 1;
             return;
         }
         self.recordFailure(latency_ns);
@@ -475,6 +479,9 @@ pub const PerNodeMetric = struct {
     requests_completed: u64,
     requests_failed: u64,
     requests_aborted_at_stop: u64,
+    requests_drained_completed: u64 = 0,
+    requests_drained_failed: u64 = 0,
+    requests_drained_non_2xx: u64 = 0,
     status_2xx: u64,
     errors_connect: u64,
     errors_timeout: u64,
@@ -525,12 +532,16 @@ pub const AggregatedMetrics = struct {
     concurrency: usize = 0,
     streams_per_conn: usize = 1,
     duration_s: f64 = 0.0,
+    drain_duration_s: f64 = 0.0,
 
     requests_sent: u64 = 0,
     requests_completed: u64 = 0,
     requests_failed: u64 = 0,
     requests_aborted_at_stop: u64 = 0,
     requests_inflight: u64 = 0,
+    requests_drained_completed: u64 = 0,
+    requests_drained_failed: u64 = 0,
+    requests_drained_non_2xx: u64 = 0,
     valid: bool = false,
     validity_reason: []const u8 = "not_evaluated",
     /// true = 被 SIGINT/SIGTERM 提前中止，本报表为部分数据（口径见 README）
@@ -592,6 +603,9 @@ pub const AggregatedMetrics = struct {
             agg.requests_completed += w.requests_completed;
             agg.requests_failed += w.requests_failed;
             agg.requests_aborted_at_stop += w.requests_aborted_at_stop;
+            agg.requests_drained_completed += w.requests_drained_completed;
+            agg.requests_drained_failed += w.requests_drained_failed;
+            agg.requests_drained_non_2xx += w.requests_drained_non_2xx;
             agg.status_2xx += w.status_2xx;
             agg.status_3xx += w.status_3xx;
             agg.status_4xx += w.status_4xx;
@@ -625,7 +639,7 @@ pub const AggregatedMetrics = struct {
     /// 聚合/合并完成后重算守恒式、有效性与派生速率。
     /// 分布式编排合并各节点计数后必须调用本函数，禁止直接写死 `valid = true`。
     pub fn finalize(self: *AggregatedMetrics, tolerate_errors: bool) void {
-        const terminal = self.requests_completed + self.requests_failed + self.requests_aborted_at_stop;
+        const terminal = self.requests_completed + self.requests_failed + self.requests_drained_completed + self.requests_drained_failed + self.requests_aborted_at_stop;
         self.requests_inflight = if (self.requests_sent >= terminal) self.requests_sent - terminal else 0;
         const status_total = self.status_2xx + self.status_3xx + self.status_4xx + self.status_5xx + self.status_other;
         self.validity_reason = self.computeValidityReason(status_total, terminal, tolerate_errors);
@@ -657,11 +671,13 @@ pub const AggregatedMetrics = struct {
         if (self.requests_inflight != 0 or self.requests_sent != terminal) return "request_count_not_conserved";
         if (status_total != self.requests_completed) return "response_status_count_mismatch";
         if (self.latency.count != self.requests_completed or self.failure_latency.count != self.requests_failed) return "latency_sample_count_mismatch";
+        if (self.requests_aborted_at_stop != 0) return "drain_incomplete";
         if (tolerate_errors) return "valid";
         // 严格门禁（默认 fail-closed）：
+        if (self.requests_drained_non_2xx != 0) return "non_2xx_response";
         if (self.requests_completed == 0 or self.status_2xx == 0) return "no_successful_2xx_response";
-        if (self.requests_failed != 0 or self.errors_connect != 0 or self.errors_timeout != 0 or self.errors_read_write != 0) return "request_or_transport_errors";
-        if (self.status_3xx != 0 or self.status_4xx != 0 or self.status_5xx != 0 or self.status_other != 0) return "non_2xx_response";
+        if (self.requests_failed != 0 or self.requests_drained_failed != 0 or self.errors_connect != 0 or self.errors_timeout != 0 or self.errors_read_write != 0) return "request_or_transport_errors";
+        if (self.requests_drained_non_2xx != 0 or self.status_3xx != 0 or self.status_4xx != 0 or self.status_5xx != 0 or self.status_other != 0) return "non_2xx_response";
         return "valid";
     }
 
@@ -675,11 +691,13 @@ pub const AggregatedMetrics = struct {
             self.concurrency * self.streams_per_conn,
         });
         std.debug.print("Duration:       {d:.2} s\n", .{self.duration_s});
+        std.debug.print("Drain:          {d:.3} s\n", .{self.drain_duration_s});
         std.debug.print("-------------------------------------------------------------------\n", .{});
         std.debug.print("Requests:       {d} total, {d} completed\n", .{ self.requests_sent, self.requests_completed });
         std.debug.print("Terminal:       failed={d}, aborted_at_stop={d}, inflight={d}, success_2xx={d}\n", .{
             self.requests_failed, self.requests_aborted_at_stop, self.requests_inflight, self.status_2xx,
         });
+        std.debug.print("Drain:          completed={d}, failed={d}, non_2xx={d} (excluded from measurement rates/latency)\n", .{ self.requests_drained_completed, self.requests_drained_failed, self.requests_drained_non_2xx });
         std.debug.print("Sample valid:   {s} ({s})\n", .{ if (self.valid) "true" else "false", self.validity_reason });
         if (self.aborted) std.debug.print("!!! 报表为部分数据：运行被 SIGINT/SIGTERM 提前中止\n", .{});
         std.debug.print("Throughput:     {d:.2} req/sec (recv {d:.2} MB/s, bidi {d:.2} MB/s)\n", .{ self.qps, self.throughput_mb_s, self.throughput_bidi_mb_s });
@@ -885,6 +903,10 @@ pub const AggregatedMetrics = struct {
         n += part1.len;
 
         const part2 = std.fmt.bufPrint(json_buf[n..],
+            \\  "drain_duration_s": {d:.3},
+            \\  "requests_drained_completed": {d},
+            \\  "requests_drained_failed": {d},
+            \\  "requests_drained_non_2xx": {d},
             \\  "status_2xx": {d},
             \\  "status_3xx": {d},
             \\  "status_4xx": {d},
@@ -904,6 +926,10 @@ pub const AggregatedMetrics = struct {
             \\  }},
             \\
         , .{
+            self.drain_duration_s,
+            self.requests_drained_completed,
+            self.requests_drained_failed,
+            self.requests_drained_non_2xx,
             self.status_2xx,
             self.status_3xx,
             self.status_4xx,
@@ -988,7 +1014,7 @@ pub const AggregatedMetrics = struct {
                         std.debug.print("FATAL: printJson node error_msg too long; emitting no JSON — gate must fail-closed.\n", .{});
                         return;
                     }) else "null";
-                    const obj = std.fmt.bufPrint(json_buf[n..], "    {{ \"host\": {s}, \"bind_ip\": {s}, \"conns\": {d}, \"success\": {}, \"qps\": {d:.2}, \"p99_ms\": {d:.3}, \"requests_sent\": {d}, \"requests_completed\": {d}, \"requests_failed\": {d}, \"requests_aborted_at_stop\": {d}, \"status_2xx\": {d}, \"errors_connect\": {d}, \"errors_timeout\": {d}, \"errors_read_write\": {d}, \"client_samples\": {d}, \"client_cpu_pct_peak\": {d:.1}, \"client_saturation\": \"{s}\", \"error_msg\": {s} }}", .{
+                    const obj = std.fmt.bufPrint(json_buf[n..], "    {{ \"host\": {s}, \"bind_ip\": {s}, \"conns\": {d}, \"success\": {}, \"qps\": {d:.2}, \"p99_ms\": {d:.3}, \"requests_sent\": {d}, \"requests_completed\": {d}, \"requests_failed\": {d}, \"requests_aborted_at_stop\": {d}, \"requests_drained_completed\": {d}, \"requests_drained_failed\": {d}, \"requests_drained_non_2xx\": {d}, \"status_2xx\": {d}, \"errors_connect\": {d}, \"errors_timeout\": {d}, \"errors_read_write\": {d}, \"client_samples\": {d}, \"client_cpu_pct_peak\": {d:.1}, \"client_saturation\": \"{s}\", \"error_msg\": {s} }}", .{
                         host_j,
                         bind_j,
                         nd.conns,
@@ -999,6 +1025,9 @@ pub const AggregatedMetrics = struct {
                         nd.requests_completed,
                         nd.requests_failed,
                         nd.requests_aborted_at_stop,
+                        nd.requests_drained_completed,
+                        nd.requests_drained_failed,
+                        nd.requests_drained_non_2xx,
                         nd.status_2xx,
                         nd.errors_connect,
                         nd.errors_timeout,
@@ -1135,7 +1164,7 @@ test "metrics: sample validity rejects nonpositive or nonfinite measurement wind
     try std.testing.expectEqualStrings("invalid_measurement_window", AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, std.math.nan(f64), 1, 1, false).validity_reason);
 }
 
-test "metrics: terminals at cutoff are aborted and excluded from response latency" {
+test "metrics: terminals in drain are conserved and excluded from measurement latency" {
     var worker = WorkerMetrics{
         .requests_sent = 2,
         .measurement_active = true,
@@ -1145,11 +1174,28 @@ test "metrics: terminals at cutoff are aborted and excluded from response latenc
     worker.recordCompletionAt(200, 9, 19);
     worker.recordCompletionAt(200, 10, 20);
     try std.testing.expectEqual(@as(u64, 1), worker.requests_completed);
-    try std.testing.expectEqual(@as(u64, 1), worker.requests_aborted_at_stop);
+    try std.testing.expectEqual(@as(u64, 1), worker.requests_drained_completed);
+    try std.testing.expectEqual(@as(u64, 0), worker.requests_aborted_at_stop);
     try std.testing.expectEqual(@as(u64, 1), worker.latency.count);
     const agg = AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, 1, 1, 1, false);
     try std.testing.expect(agg.valid);
     try std.testing.expectEqual(@as(u64, 0), agg.requests_inflight);
+    worker.recordFailureAt(5, 21);
+    worker.requests_sent += 1;
+    const failed_drain = AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, 1, 1, 1, false);
+    try std.testing.expectEqual(@as(u64, 1), failed_drain.requests_drained_failed);
+    try std.testing.expectEqualStrings("request_or_transport_errors", failed_drain.validity_reason);
+    worker.recordCompletionAt(500, 5, 22);
+    worker.requests_sent += 1;
+    const non_2xx_drain = AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, 1, 1, 1, false);
+    try std.testing.expectEqual(@as(u64, 1), non_2xx_drain.requests_drained_non_2xx);
+    try std.testing.expectEqual(@as(u64, 2), non_2xx_drain.requests_drained_completed);
+    worker.requests_drained_failed = 0;
+    worker.requests_sent -= 1;
+    try std.testing.expectEqualStrings("non_2xx_response", AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, 1, 1, 1, false).validity_reason);
+    worker.requests_aborted_at_stop += 1;
+    worker.requests_sent += 1;
+    try std.testing.expectEqualStrings("drain_incomplete", AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, 1, 1, 1, true).validity_reason);
 }
 
 test "metrics: tolerate-errors relaxes gating but keeps conservation" {

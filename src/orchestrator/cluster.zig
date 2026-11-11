@@ -79,10 +79,14 @@ pub const NodeResult = struct {
     success: bool,
     qps: f64 = 0.0,
     mb_s: f64 = 0.0,
+    drain_duration_s: f64 = 0.0,
     requests_sent: u64 = 0,
     requests_completed: u64 = 0,
     requests_failed: u64 = 0,
     requests_aborted_at_stop: u64 = 0,
+    requests_drained_completed: u64 = 0,
+    requests_drained_failed: u64 = 0,
+    requests_drained_non_2xx: u64 = 0,
     bytes_sent: u64 = 0,
     bytes_received: u64 = 0,
     // 远端直方图原始分布：桶必须参与合并，否则聚合分位只能落到 max_ns 兜底
@@ -92,11 +96,11 @@ pub const NodeResult = struct {
     latency_max_ns: u64 = 0,
     latency_buckets: ?[]const u8 = null,
     /// 远端自报的 valid；聚合阶段与本地守恒检查取 AND
-    remote_valid: bool = true,
+    remote_valid: bool = false,
     /// 远端进程客户端资源采样。CPU 百分比为进程占用，100 表示占满一核。
     client_samples: u64 = 0,
     client_cpu_pct_peak: f64 = 0.0,
-    client_saturation: []const u8 = "none",
+    client_saturation: []const u8 = "unknown",
     status_2xx: u64 = 0,
     status_3xx: u64 = 0,
     status_4xx: u64 = 0,
@@ -800,6 +804,10 @@ const WorkerCtx = struct {
             if (mb == .float) self.result.mb_s = mb.float;
             if (mb == .integer) self.result.mb_s = @as(f64, @floatFromInt(mb.integer));
         }
+        if (root.object.get("drain_duration_s")) |v| {
+            if (v == .float and std.math.isFinite(v.float) and v.float >= 0) self.result.drain_duration_s = v.float;
+            if (v == .integer and v.integer >= 0) self.result.drain_duration_s = @floatFromInt(v.integer);
+        }
         if (root.object.get("requests_sent")) |v| {
             if (v == .integer) self.result.requests_sent = @intCast(v.integer);
         }
@@ -832,6 +840,15 @@ const WorkerCtx = struct {
         }
         if (root.object.get("requests_aborted_at_stop")) |v| {
             if (v == .integer) self.result.requests_aborted_at_stop = @intCast(v.integer);
+        }
+        if (root.object.get("requests_drained_completed")) |v| {
+            if (v == .integer and v.integer >= 0) self.result.requests_drained_completed = @intCast(v.integer);
+        }
+        if (root.object.get("requests_drained_failed")) |v| {
+            if (v == .integer and v.integer >= 0) self.result.requests_drained_failed = @intCast(v.integer);
+        }
+        if (root.object.get("requests_drained_non_2xx")) |v| {
+            if (v == .integer and v.integer >= 0) self.result.requests_drained_non_2xx = @intCast(v.integer);
         }
         if (root.object.get("bytes_sent")) |v| {
             if (v == .integer) self.result.bytes_sent = @intCast(v.integer);
@@ -1046,29 +1063,54 @@ const WorkerCtx = struct {
     }
 };
 
-/// Copy remote client telemetry and preserve the remote validity bit. Missing fields
-/// remain zero for compatibility with older zlbench agents; a reported invalid sample
-/// always remains invalid at the node level.
+/// Missing or malformed remote validity and telemetry cannot establish a valid sample.
 fn applyRemoteClientMetrics(result: *NodeResult, root: std.json.Value) void {
+    result.remote_valid = false;
+    result.client_saturation = "unknown";
     if (root != .object) return;
+    for ([_][]const u8{ "requests_drained_completed", "requests_drained_failed", "requests_drained_non_2xx" }) |field| {
+        const value = root.object.get(field) orelse return;
+        if (value != .integer or value.integer < 0) return;
+    }
+    const drain_duration = root.object.get("drain_duration_s") orelse return;
+    if (drain_duration == .float) {
+        if (!std.math.isFinite(drain_duration.float) or drain_duration.float < 0) return;
+    } else if (drain_duration != .integer or drain_duration.integer < 0) return;
+    var has_samples = false;
+    var has_cpu = false;
+    var has_saturation = false;
     if (root.object.get("client_samples")) |v| {
-        if (v == .integer and v.integer >= 0) result.client_samples = @intCast(v.integer);
+        if (v == .integer and v.integer > 0) {
+            result.client_samples = @intCast(v.integer);
+            has_samples = true;
+        }
     }
     if (root.object.get("client_cpu_pct_peak")) |v| {
-        if (v == .float) result.client_cpu_pct_peak = v.float;
-        if (v == .integer and v.integer >= 0) result.client_cpu_pct_peak = @floatFromInt(v.integer);
+        if (v == .float and std.math.isFinite(v.float) and v.float >= 0) {
+            result.client_cpu_pct_peak = v.float;
+            has_cpu = true;
+        }
+        if (v == .integer and v.integer >= 0) {
+            result.client_cpu_pct_peak = @floatFromInt(v.integer);
+            has_cpu = true;
+        }
     }
     if (root.object.get("client_saturation")) |v| {
         if (v == .string) {
-            if (std.mem.eql(u8, v.string, "critical")) {
+            if (std.mem.eql(u8, v.string, "none")) {
+                result.client_saturation = "none";
+                has_saturation = true;
+            } else if (std.mem.eql(u8, v.string, "critical")) {
                 result.client_saturation = "critical";
+                has_saturation = true;
             } else if (std.mem.eql(u8, v.string, "warning")) {
                 result.client_saturation = "warning";
+                has_saturation = true;
             }
         }
     }
     if (root.object.get("valid")) |v| {
-        if (v == .bool and !v.bool) result.remote_valid = false;
+        if (v == .bool) result.remote_valid = v.bool and has_samples and has_cpu and has_saturation;
     }
 }
 
@@ -1186,9 +1228,13 @@ pub fn runDistributed(
         addRemoteClientMetrics(&agg, r);
 
         agg.requests_sent += r.requests_sent;
+        agg.drain_duration_s = @max(agg.drain_duration_s, r.drain_duration_s);
         agg.requests_completed += r.requests_completed;
         agg.requests_failed += r.requests_failed;
         agg.requests_aborted_at_stop += r.requests_aborted_at_stop;
+        agg.requests_drained_completed += r.requests_drained_completed;
+        agg.requests_drained_failed += r.requests_drained_failed;
+        agg.requests_drained_non_2xx += r.requests_drained_non_2xx;
         agg.status_2xx += r.status_2xx;
         agg.status_3xx += r.status_3xx;
         agg.status_4xx += r.status_4xx;
@@ -1288,6 +1334,9 @@ pub fn runDistributed(
                     .requests_completed = r.requests_completed,
                     .requests_failed = r.requests_failed,
                     .requests_aborted_at_stop = r.requests_aborted_at_stop,
+                    .requests_drained_completed = r.requests_drained_completed,
+                    .requests_drained_failed = r.requests_drained_failed,
+                    .requests_drained_non_2xx = r.requests_drained_non_2xx,
                     .status_2xx = r.status_2xx,
                     .errors_connect = r.errors_connect,
                     .errors_timeout = r.errors_timeout,
@@ -1330,7 +1379,7 @@ test "cluster: parseRemoteBuildSha accepts new-binary json and rejects everythin
 test "cluster: remote client diagnostics are copied and remote invalidity remains fail-closed" {
     const a = std.testing.allocator;
     var parsed = try std.json.parseFromSlice(std.json.Value, a,
-        "{\"valid\":false,\"client_samples\":12,\"client_cpu_pct_peak\":399.2,\"client_saturation\":\"critical\"}", .{});
+        "{\"valid\":false,\"client_samples\":12,\"client_cpu_pct_peak\":399.2,\"client_saturation\":\"critical\",\"drain_duration_s\":0,\"requests_drained_completed\":0,\"requests_drained_failed\":0,\"requests_drained_non_2xx\":0}", .{});
     defer parsed.deinit();
 
     var result = NodeResult{
@@ -1354,7 +1403,42 @@ test "cluster: remote client diagnostics are copied and remote invalidity remain
     applyRemoteClientMetrics(&legacy_result, legacy.value);
     try std.testing.expectEqual(@as(u64, 0), legacy_result.client_samples);
     try std.testing.expectEqual(@as(f64, 0), legacy_result.client_cpu_pct_peak);
+    try std.testing.expect(!legacy_result.remote_valid);
+    try std.testing.expectEqualStrings("unknown", legacy_result.client_saturation);
+
+    var complete = try std.json.parseFromSlice(std.json.Value, a,
+        "{\"valid\":true,\"client_samples\":2,\"client_cpu_pct_peak\":4,\"client_saturation\":\"none\",\"drain_duration_s\":0,\"requests_drained_completed\":0,\"requests_drained_failed\":0,\"requests_drained_non_2xx\":0}", .{});
+    defer complete.deinit();
+    applyRemoteClientMetrics(&legacy_result, complete.value);
     try std.testing.expect(legacy_result.remote_valid);
+    try std.testing.expectEqualStrings("none", legacy_result.client_saturation);
+}
+
+test "cluster: remote drain terminals propagate and missing fields fail closed" {
+    const a = std.testing.allocator;
+    var ctx = WorkerCtx{
+        .allocator = a,
+        .zl_cfg = undefined,
+        .base_cli_cfg = undefined,
+        .endpoint = .{ .ssh_host = "127.0.0.1", .bind_ip = "127.0.0.1" },
+        .assigned_conns = 1,
+        .start_at_ns = 0,
+        .result = .{ .endpoint = .{ .ssh_host = "127.0.0.1", .bind_ip = "127.0.0.1" }, .conns = 1, .success = false },
+    };
+    var report_json = try std.json.parseFromSlice(std.json.Value, a,
+        "{\"valid\":true,\"client_samples\":1,\"client_cpu_pct_peak\":2,\"client_saturation\":\"none\",\"drain_duration_s\":0.25,\"requests_sent\":2,\"requests_drained_completed\":1,\"requests_drained_failed\":1,\"requests_drained_non_2xx\":1}", .{});
+    defer report_json.deinit();
+    ctx.applyReport(report_json.value);
+    try std.testing.expect(ctx.result.remote_valid);
+    try std.testing.expectEqual(@as(u64, 1), ctx.result.requests_drained_completed);
+    try std.testing.expectEqual(@as(u64, 1), ctx.result.requests_drained_failed);
+    try std.testing.expectEqual(@as(u64, 1), ctx.result.requests_drained_non_2xx);
+    try std.testing.expectEqual(@as(f64, 0.25), ctx.result.drain_duration_s);
+    var old_json = try std.json.parseFromSlice(std.json.Value, a,
+        "{\"valid\":true,\"client_samples\":1,\"client_cpu_pct_peak\":2,\"client_saturation\":\"none\"}", .{});
+    defer old_json.deinit();
+    ctx.applyReport(old_json.value);
+    try std.testing.expect(!ctx.result.remote_valid);
 }
 
 test "cluster: distributed client diagnostics sum samples and keep the worst process peak" {
