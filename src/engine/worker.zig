@@ -264,8 +264,10 @@ pub const Worker = struct {
             }
             const rate_limited = self.metrics.rate_limit_per_worker > 0;
             const any_awaiting = self.metrics.awaiting_rate_count > 0;
+            const is_draining = self.metrics.measurement_end_ns != 0 and time.nanoTimestamp() >= self.metrics.measurement_end_ns;
             const timeout: c_int = blk: {
                 if (rate_limited and any_awaiting) break :blk 1;
+                if (is_draining and self.measuredInflight() > 0) break :blk 1;
                 if (self.http3_conns) |conns| {
                     // QUIC 定时器驱动：epoll 超时取最近到期时间，避免空闲 1ms 空转
                     var min_expiry_ns: u64 = std.math.maxInt(u64);
@@ -348,7 +350,7 @@ pub const Worker = struct {
                         if (needs_fill) {
                             conn.fillStreams(&self.metrics);
                         }
-                        if (needs_fill or timer_expired or conn.pending_count > 0) {
+                        if (needs_fill or timer_expired or conn.pending_count > 0 or (is_draining and conn.active_stream_count > 0)) {
                             conn.driveSend(self.epoll_fd, &self.metrics) catch { swallowed.note(.worker_drive); };
                         }
                     } else if (conn.state == .handshaking) {

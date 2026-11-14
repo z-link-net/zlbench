@@ -715,7 +715,11 @@ pub const Http3Conn = struct {
             .handshaking, .active => {
                 const expecting = self.state == .handshaking or
                     (self.state == .active and self.active_stream_count > 0);
-                if (expecting and conn_fsm.isIdleTimeout(self, now, timeout_ns)) {
+                const effective_timeout = if (m.measurement_end_ns != 0 and now >= m.measurement_end_ns)
+                    @min(timeout_ns, 2_000_000_000)
+                else
+                    timeout_ns;
+                if (expecting and conn_fsm.isIdleTimeout(self, now, effective_timeout)) {
                     m.recordTimeoutErrorAt(time.nanoTimestamp());
                     self.scheduleReconnect(epoll_fd);
                 }
