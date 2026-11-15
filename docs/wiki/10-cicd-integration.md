@@ -8,8 +8,8 @@ zlbench 单二进制内嵌 HTTP 服务（`zlbench ui`）既是实时大屏，也
 ## 1. Web 控制台（`zlbench ui`）
 
 ```bash
-./zlbench ui --port 8091                                  # 默认只监听 127.0.0.1
-ZLBENCH_API_TOKEN=<token> ./zlbench ui --port 8091 --host 0.0.0.0   # 跨机（必须带令牌）
+./zig-out/bin/zlbench ui --port 8091                                  # 默认只监听 127.0.0.1
+ZLBENCH_API_TOKEN=<token> ./zig-out/bin/zlbench ui --port 8091 --host 0.0.0.0   # 跨机（必须带令牌）
 ```
 
 - 嵌入式**暗黑玻璃拟态 SPA**，60FPS Canvas 实时波形，在线下发/终止压测、指标监控、日志追溯。

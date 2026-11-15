@@ -8,8 +8,8 @@
 ## 1. 服务启动
 
 ```bash
-./zlbench ui --port 8091                                    # 默认 127.0.0.1
-ZLBENCH_API_TOKEN=<token> ./zlbench ui --port 8091 --host 0.0.0.0  # 跨机（需令牌）
+./zig-out/bin/zlbench ui --port 8091                                    # 默认 127.0.0.1
+ZLBENCH_API_TOKEN=<token> ./zig-out/bin/zlbench ui --port 8091 --host 0.0.0.0  # 跨机（需令牌）
 ```
 
 - 默认只监听回环 `127.0.0.1`；非回环绑定无令牌时**拒绝启动**（退出码 2）。

@@ -172,7 +172,7 @@ main.zig
 5. **测试入口**：`zig build test` 编译 `src/main.zig` 为 test artifact 并运行内联
    `test` 块（单元 + 集成混编）。
 
-构建产物：`zig-out/bin/zlbench`，仓库根另有软链接 `zlbench -> zig-out/bin/zlbench`
+构建产物：`zig-out/bin/zlbench`
 作为快捷入口。
 
 ---

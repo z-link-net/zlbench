@@ -17,7 +17,7 @@ zlbench/
 ├── build.zig.zon                      # Zig 依赖声明 (zlcore, zlquic)
 ├── zlbench.toml                       # 统一声明式压测配置
 ├── zlbench.toml.example               # 配置模板
-├── zlbench -> zig-out/bin/zlbench     # 原生二进制快捷入口 (单文件自包含可执行)
+├── zig-out/bin/zlbench               # zig build 生成的可执行文件
 │
 ├── src/                               # 纯 Zig 原生平台代码库 (零外部脚本/零 Python)
 │   ├── main.zig                       # 命令行主入口
@@ -144,10 +144,10 @@ zig build test --summary all
 
 ```bash
 # 1. 基础极速压测
-./zlbench http://192.168.2.148:8080/
+./zig-out/bin/zlbench http://192.168.2.148:8080/
 
 # 2. 分布式 6-IP 协同发压 (6000 并发)
-./zlbench run -D -c 6000 http://192.168.2.148:8080/
+./zig-out/bin/zlbench run -D -c 6000 http://192.168.2.148:8080/
 #    加 --json 时，除聚合字段外还输出 "nodes" 数组：每个 endpoint 一行
 #    {host, bind_ip, conns, success, qps, p99_ms, requests_sent/completed/failed,
 #     status_2xx, errors_connect/timeout/read_write, error_msg}，
@@ -155,30 +155,30 @@ zig build test --summary all
 
 # 3. 自动化并发阶梯扫描与 SLA 门禁 (5k, 10k, 20k)
 #    每档默认 repeat=3，输出 mean ± 95%CI，相邻档 CI 重叠时判定为噪声平台（不谎报拐点）
-./zlbench ladder -D -g 5000,10000,20000 http://192.168.2.148:8080/
+./zig-out/bin/zlbench ladder -D -g 5000,10000,20000 http://192.168.2.148:8080/
 
 # 3b. 单机压测并导出区间时序（每秒 QPS/P50/P99/RSS/fd/CPU），供画图或对账
-./zlbench run -c 512 -d 60s --timeseries run.csv http://192.168.2.148:8080/
+./zig-out/bin/zlbench run -c 512 -d 60s --timeseries run.csv http://192.168.2.148:8080/
 
 # 4. 动态自适应容量拐点发现与安全熔断
-./zlbench adaptive -D --max-conns 50000 http://192.168.2.148:8080/
+./zig-out/bin/zlbench adaptive -D --max-conns 50000 http://192.168.2.148:8080/
 
 # 5. C10k~C100k+ 连接容量与保活分级验证
-./zlbench capacity -D -c 10000 http://192.168.2.148:8080/
+./zig-out/bin/zlbench capacity -D -c 10000 http://192.168.2.148:8080/
 
 # 6. 集群状态探测与一键部署
-./zlbench cluster status
-./zlbench cluster deploy
+./zig-out/bin/zlbench cluster status
+./zig-out/bin/zlbench cluster deploy
 
 # 7. 全节点硬件与内核环境体检
-./zlbench doctor -D
+./zig-out/bin/zlbench doctor -D
 
 # 8. 启动 WebUI 实时控制台与 CI/CD API (默认端口 8091)
 #    默认只监听回环 127.0.0.1 —— 无令牌时不可能把压测执行器暴露到网络。
 #    跨机/CI 访问：先 export ZLBENCH_API_TOKEN=<token>，再显式 --host <内网IP>。
-./zlbench ui --port 8091
+./zig-out/bin/zlbench ui --port 8091
 #    跨机（必须带令牌，否则直接拒绝启动）：
-#    ZLBENCH_API_TOKEN=<token> ./zlbench ui --port 8091 --host 0.0.0.0
+#    ZLBENCH_API_TOKEN=<token> ./zig-out/bin/zlbench ui --port 8091 --host 0.0.0.0
 ```
 
 ---
@@ -335,7 +335,7 @@ sudo bash scripts/install_zlbench_units.sh --component agent --no-start   # 发�
 ## 报表与监控生态直出
 
 压测完成后可一键生成多模态报表：
-- **独立 HTML 报表**：`./zlbench report result.json --html report.html`
-- **Prometheus 指标**：`./zlbench report result.json --prom metrics.prom`
-- **CI/CD PR 摘要**：`./zlbench report result.json --md summary.md`
-- **Grafana 大屏**：`./zlbench report --grafana-dashboard > dashboard.json`
+- **独立 HTML 报表**：`./zig-out/bin/zlbench report result.json --html report.html`
+- **Prometheus 指标**：`./zig-out/bin/zlbench report result.json --prom metrics.prom`
+- **CI/CD PR 摘要**：`./zig-out/bin/zlbench report result.json --md summary.md`
+- **Grafana 大屏**：`./zig-out/bin/zlbench report --grafana-dashboard > dashboard.json`

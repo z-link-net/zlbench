@@ -11,3 +11,6 @@ zig-*
 # 运行产物：任务历史事件流（默认落在 cwd，绝不入仓）
 zlbench_jobs.jsonl
 *.jobs.jsonl
+
+# 本地可执行文件（构建产物在 zig-out/bin）
+/zlbench

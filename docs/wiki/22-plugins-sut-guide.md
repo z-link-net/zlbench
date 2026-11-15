@@ -66,16 +66,16 @@ http {
 
 ```bash
 # HTTP/1.1
-./zlbench run -c 1000 -d 10s http://127.0.0.1:8080/
+./zig-out/bin/zlbench run -c 1000 -d 10s http://127.0.0.1:8080/
 
 # HTTP/2 (需配置 TLS)
-./zlbench run --h2 -c 500 -s 20 -d 10s https://127.0.0.1:8443/
+./zig-out/bin/zlbench run --h2 -c 500 -s 20 -d 10s https://127.0.0.1:8443/
 
 # Pipeline 压测
-./zlbench run -c 200 -P 8 -d 10s http://127.0.0.1:8080/
+./zig-out/bin/zlbench run -c 200 -P 8 -d 10s http://127.0.0.1:8080/
 
 # 阶梯扫描 + SLA 门禁
-./zlbench ladder -g 1000,5000,10000,20000 http://127.0.0.1:8080/
+./zig-out/bin/zlbench ladder -g 1000,5000,10000,20000 http://127.0.0.1:8080/
 ```
 
 ### 2.4 回归脚本
@@ -143,13 +143,13 @@ static_resources:
 
 ```bash
 # HTTP/2 多路复用
-./zlbench run --h2 -c 500 -s 50 -d 30s http://127.0.0.1:8080/
+./zig-out/bin/zlbench run --h2 -c 500 -s 50 -d 30s http://127.0.0.1:8080/
 
 # 自适应拐点探测
-./zlbench adaptive --max-conns 20000 http://127.0.0.1:8080/
+./zig-out/bin/zlbench adaptive --max-conns 20000 http://127.0.0.1:8080/
 
 # 自带 TLS（需配置证书）
-./zlbench run --h2 -c 500 -d 10s https://127.0.0.1:8443/ --verify-tls
+./zig-out/bin/zlbench run --h2 -c 500 -d 10s https://127.0.0.1:8443/ --verify-tls
 ```
 
 ---
@@ -162,7 +162,7 @@ static_resources:
 
 ```bash
 # 1. 启动 zlbench UI（CI 机器）
-ZLBENCH_API_TOKEN=<token> ./zlbench ui --port 8091 --host 0.0.0.0
+ZLBENCH_API_TOKEN=<token> ./zig-out/bin/zlbench ui --port 8091 --host 0.0.0.0
 
 # 2. 在 CI 流水线中调用
 curl -X POST http://<zlbench-host>:8091/api/v1/benchmark \
@@ -251,7 +251,7 @@ zlstack 是基于 AF_XDP / DPDK 的内核旁路网络栈。zlbench 压测 zlstac
 
 ```bash
 # zlbench 侧诊断
-./zlbench doctor -i ens16f1
+./zig-out/bin/zlbench doctor -i ens16f1
 
 # zlstack 侧诊断
 # 参考 plugins/zlstack/README.md 的 RSS 分布、XSK UMEM 水位、UDS 控制面诊断
@@ -261,13 +261,13 @@ zlstack 是基于 AF_XDP / DPDK 的内核旁路网络栈。zlbench 压测 zlstac
 
 ```bash
 # 标准压测
-./zlbench run -c 1000 -d 30s http://192.168.2.31:8080/
+./zig-out/bin/zlbench run -c 1000 -d 30s http://192.168.2.31:8080/
 
 # 高并发容量验证
-./zlbench capacity -c 50000 http://192.168.2.31:8080/
+./zig-out/bin/zlbench capacity -c 50000 http://192.168.2.31:8080/
 
 # 分布式
-./zlbench run -D -c 10000 http://192.168.2.31:8080/
+./zig-out/bin/zlbench run -D -c 10000 http://192.168.2.31:8080/
 ```
 
 ---
@@ -277,9 +277,9 @@ zlstack 是基于 AF_XDP / DPDK 的内核旁路网络栈。zlbench 压测 zlstac
 | 检查项 | 命令 | 期望 |
 |:---|:---|:---|
 | 发压机 fd 上限 | `ulimit -n` | ≥65536（C10k+ 需 1048576） |
-| 发压机 CPU | `./zlbench doctor` | 无 FAIL |
+| 发压机 CPU | `./zig-out/bin/zlbench doctor` | 无 FAIL |
 | 目标可达 | `curl http://<target>/` | 200 OK |
-| zlbench 版本一致（分布式） | `./zlbench version --json` | git_sha 一致 |
+| zlbench 版本一致（分布式） | `./zig-out/bin/zlbench version --json` | git_sha 一致 |
 | Agent 健康（Agent 模式） | `curl http://<agent>:9091/agent/v1/health` | status=healthy |
 | TLS 证书（https） | `--verify-tls` | 证书链有效 |
 | 目标白名单 | `ZLBENCH_TARGET_ALLOWLIST` | 包含目标 |

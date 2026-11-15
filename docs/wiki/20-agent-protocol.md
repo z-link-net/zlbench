@@ -14,10 +14,10 @@ Agent 是常驻发压机的轻量 Daemon（`src/agent/agent.zig`），默认监�
 ### 启动
 
 ```bash
-./zlbench agent                       # 默认 127.0.0.1:9091
-./zlbench agent --port 9092           # 自定义端口
-./zlbench agent --host 0.0.0.0        # 跨机（需 ZLBENCH_API_TOKEN，否则拒启）
-./zlbench agent --max-tasks 4         # 支持同时 4 个并发任务
+./zig-out/bin/zlbench agent                       # 默认 127.0.0.1:9091
+./zig-out/bin/zlbench agent --port 9092           # 自定义端口
+./zig-out/bin/zlbench agent --host 0.0.0.0        # 跨机（需 ZLBENCH_API_TOKEN，否则拒启）
+./zig-out/bin/zlbench agent --max-tasks 4         # 支持同时 4 个并发任务
 ```
 
 ---
@@ -208,14 +208,14 @@ AgentDaemon = struct {
 
 ```bash
 # Agent A：1 个任务（默认）
-./zlbench agent
+./zig-out/bin/zlbench agent
 
 # Agent B：4 个并发任务
-./zlbench agent --max-tasks 4
+./zig-out/bin/zlbench agent --max-tasks 4
 
 # 环境变量方式
 export ZLBENCH_AGENT_MAX_TASKS=4
-./zlbench agent
+./zig-out/bin/zlbench agent
 ```
 
 上限 16 的理由：再往上瓶颈已在 CPU/网卡队列而非槽位；16 足够覆盖一机多 IP 多队列发压。
@@ -296,7 +296,7 @@ Agent 与 UI 共用同一套安全护栏（`src/security/guard.zig`）：
 ### 8.1 cluster.zig（SSH 模式）
 
 ```bash
-./zlbench run -D -c 6000 http://192.168.2.148:8080/
+./zig-out/bin/zlbench run -D -c 6000 http://192.168.2.148:8080/
 ```
 
 - `cluster.zig` 通过 SSH 向各节点派生 `zlbench` 子进程
@@ -312,7 +312,7 @@ hosts = ["192.168.2.31", "192.168.2.32"]
 ```
 
 ```bash
-./zlbench run -D -c 6000 http://192.168.2.148:8080/
+./zig-out/bin/zlbench run -D -c 6000 http://192.168.2.148:8080/
 ```
 
 - `agent_cluster.zig` 通过 HTTP RPC 向常驻 Agent 派发

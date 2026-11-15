@@ -170,7 +170,7 @@ stop_on_fail = true
 ```
 
 ```bash
-./zlbench ladder -C zlbench.toml            # 用配置跑阶梯 + SLA 门禁
+./zig-out/bin/zlbench ladder -C zlbench.toml            # 用配置跑阶梯 + SLA 门禁
 ```
 
 ---

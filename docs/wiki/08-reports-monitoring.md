@@ -109,14 +109,14 @@ CI 管道友好格式。正确性要点：`target_url` / `host` / `cpu_model` �
 
 ```bash
 # 压测时直接落多种报表
-./zlbench run -c 1000 -d 30s \
+./zig-out/bin/zlbench run -c 1000 -d 30s \
   --html report.html --prom metrics.prom --md summary.md \
   --csv result.csv --junit result.xml \
   --timeseries run.csv \
   http://127.0.0.1:8080/
 
 # 事后从 result.json 再生成
-./zlbench report result.json --html report.html
-./zlbench report result.json --prom metrics.prom
-./zlbench report --grafana-dashboard > dashboard.json
+./zig-out/bin/zlbench report result.json --html report.html
+./zig-out/bin/zlbench report result.json --prom metrics.prom
+./zig-out/bin/zlbench report --grafana-dashboard > dashboard.json
 ```

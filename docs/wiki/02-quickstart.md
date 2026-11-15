@@ -64,10 +64,10 @@ zig build -Doptimize=ReleaseFast
 zig build -Doptimize=ReleaseFast -Dversion=0.5.0 -Dgit-sha=<sha>
 ```
 
-产物在 `zig-out/bin/zlbench`，仓库根的软链接 `./zlbench` 直接指向它：
+产物在 `zig-out/bin/zlbench`，运行该构建产物：
 
 ```bash
-./zlbench version            # 或 zlbench --version / -V
+./zig-out/bin/zlbench version            # 或 zlbench --version / -V
 ```
 
 ---
@@ -97,19 +97,19 @@ CI 门禁脚本（`scripts/`，纯测试用途，不参与运行时）另见 [�
 
 ```bash
 # 基础极速压测（默认 GET、并发 100、时长 10s）
-./zlbench http://192.168.2.148:8080/
+./zig-out/bin/zlbench http://192.168.2.148:8080/
 
 # 指定并发与时长，输出分位延迟表 + JSON
-./zlbench run -c 512 -d 30s --latency --json http://127.0.0.1:8080/
+./zig-out/bin/zlbench run -c 512 -d 30s --latency --json http://127.0.0.1:8080/
 
 # 导出区间时序（每秒 QPS/P50/P99/RSS/fd/CPU），供画图或对账
-./zlbench run -c 512 -d 60s --timeseries run.csv http://127.0.0.1:8080/
+./zig-out/bin/zlbench run -c 512 -d 60s --timeseries run.csv http://127.0.0.1:8080/
 
 # 选协议：HTTP/2，每连接 20 并发流
-./zlbench run --h2 -c 100 -s 20 http://127.0.0.1:8080/
+./zig-out/bin/zlbench run --h2 -c 100 -s 20 http://127.0.0.1:8080/
 
 # POST 带 body 与自定义头
-./zlbench run -X POST --data '{"k":"v"}' -H 'Content-Type: application/json' \
+./zig-out/bin/zlbench run -X POST --data '{"k":"v"}' -H 'Content-Type: application/json' \
   http://127.0.0.1:8080/api
 ```
 
@@ -119,19 +119,19 @@ CI 门禁脚本（`scripts/`，纯测试用途，不参与运行时）另见 [�
 
 ```bash
 # 自动化并发阶梯扫描 + SLA 门禁（每档默认 repeat=3，输出 mean ± 95%CI）
-./zlbench ladder -g 5000,10000,20000 http://192.168.2.148:8080/
+./zig-out/bin/zlbench ladder -g 5000,10000,20000 http://192.168.2.148:8080/
 
 # 长期稳定性浸泡
-./zlbench soak -c 10000 -d 1h --interval 60s http://192.168.2.148:8080/
+./zig-out/bin/zlbench soak -c 10000 -d 1h --interval 60s http://192.168.2.148:8080/
 
 # 自适应容量拐点发现与安全熔断
-./zlbench adaptive --max-concurrency 50000 http://192.168.2.148:8080/
+./zig-out/bin/zlbench adaptive --max-concurrency 50000 http://192.168.2.148:8080/
 
 # C10k~C100k+ 连接容量分级验证
-./zlbench capacity -c 10000 http://192.168.2.148:8080/
+./zig-out/bin/zlbench capacity -c 10000 http://192.168.2.148:8080/
 
 # 全节点硬件与内核环境体检
-./zlbench doctor
+./zig-out/bin/zlbench doctor
 ```
 
 各场景详解见 [场景编排](05-scenarios.md)。
@@ -142,11 +142,11 @@ CI 门禁脚本（`scripts/`，纯测试用途，不参与运行时）另见 [�
 
 ```bash
 # 生成交互式配置模板
-./zlbench init -o zlbench.toml
+./zig-out/bin/zlbench init -o zlbench.toml
 
 # 用 TOML 配置跑（target/cluster/ladder/soak/sla/baseline 全声明式）
-./zlbench run -C zlbench.toml
-./zlbench ladder -C zlbench.toml
+./zig-out/bin/zlbench run -C zlbench.toml
+./zig-out/bin/zlbench ladder -C zlbench.toml
 ```
 
 配置字段详解见 [CLI 参考](03-cli-reference.md) §配置 与仓库根 `zlbench.toml.example`。
@@ -157,10 +157,10 @@ CI 门禁脚本（`scripts/`，纯测试用途，不参与运行时）另见 [�
 
 ```bash
 # 默认只监听回环 127.0.0.1（安全：无令牌时不可能把发压机暴露到网络）
-./zlbench ui --port 8091
+./zig-out/bin/zlbench ui --port 8091
 
 # 跨机/CI 访问：必须先设令牌，否则绑定非回环地址会直接拒绝启动（退出码 2）
-ZLBENCH_API_TOKEN=<token> ./zlbench ui --port 8091 --host 0.0.0.0
+ZLBENCH_API_TOKEN=<token> ./zig-out/bin/zlbench ui --port 8091 --host 0.0.0.0
 ```
 
 浏览器打开 `http://<host>:8091/` 即可看到实时大屏。REST API 与门禁集成见
@@ -173,10 +173,10 @@ ZLBENCH_API_TOKEN=<token> ./zlbench ui --port 8091 --host 0.0.0.0
 压测完成后可一键生成多模态报表：
 
 ```bash
-./zlbench report result.json --html report.html
-./zlbench report result.json --prom metrics.prom
-./zlbench report result.json --md summary.md
-./zlbench report --grafana-dashboard > dashboard.json
+./zig-out/bin/zlbench report result.json --html report.html
+./zig-out/bin/zlbench report result.json --prom metrics.prom
+./zig-out/bin/zlbench report result.json --md summary.md
+./zig-out/bin/zlbench report --grafana-dashboard > dashboard.json
 ```
 
 详见 [报表与监控生态](08-reports-monitoring.md)。

@@ -13,10 +13,10 @@
 ## 1. 用法
 
 ```bash
-./zlbench doctor              # 本机体检
-./zlbench doctor -D           # 全集群节点体检（配 [cluster]）
-./zlbench doctor -i ens16f1   # 指定要诊断的网卡（iface）
-./zlbench doctor --json       # 机器可读（category/name/value/status/recommendation）
+./zig-out/bin/zlbench doctor              # 本机体检
+./zig-out/bin/zlbench doctor -D           # 全集群节点体检（配 [cluster]）
+./zig-out/bin/zlbench doctor -i ens16f1   # 指定要诊断的网卡（iface）
+./zig-out/bin/zlbench doctor --json       # 机器可读（category/name/value/status/recommendation）
 ```
 
 ---
@@ -81,7 +81,7 @@ sysctl -w vm.nr_hugepages=1024
 mount -t bpf bpf /sys/fs/bpf
 
 # NUMA 亲和：把发压进程绑到网卡所在 NUMA 节点
-numactl --cpunodebind=<nic_numa> --membind=<nic_numa> ./zlbench run ...
+numactl --cpunodebind=<nic_numa> --membind=<nic_numa> ./zig-out/bin/zlbench run ...
 ```
 
 ---
