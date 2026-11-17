@@ -235,7 +235,7 @@ pub fn build(b: *std.Build) void {
     const run_unit_tests = b.addRunArtifact(unit_tests);
     const test_step = b.step("test", "Run zlbench unit tests");
 
-    const style_check = b.addSystemCommand(&.{ "python3", "scripts/check_style.py", "--project", "zlbench" });
+    const style_check = b.addSystemCommand(&.{ "python3", "zlstack-abi/tools/workspace/check_style.py", "--workspace-root", ".", "--project", "zlbench" });
     style_check.setCwd(b.path(".."));
     test_step.dependOn(&style_check.step);
     test_step.dependOn(&run_unit_tests.step);
