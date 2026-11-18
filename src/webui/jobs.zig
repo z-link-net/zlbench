@@ -312,11 +312,17 @@ pub fn prepareConfigForUrl(allocator: std.mem.Allocator, url: []const u8, concur
     cfg.target_ip = cfg.url.host;
     cfg.is_ipv6 = cfg.url.is_ipv6;
 
-    if (cli.resolveHostDual(allocator, cfg.url.host, false)) |res| {
+    if (cli.address_mod.parseIpLiteralOnly(allocator, cfg.url.host) catch null) |res| {
         cfg.target_ip = res.ip;
         cfg.target_ip_owned = res.ip;
         if (res.family == .ipv6) cfg.is_ipv6 = true;
-    } else |_| {}
+    } else if (cfg.dns_resolver == .posix) {
+        if (cli.resolveHostDual(allocator, cfg.url.host, false)) |res| {
+            cfg.target_ip = res.ip;
+            cfg.target_ip_owned = res.ip;
+            if (res.family == .ipv6) cfg.is_ipv6 = true;
+        } else |_| {}
+    }
 
     if (cfg.proto == .auto) {
         if (std.mem.eql(u8, cfg.url.scheme, "ws") or std.mem.eql(u8, cfg.url.scheme, "wss")) {

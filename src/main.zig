@@ -37,6 +37,19 @@ fn resolveTargetDual(allocator: std.mem.Allocator, config: *cli.Config) !void {
     if (config.url.host.len == 0) return;
     // 若在 parseArgs 阶段已成功解析目标 IP，直接复用，避免每次重复发起 DNS 网络查询
     if (config.target_ip_owned != null) return;
+
+    if (config.dns_resolver == .zlstack) {
+        const res = cli.resolveHostZlstack(allocator, config.url.host) catch |err| {
+            std.debug.print("Error: cannot resolve target host '{s}' via zlstack DNS: {any}\n", .{ config.url.host, err });
+            std.process.exit(1);
+        };
+        if (config.target_ip_owned) |old| allocator.free(old);
+        config.target_ip = res.ip;
+        config.target_ip_owned = res.ip;
+        config.is_ipv6 = res.family == .ipv6;
+        return;
+    }
+
     const res = cli.resolveHostDual(allocator, config.url.host, config.prefer_ipv6) catch |err| {
         if (err == error.DnsResolutionFailed) {
             std.debug.print("Error: cannot resolve target host '{s}'\n", .{config.url.host});

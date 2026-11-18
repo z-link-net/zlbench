@@ -24,6 +24,15 @@ pub fn resolveHostDual(allocator: std.mem.Allocator, host: []const u8, prefer_ip
     return address_mod.resolveHostDualStack(allocator, host, prefer_ipv6);
 }
 
+pub fn resolveHostZlstack(allocator: std.mem.Allocator, host: []const u8) !address_mod.ResolvedHost {
+    return address_mod.resolveHostZlstack(allocator, host);
+}
+
+pub const DnsResolver = enum {
+    posix,
+    zlstack,
+};
+
 pub const Protocol = enum {
     h1,
     h2,
@@ -176,6 +185,7 @@ pub const Config = struct {
     target_ip_owned: ?[]const u8 = null,
     is_ipv6: bool = false,
     prefer_ipv6: bool = false,
+    dns_resolver: DnsResolver = .posix,
     connections: usize = 100,
     streams: usize = 1,
     threads: usize = 4,
@@ -571,6 +581,18 @@ pub const Config = struct {
                 config.prefer_ipv6 = true;
             } else if (std.mem.eql(u8, arg, "-4") or std.mem.eql(u8, arg, "--ipv4")) {
                 config.prefer_ipv6 = false;
+            } else if (std.mem.eql(u8, arg, "--zlstack-dns")) {
+                config.dns_resolver = .zlstack;
+            } else if (std.mem.eql(u8, arg, "--dns-resolver")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                if (std.mem.eql(u8, args[i], "zlstack")) {
+                    config.dns_resolver = .zlstack;
+                } else if (std.mem.eql(u8, args[i], "posix")) {
+                    config.dns_resolver = .posix;
+                } else {
+                    return error.InvalidArgument;
+                }
             } else if (std.mem.eql(u8, arg, "--html")) {
                 i += 1;
                 if (i >= args.len) return error.MissingArgumentValue;
@@ -693,11 +715,17 @@ pub const Config = struct {
         config.target_ip = config.url.host;
         config.is_ipv6 = config.url.is_ipv6;
 
-        if (resolveHostDual(allocator, config.url.host, config.prefer_ipv6)) |res| {
+        if (address_mod.parseIpLiteralOnly(allocator, config.url.host) catch null) |res| {
             config.target_ip = res.ip;
             config.target_ip_owned = res.ip;
             if (res.family == .ipv6) config.is_ipv6 = true;
-        } else |_| {}
+        } else if (config.dns_resolver == .posix) {
+            if (resolveHostDual(allocator, config.url.host, config.prefer_ipv6)) |res| {
+                config.target_ip = res.ip;
+                config.target_ip_owned = res.ip;
+                if (res.family == .ipv6) config.is_ipv6 = true;
+            } else |_| {}
+        }
 
         // 如果未指定协议，按 URL 推断：https 默认 HTTP/2，ws/grpc 自动识别
         if (config.proto == .auto) {

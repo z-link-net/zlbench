@@ -1,4 +1,5 @@
 const std = @import("std");
+const time = @import("../stats/time.zig");
 
 pub const c = @cImport({
     @cInclude("arpa/inet.h");
@@ -158,6 +159,76 @@ pub fn resolveHostDualStack(allocator: std.mem.Allocator, raw_host: []const u8, 
     }
 }
 
+/// 仅当 raw_host 为 IP 字面量（如 "127.0.0.1"、"[::1]"、"::1"）时解析，不发起任何 DNS 查询。
+pub fn parseIpLiteralOnly(allocator: std.mem.Allocator, raw_host: []const u8) !?ResolvedHost {
+    var host = raw_host;
+    if (std.mem.startsWith(u8, host, "[") and std.mem.endsWith(u8, host, "]")) {
+        host = host[1 .. host.len - 1];
+    }
+    const host_z = try std.fmt.allocPrintSentinel(allocator, "{s}", .{host}, 0);
+    defer allocator.free(host_z);
+
+    var lit4: c.in_addr = undefined;
+    if (c.inet_pton(c.AF_INET, host_z.ptr, &lit4) == 1) {
+        return .{ .ip = try allocator.dupe(u8, host), .family = .ipv4 };
+    }
+
+    var lit6: c.in6_addr = undefined;
+    if (c.inet_pton(c.AF_INET6, host_z.ptr, &lit6) == 1) {
+        return .{ .ip = try allocator.dupe(u8, host), .family = .ipv6 };
+    }
+
+    return null;
+}
+
+const ZstackDnsResolveStartFn = *const fn (name: ?[*]const u8, name_len: usize, timeout_ms: u32, out_query: ?*?*anyopaque) callconv(.c) i32;
+const ZstackDnsResolvePollFn = *const fn (query: ?*anyopaque, addresses: ?[*][4]u8, capacity: usize, out_count: ?*usize, out_status: ?*u32) callconv(.c) i32;
+const ZstackDnsResolveCloseFn = *const fn (query: ?*anyopaque) callconv(.c) i32;
+const ZstackEngineCreateFn = *const fn (config: ?*anyopaque) callconv(.c) i32;
+const ZstackPollOneFn = *const fn (timeout_ms: i32) callconv(.c) i32;
+
+/// 使用 zlstack 用户态 SDK 解析域名，绝不调用 getaddrinfo。
+pub fn resolveHostZlstack(allocator: std.mem.Allocator, host: []const u8) !ResolvedHost {
+    if (try parseIpLiteralOnly(allocator, host)) |res| return res;
+
+    const sdk_env = std.c.getenv("ZLSTACK_SDK_LIB");
+    const sdk_path = if (sdk_env) |p| std.mem.span(p) else "libzlstack_sdk.so";
+    var lib = std.DynLib.open(sdk_path) catch return error.ZlstackSdkUnavailable;
+    defer lib.close();
+
+    const fn_start = lib.lookup(ZstackDnsResolveStartFn, "zstack_dns_resolve_start") orelse return error.ZlstackSymbolMissing;
+    const fn_poll = lib.lookup(ZstackDnsResolvePollFn, "zstack_dns_resolve_poll") orelse return error.ZlstackSymbolMissing;
+    const fn_close = lib.lookup(ZstackDnsResolveCloseFn, "zstack_dns_resolve_close") orelse return error.ZlstackSymbolMissing;
+    const fn_create = lib.lookup(ZstackEngineCreateFn, "zstack_engine_create") orelse return error.ZlstackSymbolMissing;
+    const fn_poll_one = lib.lookup(ZstackPollOneFn, "zstack_poll_one") orelse return error.ZlstackSymbolMissing;
+
+    _ = fn_create(null);
+
+    var query: ?*anyopaque = null;
+    const start_rc = fn_start(host.ptr, host.len, 5000, &query);
+    if (start_rc != 0 or query == null) return error.ZlstackDnsStartFailed;
+    defer _ = fn_close(query);
+
+    var addrs: [8][4]u8 = undefined;
+    var count: usize = 0;
+    var status: u32 = 0;
+    var i: usize = 0;
+    while (i < 500) : (i += 1) {
+        _ = fn_poll_one(0);
+        const poll_rc = fn_poll(query, &addrs, 8, &count, &status);
+        if (poll_rc != 0) return error.ZlstackDnsPollFailed;
+        if (status == 1) break;
+        if (status != 0) return error.ZlstackDnsResolutionFailed;
+        time.sleepNs(10_000_000);
+    }
+    if (status != 1 or count == 0) return error.ZlstackDnsTimeout;
+
+    const ip_buf = try std.fmt.allocPrint(allocator, "{d}.{d}.{d}.{d}", .{
+        addrs[0][0], addrs[0][1], addrs[0][2], addrs[0][3],
+    });
+    return .{ .ip = ip_buf, .family = .ipv4 };
+}
+
 test "address: parseIpLiteral dual stack and guards" {
     const v4 = parseIpLiteral("127.0.0.1", 8080).?;
     try std.testing.expectEqual(c.AF_INET, v4.family());
@@ -192,4 +263,21 @@ test "address: IPv4 and IPv6 literal resolution" {
     defer allocator.free(r3.ip);
     try std.testing.expectEqual(IpFamily.ipv6, r3.family);
     try std.testing.expectEqualStrings("2001:db8::1", r3.ip);
+}
+
+test "address: parseIpLiteralOnly identifies literals without DNS" {
+    const allocator = std.testing.allocator;
+
+    const r1 = (try parseIpLiteralOnly(allocator, "127.0.0.1")).?;
+    defer allocator.free(r1.ip);
+    try std.testing.expectEqual(IpFamily.ipv4, r1.family);
+    try std.testing.expectEqualStrings("127.0.0.1", r1.ip);
+
+    const r2 = (try parseIpLiteralOnly(allocator, "[::1]")).?;
+    defer allocator.free(r2.ip);
+    try std.testing.expectEqual(IpFamily.ipv6, r2.family);
+    try std.testing.expectEqualStrings("::1", r2.ip);
+
+    try std.testing.expectEqual(@as(?ResolvedHost, null), try parseIpLiteralOnly(allocator, "example.com"));
+    try std.testing.expectEqual(@as(?ResolvedHost, null), try parseIpLiteralOnly(allocator, "localhost"));
 }
