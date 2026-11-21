@@ -183,26 +183,21 @@ pub fn parseIpLiteralOnly(allocator: std.mem.Allocator, raw_host: []const u8) !?
 
 const ZstackDnsResolveStartFn = *const fn (name: ?[*]const u8, name_len: usize, timeout_ms: u32, out_query: ?*?*anyopaque) callconv(.c) i32;
 const ZstackDnsResolvePollFn = *const fn (query: ?*anyopaque, addresses: ?[*][4]u8, capacity: usize, out_count: ?*usize, out_status: ?*u32) callconv(.c) i32;
+const ZstackDnsResolveAaaaStartFn = *const fn (name: ?[*]const u8, name_len: usize, timeout_ms: u32, out_query: ?*?*anyopaque) callconv(.c) i32;
+const ZstackDnsResolveAaaaPollFn = *const fn (query: ?*anyopaque, addresses: ?[*][16]u8, capacity: usize, out_count: ?*usize, out_status: ?*u32) callconv(.c) i32;
 const ZstackDnsResolveCloseFn = *const fn (query: ?*anyopaque) callconv(.c) i32;
 const ZstackEngineCreateFn = *const fn (config: ?*anyopaque) callconv(.c) i32;
 const ZstackPollOneFn = *const fn (timeout_ms: i32) callconv(.c) i32;
 
-/// 使用 zlstack 用户态 SDK 解析域名，绝不调用 getaddrinfo。
-pub fn resolveHostZlstack(allocator: std.mem.Allocator, host: []const u8) !ResolvedHost {
-    if (try parseIpLiteralOnly(allocator, host)) |res| return res;
-
-    const sdk_env = std.c.getenv("ZLSTACK_SDK_LIB");
-    const sdk_path = if (sdk_env) |p| std.mem.span(p) else "libzlstack_sdk.so";
-    var lib = std.DynLib.open(sdk_path) catch return error.ZlstackSdkUnavailable;
-    defer lib.close();
-
+fn resolveAWithZlstack(
+    allocator: std.mem.Allocator,
+    lib: *std.DynLib,
+    fn_poll_one: ZstackPollOneFn,
+    fn_close: ZstackDnsResolveCloseFn,
+    host: []const u8,
+) !ResolvedHost {
     const fn_start = lib.lookup(ZstackDnsResolveStartFn, "zstack_dns_resolve_start") orelse return error.ZlstackSymbolMissing;
     const fn_poll = lib.lookup(ZstackDnsResolvePollFn, "zstack_dns_resolve_poll") orelse return error.ZlstackSymbolMissing;
-    const fn_close = lib.lookup(ZstackDnsResolveCloseFn, "zstack_dns_resolve_close") orelse return error.ZlstackSymbolMissing;
-    const fn_create = lib.lookup(ZstackEngineCreateFn, "zstack_engine_create") orelse return error.ZlstackSymbolMissing;
-    const fn_poll_one = lib.lookup(ZstackPollOneFn, "zstack_poll_one") orelse return error.ZlstackSymbolMissing;
-
-    _ = fn_create(null);
 
     var query: ?*anyopaque = null;
     const start_rc = fn_start(host.ptr, host.len, 5000, &query);
@@ -227,6 +222,76 @@ pub fn resolveHostZlstack(allocator: std.mem.Allocator, host: []const u8) !Resol
         addrs[0][0], addrs[0][1], addrs[0][2], addrs[0][3],
     });
     return .{ .ip = ip_buf, .family = .ipv4 };
+}
+
+fn resolveAaaaWithZlstack(
+    allocator: std.mem.Allocator,
+    lib: *std.DynLib,
+    fn_poll_one: ZstackPollOneFn,
+    fn_close: ZstackDnsResolveCloseFn,
+    host: []const u8,
+) !ResolvedHost {
+    const fn_start = lib.lookup(ZstackDnsResolveAaaaStartFn, "zstack_dns_resolve_aaaa_start") orelse return error.ZlstackSymbolMissing;
+    const fn_poll = lib.lookup(ZstackDnsResolveAaaaPollFn, "zstack_dns_resolve_aaaa_poll") orelse return error.ZlstackSymbolMissing;
+
+    var query: ?*anyopaque = null;
+    const start_rc = fn_start(host.ptr, host.len, 5000, &query);
+    if (start_rc != 0 or query == null) return error.ZlstackDnsStartFailed;
+    defer _ = fn_close(query);
+
+    var addrs: [8][16]u8 = undefined;
+    var count: usize = 0;
+    var status: u32 = 0;
+    var i: usize = 0;
+    while (i < 500) : (i += 1) {
+        _ = fn_poll_one(0);
+        const poll_rc = fn_poll(query, &addrs, 8, &count, &status);
+        if (poll_rc != 0) return error.ZlstackDnsPollFailed;
+        if (status == 1) break;
+        if (status != 0) return error.ZlstackDnsResolutionFailed;
+        time.sleepNs(10_000_000);
+    }
+    if (status != 1 or count == 0) return error.ZlstackDnsTimeout;
+
+    var out: [128]u8 = undefined;
+    const p = c.inet_ntop(c.AF_INET6, @ptrCast(&addrs[0]), &out, out.len);
+    if (p == null) return error.DnsResolutionFailed;
+    const s = std.mem.span(@as([*c]const u8, @ptrCast(p)));
+    return .{ .ip = try allocator.dupe(u8, s), .family = .ipv6 };
+}
+
+/// 使用 zlstack 用户态 SDK 解析域名，绝不调用 getaddrinfo。
+pub fn resolveHostZlstack(allocator: std.mem.Allocator, host: []const u8) !ResolvedHost {
+    return resolveHostZlstackDual(allocator, host, false);
+}
+
+pub fn resolveHostZlstackDual(allocator: std.mem.Allocator, host: []const u8, prefer_ipv6: bool) !ResolvedHost {
+    if (try parseIpLiteralOnly(allocator, host)) |res| return res;
+
+    const sdk_env = std.c.getenv("ZLSTACK_SDK_LIB");
+    const sdk_path = if (sdk_env) |p| std.mem.span(p) else "libzlstack_sdk.so";
+    var lib = std.DynLib.open(sdk_path) catch return error.ZlstackSdkUnavailable;
+    defer lib.close();
+
+    const fn_create = lib.lookup(ZstackEngineCreateFn, "zstack_engine_create") orelse return error.ZlstackSymbolMissing;
+    const fn_poll_one = lib.lookup(ZstackPollOneFn, "zstack_poll_one") orelse return error.ZlstackSymbolMissing;
+    const fn_close = lib.lookup(ZstackDnsResolveCloseFn, "zstack_dns_resolve_close") orelse return error.ZlstackSymbolMissing;
+
+    _ = fn_create(null);
+
+    if (prefer_ipv6) {
+        if (resolveAaaaWithZlstack(allocator, &lib, fn_poll_one, fn_close, host)) |res| {
+            return res;
+        } else |_| {
+            return resolveAWithZlstack(allocator, &lib, fn_poll_one, fn_close, host);
+        }
+    } else {
+        if (resolveAWithZlstack(allocator, &lib, fn_poll_one, fn_close, host)) |res| {
+            return res;
+        } else |_| {
+            return resolveAaaaWithZlstack(allocator, &lib, fn_poll_one, fn_close, host);
+        }
+    }
 }
 
 test "address: parseIpLiteral dual stack and guards" {

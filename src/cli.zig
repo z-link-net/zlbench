@@ -28,6 +28,10 @@ pub fn resolveHostZlstack(allocator: std.mem.Allocator, host: []const u8) !addre
     return address_mod.resolveHostZlstack(allocator, host);
 }
 
+pub fn resolveHostZlstackDual(allocator: std.mem.Allocator, host: []const u8, prefer_ipv6: bool) !address_mod.ResolvedHost {
+    return address_mod.resolveHostZlstackDual(allocator, host, prefer_ipv6);
+}
+
 pub const DnsResolver = enum {
     posix,
     zlstack,
@@ -577,7 +581,7 @@ pub const Config = struct {
                 config.proto = .ws;
             } else if (std.mem.eql(u8, arg, "--grpc")) {
                 config.proto = .grpc;
-            } else if (std.mem.eql(u8, arg, "-6") or std.mem.eql(u8, arg, "--ipv6")) {
+            } else if (std.mem.eql(u8, arg, "-6") or std.mem.eql(u8, arg, "--ipv6") or std.mem.eql(u8, arg, "--prefer-ipv6")) {
                 config.prefer_ipv6 = true;
             } else if (std.mem.eql(u8, arg, "-4") or std.mem.eql(u8, arg, "--ipv4")) {
                 config.prefer_ipv6 = false;

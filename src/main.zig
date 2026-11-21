@@ -39,7 +39,7 @@ fn resolveTargetDual(allocator: std.mem.Allocator, config: *cli.Config) !void {
     if (config.target_ip_owned != null) return;
 
     if (config.dns_resolver == .zlstack) {
-        const res = cli.resolveHostZlstack(allocator, config.url.host) catch |err| {
+        const res = cli.resolveHostZlstackDual(allocator, config.url.host, config.prefer_ipv6) catch |err| {
             std.debug.print("Error: cannot resolve target host '{s}' via zlstack DNS: {any}\n", .{ config.url.host, err });
             std.process.exit(1);
         };
