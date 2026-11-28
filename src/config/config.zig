@@ -18,6 +18,19 @@ pub const Generator = struct {
 pub const Endpoint = struct {
     ssh_host: []const u8,
     bind_ip: []const u8,
+    local: bool = false,
+
+    pub fn matchesSelection(self: Endpoint, selection: []const u8) bool {
+        const prefix = "endpoint:";
+        if (std.mem.startsWith(u8, selection, prefix)) {
+            if (self.local) return false;
+            const key = selection[prefix.len..];
+            if (!std.mem.startsWith(u8, key, self.ssh_host)) return false;
+            const suffix = key[self.ssh_host.len..];
+            return suffix.len > 0 and suffix[0] == '@' and std.mem.eql(u8, suffix[1..], self.bind_ip);
+        }
+        return std.mem.eql(u8, self.ssh_host, selection);
+    }
 };
 
 pub const ClusterConfig = struct {
@@ -74,24 +87,30 @@ pub const ClusterConfig = struct {
         return list.toOwnedSlice(allocator);
     }
 
-    /// 获取过滤后的端点列表：当 selected_nodes 非空时，只返回 ssh_host 在列表中的端点。
+    /// 按主机名或 endpoint:<ssh_host>@<bind_ip> 筛选端点。
     /// selected_nodes 为 null 或空时返回全部端点（等同于 getEndpoints）。
     pub fn getEndpointsFiltered(self: *const ClusterConfig, allocator: std.mem.Allocator, selected_nodes: ?[]const []const u8) ![]Endpoint {
         const all = try self.getEndpoints(allocator);
         if (selected_nodes == null or selected_nodes.?.len == 0) return all;
+        defer allocator.free(all);
         const filter = selected_nodes.?;
 
         var filtered: std.ArrayListUnmanaged(Endpoint) = .empty;
         errdefer filtered.deinit(allocator);
+        for (filter) |node_ip| {
+            if (std.mem.eql(u8, node_ip, "local")) {
+                try filtered.append(allocator, .{ .ssh_host = "local", .bind_ip = "127.0.0.1", .local = true });
+                break;
+            }
+        }
         for (all) |ep| {
             for (filter) |node_ip| {
-                if (std.mem.eql(u8, ep.ssh_host, node_ip)) {
+                if (ep.matchesSelection(node_ip)) {
                     try filtered.append(allocator, ep);
                     break;
                 }
             }
         }
-        allocator.free(all);
         return filtered.toOwnedSlice(allocator);
     }
 };
@@ -118,6 +137,7 @@ pub const SoakConfig = struct {
     /// 允许的最大 RSS 漂移百分比（相对首个采样窗口）。
     /// 0 = 只报告不门禁；>0 时超限判 FAIL，用于抓长稳内存泄漏。
     max_rss_growth_pct: f64 = 0.0,
+    endpoint_min_qps: f64 = 0.0,
 };
 
 pub const SlaConfig = struct {
@@ -284,6 +304,8 @@ pub const ZlbenchConfig = struct {
         if (doc.getFloat("soak", "cooldown_s")) |cd| cfg.soak.cooldown_s = cd;
         if (doc.getFloat("soak", "max_rss_growth_pct")) |g| cfg.soak.max_rss_growth_pct = g;
 
+        if (doc.getFloat("soak", "endpoint_min_qps")) |q| cfg.soak.endpoint_min_qps = q;
+
         // [sla]
         if (doc.getFloat("sla", "min_qps")) |q| cfg.sla.min_qps = q;
         if (doc.getFloat("sla", "max_p99_ms")) |p| cfg.sla.max_p99_ms = p;
@@ -376,6 +398,8 @@ pub const ZlbenchConfig = struct {
         \\cooldown_s = 10.0
         \\# 允许的最大 RSS 漂移百分比（0 = 只报告不门禁）
         \\max_rss_growth_pct = 0.0
+        \\# WebUI 长稳单端点最低 QPS（0 = 关闭）
+        \\endpoint_min_qps = 0.0
         \\
         \\[sla]
         \\# 门禁通过最低期望 QPS
@@ -427,4 +451,36 @@ test "config: config parse from string" {
     try std.testing.expectEqualStrings("192.168.2.32", endpoints[3].bind_ip);
     try std.testing.expectEqualStrings("192.168.2.36", endpoints[4].bind_ip);
     try std.testing.expectEqualStrings("192.168.2.37", endpoints[5].bind_ip);
+}
+
+test "config: local userspace generator is opt-in in filtered endpoints" {
+    const allocator = std.testing.allocator;
+    const cluster = ClusterConfig{ .hosts = &.{"192.0.2.10"} };
+    const defaults = try cluster.getEndpoints(allocator);
+    defer allocator.free(defaults);
+    try std.testing.expectEqual(@as(usize, 1), defaults.len);
+    try std.testing.expect(!defaults[0].local);
+
+    const selected = [_][]const u8{"local"};
+    const local = try cluster.getEndpointsFiltered(allocator, &selected);
+    defer allocator.free(local);
+    try std.testing.expectEqual(@as(usize, 1), local.len);
+    try std.testing.expect(local[0].local);
+    try std.testing.expectEqualStrings("local", local[0].ssh_host);
+}
+
+test "config: endpoint selection isolates one VIP and preserves host selection" {
+    const allocator = std.testing.allocator;
+    const cluster = ClusterConfig{ .generators = &.{
+        .{ .ip = "2001:db8::1", .vips = &.{"2001:db8::2"} },
+        .{ .ip = "2001:db8::3" },
+    } };
+    const exact = try cluster.getEndpointsFiltered(allocator, &.{"endpoint:2001:db8::1@2001:db8::2"});
+    defer allocator.free(exact);
+    try std.testing.expectEqual(@as(usize, 1), exact.len);
+    try std.testing.expectEqualStrings("2001:db8::2", exact[0].bind_ip);
+
+    const host = try cluster.getEndpointsFiltered(allocator, &.{ "2001:db8::1", "endpoint:2001:db8::1@2001:db8::2" });
+    defer allocator.free(host);
+    try std.testing.expectEqual(@as(usize, 2), host.len);
 }

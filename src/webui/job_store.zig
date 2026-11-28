@@ -13,10 +13,14 @@
 
 const std = @import("std");
 const time = @import("../stats/time.zig");
+const soak_report = @import("soak_report.zig");
 const c = @cImport({
     @cInclude("fcntl.h");
     @cInclude("unistd.h");
     @cInclude("stdlib.h");
+    @cInclude("stdio.h");
+    @cInclude("sys/stat.h");
+    @cInclude("errno.h");
 });
 
 pub const DEFAULT_PATH = "zlbench_jobs.jsonl";
@@ -31,6 +35,7 @@ pub const Status = enum {
     RUNNING,
     COMPLETED,
     FAILED,
+    CANCELLED,
 
     pub fn asString(self: Status) []const u8 {
         return switch (self) {
@@ -38,6 +43,7 @@ pub const Status = enum {
             .RUNNING => "RUNNING",
             .COMPLETED => "COMPLETED",
             .FAILED => "FAILED",
+            .CANCELLED => "CANCELLED",
         };
     }
 };
@@ -47,86 +53,36 @@ pub const Record = struct {
     project: []const u8 = "",
     target_url: []const u8 = "",
     scenario: []const u8 = "",
+    protocol: []const u8 = "",
     status: Status = .COMPLETED,
     sla_pass: bool = false,
+    sample_valid: ?bool = null,
+    validity_reason: []const u8 = "",
     concurrency: usize = 0,
     duration_s: f64 = 0,
     qps: f64 = 0,
     p50_ms: f64 = 0,
     p90_ms: f64 = 0,
     p99_ms: f64 = 0,
+    mb_s: f64 = 0,
+    error_rate_pct: f64 = 0,
+    endpoint_json: ?[]const u8 = null,
+    run_config_json: ?[]const u8 = null,
+    soak_json: ?[]const u8 = null,
+    soak_verdict: ?soak_report.Verdict = null,
+    overall_sla_pass: ?bool = null,
     errors: u64 = 0,
     total_requests: u64 = 0,
     elapsed_s: f64 = 0,
     created_at_s: i64 = 0,
 };
 
-const hex_digits = "0123456789abcdef";
-
-/// JSON 字符串转义。target_url / project 都是用户输入，含 `"` 或反斜杠时
-/// 必须能原样读回——不转义会让整行 JSON 报废，进而整份历史下次启动读不出来。
-fn escapeInto(dest: []u8, src: []const u8) ![]const u8 {
-    var n: usize = 0;
-    for (src) |ch| {
-        const rep: ?[]const u8 = switch (ch) {
-            '"' => "\\\"",
-            '\\' => "\\\\",
-            '\n' => "\\n",
-            '\r' => "\\r",
-            '\t' => "\\t",
-            else => null,
-        };
-        if (rep) |r| {
-            if (n + r.len > dest.len) return error.NoSpaceLeft;
-            @memcpy(dest[n .. n + r.len], r);
-            n += r.len;
-        } else if (ch < 0x20) {
-            if (n + 6 > dest.len) return error.NoSpaceLeft;
-            dest[n] = '\\';
-            dest[n + 1] = 'u';
-            dest[n + 2] = '0';
-            dest[n + 3] = '0';
-            dest[n + 4] = hex_digits[(ch >> 4) & 0xf];
-            dest[n + 5] = hex_digits[ch & 0xf];
-            n += 6;
-        } else {
-            if (n + 1 > dest.len) return error.NoSpaceLeft;
-            dest[n] = ch;
-            n += 1;
-        }
-    }
-    return dest[0..n];
-}
-
-/// 单行序列化（纯函数，便于单测）。缓冲不足一律报错，**不截断**：
-/// 半行 JSONL 会污染整份历史。
+/// 缓冲不足时拒绝部分记录，避免写入半行 JSON。
 pub fn formatLine(rec: Record, buf: []u8) ![]const u8 {
-    var b_id: [128]u8 = undefined;
-    var b_proj: [256]u8 = undefined;
-    var b_url: [1024]u8 = undefined;
-    var b_scn: [128]u8 = undefined;
-    const id = try escapeInto(&b_id, rec.job_id);
-    const proj = try escapeInto(&b_proj, rec.project);
-    const url = try escapeInto(&b_url, rec.target_url);
-    const scn = try escapeInto(&b_scn, rec.scenario);
-    return std.fmt.bufPrint(buf, "{{\"job_id\":\"{s}\",\"project\":\"{s}\",\"target_url\":\"{s}\",\"scenario\":\"{s}\",\"status\":\"{s}\",\"sla_pass\":{s},\"concurrency\":{d},\"duration_s\":{d:.3},\"qps\":{d:.2},\"p50_ms\":{d:.3},\"p90_ms\":{d:.3},\"p99_ms\":{d:.3},\"errors\":{d},\"total_requests\":{d},\"elapsed_s\":{d:.3},\"created_at_s\":{d}}}\n", .{
-        id,
-        proj,
-        url,
-        scn,
-        rec.status.asString(),
-        if (rec.sla_pass) "true" else "false",
-        rec.concurrency,
-        rec.duration_s,
-        rec.qps,
-        rec.p50_ms,
-        rec.p90_ms,
-        rec.p99_ms,
-        rec.errors,
-        rec.total_requests,
-        rec.elapsed_s,
-        rec.created_at_s,
-    });
+    var writer: std.Io.Writer = .fixed(buf);
+    std.json.Stringify.value(rec, .{}, &writer) catch return error.NoSpaceLeft;
+    writer.writeByte('\n') catch return error.NoSpaceLeft;
+    return writer.buffered();
 }
 
 /// 追加一行，返回追加后的文件字节数（失败 → null）。
@@ -142,29 +98,31 @@ pub fn appendLine(path: []const u8, line: []const u8) ?u64 {
         std.debug.print("WARN: job store: 打开 {s} 失败，历史未落盘\n", .{path});
         return null;
     }
-    var written: usize = 0;
-    while (written < line.len) {
-        const n = c.write(fd, line.ptr + written, line.len - written);
-        if (n <= 0) {
-            std.debug.print("WARN: job store: 写 {s} 失败（{d}/{d} 字节）\n", .{ path, written, line.len });
-            break;
-        }
-        written += @intCast(n);
+    defer _ = c.close(fd);
+    if (!writeAll(fd, line) or c.fsync(fd) != 0) {
+        std.debug.print("WARN: job store: 写入或同步 {s} 失败\n", .{path});
+        return null;
     }
     // O_APPEND 下 lseek(0,SEEK_END) 就是写完之后的文件大小，省掉一次 stat
     const sz = c.lseek(fd, 0, c.SEEK_END);
-    _ = c.close(fd);
     if (sz < 0) return null;
     return @intCast(sz);
 }
 
 /// 记录落盘 + 越界压缩。
 pub fn append(path: []const u8, rec: Record) void {
-    var buf: [4096]u8 = undefined;
-    const line = formatLine(rec, &buf) catch {
-        std.debug.print("WARN: job store: 记录序列化失败（字段过长），任务 {s} 未落盘\n", .{rec.job_id});
+    const allocator = std.heap.page_allocator;
+    var writer: std.Io.Writer.Allocating = .init(allocator);
+    defer writer.deinit();
+    std.json.Stringify.value(rec, .{}, &writer.writer) catch {
+        std.debug.print("WARN: job store: 任务 {s} 序列化失败\n", .{rec.job_id});
         return;
     };
+    writer.writer.writeByte('\n') catch {
+        std.debug.print("WARN: job store: 任务 {s} 未落盘\n", .{rec.job_id});
+        return;
+    };
+    const line = writer.written();
     if (appendLine(path, line)) |sz| {
         if (sz > ROTATE_BYTES) compactToTail(path, KEEP_LINES);
     }
@@ -184,7 +142,14 @@ pub fn compactToTail(path: []const u8, keep: usize) void {
         if (std.mem.trim(u8, ln, " \t\r").len == 0) continue;
         lines.append(alloc, ln) catch return;
     }
-    const start = if (lines.items.len > keep) lines.items.len - keep else 0;
+    var start = lines.items.len;
+    var bytes: usize = 0;
+    while (start > 0 and lines.items.len - start < keep) {
+        const len = lines.items[start - 1].len + 1;
+        if (bytes > 0 and bytes + len > ROTATE_BYTES / 2) break;
+        start -= 1;
+        bytes += len;
+    }
 
     var out: std.ArrayListUnmanaged(u8) = .empty;
     defer out.deinit(alloc);
@@ -193,17 +158,39 @@ pub fn compactToTail(path: []const u8, keep: usize) void {
         out.append(alloc, '\n') catch return;
     }
 
-    const p_z = std.fmt.allocPrintSentinel(alloc, "{s}", .{path}, 0) catch return;
-    defer alloc.free(p_z);
-    const fd = c.open(p_z.ptr, c.O_WRONLY | c.O_CREAT | c.O_TRUNC, @as(c_uint, 0o644));
+    replaceFile(alloc, path, out.items, writeAll);
+}
+
+fn replaceFile(allocator: std.mem.Allocator, path: []const u8, content: []const u8, comptime write: fn (c_int, []const u8) bool) void {
+    const dest = allocator.dupeZ(u8, path) catch return;
+    defer allocator.free(dest);
+    const parent = allocator.dupeZ(u8, std.fs.path.dirname(path) orelse ".") catch return;
+    defer allocator.free(parent);
+    const dir = c.open(parent.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_CLOEXEC);
+    if (dir < 0) return;
+    defer _ = c.close(dir);
+    const temporary = std.fmt.allocPrintSentinel(allocator, "{s}.rotate.XXXXXX", .{path}, 0) catch return;
+    defer allocator.free(temporary);
+    const fd = c.mkstemp(temporary.ptr);
     if (fd < 0) return;
-    defer _ = c.close(fd);
+    defer _ = c.unlink(temporary.ptr);
+    var info: c.struct_stat = undefined;
+    const prepared = c.stat(dest.ptr, &info) == 0 and c.fchmod(fd, info.st_mode & 0o777) == 0 and
+        write(fd, content) and c.fsync(fd) == 0;
+    const closed = c.close(fd);
+    if (!prepared or closed != 0 or c.rename(temporary.ptr, dest.ptr) != 0) return;
+    if (c.fsync(dir) != 0) std.debug.print("WARN: job store: 无法同步历史目录 {s}\n", .{parent});
+}
+
+fn writeAll(fd: c_int, content: []const u8) bool {
     var written: usize = 0;
-    while (written < out.items.len) {
-        const n = c.write(fd, out.items.ptr + written, out.items.len - written);
-        if (n <= 0) break;
+    while (written < content.len) {
+        const n = c.write(fd, content.ptr + written, content.len - written);
+        if (n < 0 and std.c._errno().* == c.EINTR) continue;
+        if (n <= 0) return false;
         written += @intCast(n);
     }
+    return true;
 }
 
 fn readFile(allocator: std.mem.Allocator, path: []const u8, out: *std.ArrayListUnmanaged(u8)) !void {
@@ -224,14 +211,34 @@ fn readFile(allocator: std.mem.Allocator, path: []const u8, out: *std.ArrayListU
 /// 释放记录的字符串所有权并复位。挤出新记录前必须先调它，
 /// 否则读一份很长的历史就是按行泄漏（ui 常驻进程会一直挂着）。
 pub fn freeRecord(allocator: std.mem.Allocator, rec: *Record) void {
-    if (rec.job_id.len > 0) allocator.free(@constCast(rec.job_id));
-    if (rec.project.len > 0) allocator.free(@constCast(rec.project));
-    if (rec.target_url.len > 0) allocator.free(@constCast(rec.target_url));
-    if (rec.scenario.len > 0) allocator.free(@constCast(rec.scenario));
+    inline for (.{ "job_id", "project", "target_url", "scenario", "protocol", "validity_reason" }) |field| {
+        const str = @field(rec, field);
+        if (str.len > 0) allocator.free(str);
+    }
+    inline for (.{ "endpoint_json", "run_config_json", "soak_json" }) |field| {
+        if (@field(rec, field)) |detail| allocator.free(detail);
+    }
     rec.* = .{};
 }
 
-/// 读尾部最多 max 条记录，按旧→新返回。坏行跳过（一行损坏不该让整份历史不可用）。
+fn copyRecord(allocator: std.mem.Allocator, source: Record) !Record {
+    const strings = .{ "job_id", "project", "target_url", "scenario", "protocol", "validity_reason" };
+    var rec = source;
+    inline for (strings) |field| @field(rec, field) = "";
+    const details = .{ "endpoint_json", "run_config_json", "soak_json" };
+    inline for (details) |field| @field(rec, field) = null;
+    errdefer freeRecord(allocator, &rec);
+    inline for (strings) |field| {
+        const value = @field(source, field);
+        if (value.len > 0) @field(rec, field) = try allocator.dupe(u8, value);
+    }
+    inline for (details) |field| {
+        if (@field(source, field)) |detail| @field(rec, field) = try allocator.dupe(u8, detail);
+    }
+    return rec;
+}
+
+/// 读尾部最多 max 个任务，每个任务保留最后一条有效记录。
 pub fn loadTail(allocator: std.mem.Allocator, path: []const u8, max: usize) ![]Record {
     var out: std.ArrayListUnmanaged(Record) = .empty;
     if (max == 0) return out.toOwnedSlice(allocator);
@@ -243,6 +250,9 @@ pub fn loadTail(allocator: std.mem.Allocator, path: []const u8, max: usize) ![]R
     const cap = @min(max, MAX_RESTORE);
     var ring: [MAX_RESTORE]Record = std.mem.zeroes([MAX_RESTORE]Record);
     var ring_n: usize = 0;
+    errdefer for (ring[0..@min(ring_n, cap)]) |*record| freeRecord(allocator, record);
+    try out.ensureTotalCapacity(allocator, cap);
+    errdefer out.deinit(allocator);
     var it = std.mem.splitScalar(u8, text.items, '\n');
     while (it.next()) |ln| {
         const trimmed = std.mem.trim(u8, ln, " \t\r");
@@ -250,17 +260,19 @@ pub fn loadTail(allocator: std.mem.Allocator, path: []const u8, max: usize) ![]R
         const parsed = std.json.parseFromSlice(Record, allocator, trimmed, .{ .ignore_unknown_fields = true }) catch continue;
         defer parsed.deinit();
         if (parsed.value.job_id.len == 0) continue;
-        var rec = parsed.value;
-        // parsed.deinit() 会释放这些字符串，因此必须各自 dupe 出来
-        rec.job_id = allocator.dupe(u8, parsed.value.job_id) catch continue;
-        rec.project = allocator.dupe(u8, parsed.value.project) catch continue;
-        rec.target_url = allocator.dupe(u8, parsed.value.target_url) catch continue;
-        rec.scenario = allocator.dupe(u8, parsed.value.scenario) catch continue;
+        const rec = try copyRecord(allocator, parsed.value);
 
-        const idx = ring_n % cap;
-        if (ring_n >= cap) freeRecord(allocator, &ring[idx]); // 被挤出去的旧记录要先释放
-        ring[idx] = rec;
-        ring_n += 1;
+        for (ring[0..@min(ring_n, cap)]) |*previous| {
+            if (!std.mem.eql(u8, previous.job_id, rec.job_id)) continue;
+            freeRecord(allocator, previous);
+            previous.* = rec;
+            break;
+        } else {
+            const idx = ring_n % cap;
+            if (ring_n >= cap) freeRecord(allocator, &ring[idx]);
+            ring[idx] = rec;
+            ring_n += 1;
+        }
     }
 
     const n = @min(ring_n, cap);
@@ -268,7 +280,7 @@ pub fn loadTail(allocator: std.mem.Allocator, path: []const u8, max: usize) ![]R
     while (i < n) : (i += 1) {
         // 环里最后写入的不一定是最新：按写入序号还原旧→新顺序
         const src = (ring_n - n + i) % cap;
-        try out.append(allocator, ring[src]);
+        out.appendAssumeCapacity(ring[src]);
     }
     return out.toOwnedSlice(allocator);
 }
@@ -331,12 +343,14 @@ test "job_store: formatLine refuses instead of emitting a half line" {
     try std.testing.expectError(error.NoSpaceLeft, formatLine(.{ .job_id = "job-100000", .target_url = "http://example.com/very/long/path" }, &buf));
 }
 
-test "job_store: escapeInto handles control bytes and overflow" {
-    var d: [32]u8 = undefined;
-    const got = try escapeInto(&d, "a\tb\x01c");
-    try std.testing.expectEqualStrings("a\\tb\\u0001c", got);
-    var tiny: [4]u8 = undefined;
-    try std.testing.expectError(error.NoSpaceLeft, escapeInto(&tiny, "a\"b\"c"));
+test "job_store: formatLine preserves control bytes in endpoint data" {
+    const allocator = std.testing.allocator;
+    const detail = "a\tb\x01c";
+    var buf: [4096]u8 = undefined;
+    const line = try formatLine(.{ .endpoint_json = detail }, &buf);
+    const parsed = try std.json.parseFromSlice(Record, allocator, line, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings(detail, parsed.value.endpoint_json.?);
 }
 
 fn tmpStorePath(buf: []u8, tag: []const u8) []const u8 {
@@ -424,6 +438,25 @@ test "job_store: compactToTail keeps the newest lines only" {
     try std.testing.expectEqualStrings("job-3009", recs[3].job_id);
 }
 
+test "job_store: a partial rotation write leaves the original history readable" {
+    const allocator = std.testing.allocator;
+    const Fault = struct {
+        fn writePartial(fd: c_int, data: []const u8) bool {
+            _ = writeAll(fd, data[0..1]);
+            return false;
+        }
+    };
+    var pb: [128]u8 = undefined;
+    const path = tmpStorePath(&pb, "partial-rotate");
+    defer unlinkPath(path);
+    append(path, .{ .job_id = "job-4010" });
+    replaceFile(allocator, path, "{\"job_id\":\"job-4011\"}\n", Fault.writePartial);
+    const records = try loadTail(allocator, path, MAX_RESTORE);
+    defer freeRecords(allocator, records);
+    try std.testing.expectEqual(@as(usize, 1), records.len);
+    try std.testing.expectEqualStrings("job-4010", records[0].job_id);
+}
+
 test "job_store: seqOf and resolveStorePath stay honest on junk input" {
     try std.testing.expectEqual(@as(?u64, 1001), seqOf("job-1001"));
     try std.testing.expectEqual(@as(?u64, null), seqOf("job-abc"));
@@ -439,4 +472,24 @@ test "job_store: seqOf and resolveStorePath stay honest on junk input" {
     // 装不下的路径宁可用默认，也不能写坏半截路径
     var tiny: [4]u8 = undefined;
     try std.testing.expectEqualStrings(DEFAULT_PATH, resolveStorePath("/way/too/long/for/the/buffer.jsonl", &tiny));
+}
+
+test "job_store: restore cap counts jobs rather than lifecycle records" {
+    const allocator = std.testing.allocator;
+    var pb: [128]u8 = undefined;
+    const path = tmpStorePath(&pb, "distinct");
+    defer unlinkPath(path);
+
+    for (0..40) |i| {
+        var id_buf: [24]u8 = undefined;
+        const id = try std.fmt.bufPrint(&id_buf, "job-{d}", .{1001 + i});
+        append(path, .{ .job_id = id, .status = .RUNNING });
+        append(path, .{ .job_id = id, .status = .COMPLETED, .qps = @floatFromInt(i) });
+    }
+    const recovered = try loadTail(allocator, path, MAX_RESTORE);
+    defer freeRecords(allocator, recovered);
+    try std.testing.expectEqual(MAX_RESTORE, recovered.len);
+    try std.testing.expectEqualStrings("job-1009", recovered[0].job_id);
+    try std.testing.expectEqualStrings("job-1040", recovered[MAX_RESTORE - 1].job_id);
+    for (recovered) |record| try std.testing.expectEqual(Status.COMPLETED, record.status);
 }

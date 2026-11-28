@@ -47,8 +47,13 @@ pub const ProgressSample = struct {
     elapsed_s: f64,
     /// 本窗口实际长度（秒），用于把增量折算成 QPS
     interval_s: f64,
+    window_start_ns: u64 = 0,
+    window_end_ns: u64 = 0,
     delta_requests: u64,
     delta_errors: u64,
+    outcomes: metrics.RequestOutcomes = .{},
+    /// Valid only for the duration of on_sample.
+    latency_histogram: ?*const metrics.LatencyHistogram = null,
     delta_bytes: u64,
     total_requests: u64,
     total_errors: u64,
@@ -68,11 +73,21 @@ pub const ProgressSample = struct {
 
 /// 区间采样回调。soak 用它把「每个区间重跑一次引擎」改成
 /// 「一次连续长跑 + 区间取样」，连接与 worker 全程常驻。
+pub const Phase = enum { scheduled, warming_up, measuring, draining, stopping };
+
 pub const SampleHook = struct {
     ctx: *anyopaque,
     interval_s: f64,
     on_sample: *const fn (ctx: *anyopaque, sample: ProgressSample) void,
+    include_histogram: bool = false,
+    on_phase: ?*const fn (ctx: *anyopaque, phase: Phase) void = null,
 };
+
+fn reportPhase(hook: ?SampleHook, phase: Phase) void {
+    if (hook) |h| {
+        if (h.on_phase) |callback| callback(h.ctx, phase);
+    }
+}
 
 /// 区间采样汇：一次 tick 同时完成三件事
 ///   1) 写时序文件（CSV/JSONL）
@@ -83,15 +98,29 @@ pub const SampleHook = struct {
 pub const SampleRecorder = struct {
     allocator: std.mem.Allocator,
     sink: ?*timeseries.Sink = null,
+    telemetry: ?*timeseries.Sink = null,
     monitor: ?*saturation.Monitor = null,
     /// 是否保留内存副本（HTML 折线需要；数万行也仅几 MB）
     keep: bool = true,
+    include_histogram: bool = false,
     rows: std.ArrayListUnmanaged(timeseries.Row) = .empty,
     /// 内存不足被丢弃的时序行数（旁路采样，绝不影响压测本身）
     dropped_rows: usize = 0,
 
     pub fn hook(self: *SampleRecorder, interval_s: f64) SampleHook {
-        return .{ .ctx = @ptrCast(self), .interval_s = interval_s, .on_sample = onSample };
+        return .{
+            .ctx = @ptrCast(self),
+            .interval_s = interval_s,
+            .on_sample = onSample,
+            .include_histogram = self.include_histogram,
+            .on_phase = if (self.include_histogram) onPhase else null,
+        };
+    }
+
+    fn onPhase(ctx: *anyopaque, phase: Phase) void {
+        const self: *SampleRecorder = @ptrCast(@alignCast(ctx));
+        if (self.sink) |sink| sink.emitPhase(@tagName(phase));
+        if (self.telemetry) |sink| sink.emitPhase(@tagName(phase));
     }
 
     pub fn deinit(self: *SampleRecorder) void {
@@ -105,12 +134,15 @@ pub const SampleRecorder = struct {
         const row = timeseries.Row{
             .t_s = s.elapsed_s,
             .interval_s = s.interval_s,
+            .window_start_ns = s.window_start_ns,
+            .window_end_ns = s.window_end_ns,
             .qps = if (s.interval_s > 0)
                 @as(f64, @floatFromInt(s.delta_requests)) / s.interval_s
             else
                 0,
             .requests = s.delta_requests,
             .errors = s.delta_errors,
+            .outcomes = s.outcomes,
             .bytes = s.delta_bytes,
             .p50_ns = s.p50_ns,
             .p99_ns = s.p99_ns,
@@ -118,7 +150,12 @@ pub const SampleRecorder = struct {
             .fds = s.fds,
             .cpu_pct = s.cpu_pct,
         };
-        if (self.sink) |sink| sink.emit(row);
+        if (self.sink) |sink| {
+            if (s.latency_histogram) |hist| sink.emitHistogram(row, hist) else sink.emit(row);
+        }
+        if (self.telemetry) |sink| {
+            if (s.latency_histogram) |hist| sink.emitHistogram(row, hist) else sink.emit(row);
+        }
         if (self.monitor) |m| m.observe(.{
             .interval_s = s.interval_s,
             .delta_requests = s.delta_requests,
@@ -143,26 +180,44 @@ fn intervalPercentiles(
     prev: *metrics.LatencyHistogram,
     have_prev: *bool,
 ) [2]u64 {
-    if (snapshots.len == 0) return .{ 0, 0 };
+    const interval = intervalHistogram(snapshots, prev, have_prev, false) orelse return .{ 0, 0 };
+    return .{ interval.percentile(50.0), interval.percentile(99.0) };
+}
+
+fn intervalHistogram(
+    snapshots: []metrics.HistogramSnapshot,
+    prev: *metrics.LatencyHistogram,
+    have_prev: *bool,
+    require_all: bool,
+) ?metrics.LatencyHistogram {
+    if (snapshots.len == 0) return null;
     var total = metrics.LatencyHistogram{};
     var got = false;
     for (snapshots) |*snap| {
         var one = metrics.LatencyHistogram{};
-        if (!snap.read(&one)) continue;
+        if (!snap.read(&one)) {
+            if (require_all) return null;
+            continue;
+        }
         total.merge(&one);
         got = true;
     }
-    if (!got) return .{ 0, 0 };
+    if (!got) return null;
     // 第一个区间没有上一个快照：用空直方图当基线，差值就是"从测量起点到现在"的分布
     // ——这正好是第一个区间的真实分位，不能因为缺基线就把整段区间丢掉。
+    const monotonic = !have_prev.* or !require_all or blk: {
+        for (total.buckets, prev.buckets) |current, previous| {
+            if (current < previous) break :blk false;
+        }
+        break :blk true;
+    };
     const interval = if (have_prev.*)
         metrics.LatencyHistogram.intervalFrom(&total, prev)
     else
         total;
     prev.* = total;
     have_prev.* = true;
-    if (interval.count == 0) return .{ 0, 0 };
-    return .{ interval.percentile(50.0), interval.percentile(99.0) };
+    return if (monotonic) interval else null;
 }
 
 test "runner: intervalPercentiles treats the first sample as a full interval" {
@@ -198,7 +253,75 @@ pub fn runEngine(allocator: std.mem.Allocator, config_in: cli.Config, quiet: boo
     return runEngineWithHook(allocator, config_in, quiet, null);
 }
 
+fn stopRequested(config: cli.Config) bool {
+    return signals.requested() or
+        (if (config.cancel_requested) |flag| flag.load(.acquire) else false);
+}
+
+fn markCancelled(agg: *metrics.AggregatedMetrics) void {
+    agg.aborted = true;
+    agg.valid = false;
+    agg.validity_reason = "cancelled";
+}
+
+fn cancelledResult(config: cli.Config) metrics.AggregatedMetrics {
+    var agg = metrics.AggregatedMetrics{
+        .concurrency = config.connections,
+        .streams_per_conn = config.streams,
+    };
+    markCancelled(&agg);
+    return agg;
+}
+
+test "runner: cancelled task returns before entering its start barrier" {
+    const cancelled = std.atomic.Value(bool).init(true);
+    const agg = try runEngine(std.testing.allocator, .{
+        .cancel_requested = &cancelled,
+        .start_at_ns = time.wallNs() + 180_000_000_000,
+    }, true);
+    try std.testing.expect(agg.aborted);
+    try std.testing.expect(!agg.valid);
+    try std.testing.expectEqualStrings("cancelled", agg.validity_reason);
+    try std.testing.expectEqual(@as(u64, 0), agg.requests_sent);
+}
+
+test "runner: start barrier rejects timestamps beyond its wait budget" {
+    try std.testing.expectError(error.StartBarrierTooFar, runEngine(std.testing.allocator, .{
+        .start_at_ns = time.wallNs() + 180_000_000_000,
+    }, true));
+}
+
+fn testRunnerWorkerAllocation(allocator: std.mem.Allocator) !void {
+    _ = try runEngine(allocator, .{
+        .proto = .h1,
+        .connections = 2,
+        .threads = 2,
+        .duration_s = 0.001,
+        .timeout_s = 0.001,
+        .target_ip = "127.0.0.1",
+        .url = try cli.ParsedUrl.parse("http://127.0.0.1:1/"),
+    }, true);
+}
+
+test "runner: allocation failure rolls back earlier workers" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, testRunnerWorkerAllocation, .{});
+}
+
 /// 同 runEngine，但允许注入区间采样回调（仅本地多线程 HTTP/H1/H2/H3 路径生效）。
+fn windowTimestamp(anchor: u64, elapsed_ns: u64) u64 {
+    return if (anchor == 0) 0 else anchor +| elapsed_ns;
+}
+
+fn sampleOutcomes(workers: []const *worker.Worker) metrics.RequestOutcomes {
+    var sum: metrics.RequestOutcomes = .{};
+    for (workers) |w| {
+        sum.success +|= w.progress_success.load(.acquire);
+        sum.non_2xx +|= w.progress_non_2xx.load(.acquire);
+        sum.failed +|= w.progress_failed.load(.acquire);
+    }
+    return sum;
+}
+
 pub fn runEngineWithHook(
     allocator: std.mem.Allocator,
     config_in: cli.Config,
@@ -206,6 +329,7 @@ pub fn runEngineWithHook(
     hook: ?SampleHook,
 ) !metrics.AggregatedMetrics {
     var config = config_in;
+    if (stopRequested(config)) return cancelledResult(config);
 
     // 未显式指定 --warmup 时自动预热 20% 时长（下限 1s、上限 10s）。
     // 冷启动的 TCP 慢启动 / TLS-QUIC 握手 / 服务端缓存爬坡必须落在预热窗口内，
@@ -223,9 +347,14 @@ pub fn runEngineWithHook(
         if (wait_begin > 0 and wait_begin < config.start_at_ns) {
             var remaining = config.start_at_ns - wait_begin;
             const max_wait_ns: u64 = 120_000_000_000; // 上限 2min：超出视为配置错误，避免卡死
-            if (remaining > max_wait_ns) remaining = max_wait_ns;
+            if (remaining > max_wait_ns) return error.StartBarrierTooFar;
+            reportPhase(hook, .scheduled);
+            const wait_deadline_ns = time.nanoTimestamp() +| max_wait_ns;
             while (remaining > 0) {
-                time.sleepNs(@min(remaining, 50_000_000));
+                if (stopRequested(config)) return cancelledResult(config);
+                const now = time.nanoTimestamp();
+                if (now >= wait_deadline_ns) return error.StartBarrierTimedOut;
+                time.sleepNs(@min(remaining, wait_deadline_ns - now, 50_000_000));
                 const now_wall = time.wallNs();
                 if (now_wall == 0 or now_wall >= config.start_at_ns) break;
                 remaining = config.start_at_ns - now_wall;
@@ -236,8 +365,10 @@ pub fn runEngineWithHook(
         }
     }
 
+    if (stopRequested(config)) return cancelledResult(config);
+
     if (config.proto == .ws or config.proto == .grpc) {
-        return runWsGrpcMultiThreaded(allocator, config, quiet);
+        return runWsGrpcMultiThreaded(allocator, config, quiet, hook);
     }
 
     var effective_config = config;
@@ -251,17 +382,23 @@ pub fn runEngineWithHook(
     defer allocator.free(workers);
     var threads = try allocator.alloc(std.Thread, effective_config.threads);
     defer allocator.free(threads);
+    const worker_metrics = try allocator.alloc(metrics.WorkerMetrics, effective_config.threads);
+    defer allocator.free(worker_metrics);
 
     var stop_flag = std.atomic.Value(bool).init(false);
     var measurement_active = std.atomic.Value(bool).init(false);
     var measurement_start_ns = std.atomic.Value(u64).init(0);
     var measurement_end_ns = std.atomic.Value(u64).init(0);
 
+    var initialized: usize = 0;
+    defer for (workers[0..initialized]) |w| w.deinit();
     for (0..effective_config.threads) |i| {
+        if (stopRequested(config)) return cancelledResult(config);
         const assigned_conns = conns_per_worker + if (remainder > 0) @as(usize, 1) else @as(usize, 0);
         if (remainder > 0) remainder -= 1;
 
         workers[i] = try worker.Worker.init(allocator, i, assigned_conns, effective_config);
+        initialized += 1;
     }
 
     // P3-2: 只有存在采样回调时才分配直方图快照槽（3 槽 × 12KB × workers）。
@@ -277,7 +414,7 @@ pub fn runEngineWithHook(
         // 发布频率取采样间隔的一半：保证每个采样窗口内至少有一次新快照，
         // 又不至于让 12KB 拷贝变成数据面负担。
         const hook_interval = @max(hook.?.interval_s, 0.4);
-        const publish_ns: u64 = @intFromFloat(@max(hook_interval * 0.5, 0.1) * 1_000_000_000.0);
+        const publish_ns: u64 = if (hook.?.include_histogram) 50_000_000 else @intFromFloat(@max(hook_interval * 0.5, 0.1) * 1_000_000_000.0);
         for (workers, 0..) |w, i| {
             w.snapshot = &snapshots[i];
             w.snapshot_interval_ns = publish_ns;
@@ -288,36 +425,56 @@ pub fn runEngineWithHook(
     for (workers) |w| {
         if (w.metrics.rate_limit_per_worker > 0) w.metrics.rate_last_ns = rate_epoch_ns;
     }
-    for (0..effective_config.threads) |i| {
-        threads[i] = try std.Thread.spawn(.{}, worker.Worker.run, .{ workers[i], &stop_flag, &measurement_active, &measurement_start_ns, &measurement_end_ns });
+    if (stopRequested(config)) return cancelledResult(config);
+    {
+        var started: usize = 0;
+        errdefer {
+            stop_flag.store(true, .release);
+            for (threads[0..started]) |thread| thread.join();
+        }
+        for (0..effective_config.threads) |i| {
+            threads[i] = try std.Thread.spawn(.{}, worker.Worker.run, .{ workers[i], &stop_flag, &measurement_active, &measurement_start_ns, &measurement_end_ns });
+            started += 1;
+        }
     }
 
     // Warmup
     if (config.warmup_s > 0.0) {
+        reportPhase(hook, .warming_up);
         if (!quiet and !config.json_output) {
             std.debug.print("Warmup: running for {d:.1}s (not counted)...\n", .{config.warmup_s});
         }
         const warmup_end_ns = time.nanoTimestamp() + @as(u64, @intFromFloat(config.warmup_s * 1_000_000_000.0));
-        while (true) {
+        while (!stopRequested(config)) {
             const now = time.nanoTimestamp();
             if (now >= warmup_end_ns) break;
             const rem = warmup_end_ns - now;
-            time.sleepNs(@min(1_000_000_000, rem));
+            time.sleepNs(@min(50_000_000, rem));
         }
+    }
+
+    if (stopRequested(config)) {
+        reportPhase(hook, .stopping);
+        stop_flag.store(true, .release);
+        for (threads) |thread| thread.join();
+        return cancelledResult(config);
     }
 
     const duration_ns: u64 = @intFromFloat(config.duration_s * 1_000_000_000.0);
     const start_time = time.nanoTimestamp();
+    const measurement_wall_ns = if (hook != null) time.wallNs() else 0;
     const end_time = start_time + duration_ns;
     measurement_start_ns.store(start_time, .release);
     measurement_end_ns.store(end_time, .release);
     measurement_active.store(true, .release);
+    reportPhase(hook, .measuring);
 
     // 监控循环：一个 tick 同时服务三件事
     //  1) 进度打印（≥1s 一次，避免长稳跑刷屏抢占 IO 线程 CPU）
     //  2) 区间采样回调（soak 用，区间边界由 hook.interval_s 决定）
     //  3) 结束判定
     // tick 取 200ms：区间采样误差上界 200ms，对 5s~60s 的区间可忽略。
+    var measured_end = end_time;
     var aborted = false;
     var last_print_ns = start_time;
     var last_print_completed: u64 = 0;
@@ -326,27 +483,33 @@ pub fn runEngineWithHook(
     var sample_last_ns = start_time;
     var sample_last_completed: u64 = 0;
     var sample_last_errors: u64 = 0;
+    var sample_last_outcomes: metrics.RequestOutcomes = .{};
     var sample_last_bytes: u64 = 0;
     var snap_prev = metrics.LatencyHistogram{};
     var have_snapshot = false;
+    var histogram_window_valid = true;
     var proc_sampler = procsample.Sampler.init();
     const sample_interval_ns: u64 = if (hook) |h|
         @intFromFloat(@max(h.interval_s, 0.2) * 1_000_000_000.0)
     else
         0;
+    var next_sample_ns = start_time +| sample_interval_ns;
 
     while (true) {
         const now = time.nanoTimestamp();
         if (now >= end_time) break;
 
-        // 信号收尾：提前关闭测量窗口，下面的聚合/报表照常产出（aborted=true 标注）
-        if (signals.requested()) {
+        if (stopRequested(config)) {
             aborted = true;
-            std.debug.print("\n!!! 收到终止信号：提前结束测量窗口（计划 {d:.1}s），输出部分报表\n", .{config.duration_s});
+            measured_end = now;
+            // Workers stop dispatching at this cutoff and drain requests already in flight.
+            measurement_end_ns.store(measured_end, .release);
             break;
         }
 
-        time.sleepNs(@min(200_000_000, end_time - now));
+        const poll_interval_ns: u64 = if (config.cancel_requested != null) 50_000_000 else 200_000_000;
+        const next_wakeup = if (sample_interval_ns > 0) @min(end_time, next_sample_ns) else end_time;
+        time.sleepNs(@min(poll_interval_ns, next_wakeup -| now));
 
         const current_time = time.nanoTimestamp();
         var total_completed: u64 = 0;
@@ -387,20 +550,27 @@ pub fn runEngineWithHook(
         }
 
         if (hook) |h| {
-            if (sample_interval_ns > 0 and current_time - sample_last_ns >= sample_interval_ns) {
+            if (sample_interval_ns > 0 and current_time >= next_sample_ns) {
                 const interval_s = @as(f64, @floatFromInt(current_time - sample_last_ns)) / 1_000_000_000.0;
-                const pcts = intervalPercentiles(snapshots, &snap_prev, &have_snapshot);
+                const histogram = intervalHistogram(snapshots, &snap_prev, &have_snapshot, h.include_histogram);
+                const wire_histogram = if (h.include_histogram and histogram_window_valid and histogram != null) &histogram.? else null;
+                histogram_window_valid = histogram != null;
                 const proc = proc_sampler.sample(interval_s);
+                const outcomes = sampleOutcomes(workers);
                 h.on_sample(h.ctx, .{
                     .elapsed_s = @as(f64, @floatFromInt(current_time - start_time)) / 1_000_000_000.0,
                     .interval_s = interval_s,
+                    .window_start_ns = windowTimestamp(measurement_wall_ns, sample_last_ns - start_time),
+                    .window_end_ns = windowTimestamp(measurement_wall_ns, current_time - start_time),
                     .delta_requests = total_completed -| sample_last_completed,
                     .delta_errors = total_errors -| sample_last_errors,
+                    .outcomes = outcomes.delta(sample_last_outcomes),
                     .delta_bytes = total_bytes -| sample_last_bytes,
                     .total_requests = total_completed,
                     .total_errors = total_errors,
-                    .p50_ns = pcts[0],
-                    .p99_ns = pcts[1],
+                    .p50_ns = if (histogram) |*hist| hist.percentile(50.0) else 0,
+                    .p99_ns = if (histogram) |*hist| hist.percentile(99.0) else 0,
+                    .latency_histogram = wire_histogram,
                     .rss_kb = proc.rss_kb,
                     .fds = proc.fds,
                     .cpu_pct = proc.cpu_pct,
@@ -408,8 +578,10 @@ pub fn runEngineWithHook(
                     .retrans_segs = proc.retrans_segs,
                 });
                 sample_last_ns = current_time;
+                next_sample_ns = current_time +| (sample_interval_ns - (current_time - start_time) % sample_interval_ns);
                 sample_last_completed = total_completed;
                 sample_last_errors = total_errors;
+                sample_last_outcomes = outcomes;
                 sample_last_bytes = total_bytes;
             }
         }
@@ -419,7 +591,7 @@ pub fn runEngineWithHook(
     // 不补发就系统性丢掉尾段负载。残段短于 200ms 时丢弃，避免刷出 QPS=0 的空样本。
     if (hook) |h| {
         if (sample_interval_ns > 0) {
-            const current_time = time.nanoTimestamp();
+            const current_time = @min(time.nanoTimestamp(), measured_end);
             if (current_time > sample_last_ns and current_time - sample_last_ns >= 200_000_000) {
                 var tail_completed: u64 = 0;
                 var tail_errors: u64 = 0;
@@ -430,18 +602,22 @@ pub fn runEngineWithHook(
                     tail_bytes += w.progress_bytes.load(.acquire);
                 }
                 const tail_interval_s = @as(f64, @floatFromInt(current_time - sample_last_ns)) / 1_000_000_000.0;
-                const tail_pcts = intervalPercentiles(snapshots, &snap_prev, &have_snapshot);
+                const histogram = intervalHistogram(snapshots, &snap_prev, &have_snapshot, h.include_histogram);
                 const tail_proc = proc_sampler.sample(tail_interval_s);
                 h.on_sample(h.ctx, .{
                     .elapsed_s = @as(f64, @floatFromInt(current_time - start_time)) / 1_000_000_000.0,
                     .interval_s = tail_interval_s,
+                    .window_start_ns = windowTimestamp(measurement_wall_ns, sample_last_ns - start_time),
+                    .window_end_ns = windowTimestamp(measurement_wall_ns, current_time - start_time),
                     .delta_requests = tail_completed -| sample_last_completed,
                     .delta_errors = tail_errors -| sample_last_errors,
+                    .outcomes = sampleOutcomes(workers).delta(sample_last_outcomes),
                     .delta_bytes = tail_bytes -| sample_last_bytes,
                     .total_requests = tail_completed,
                     .total_errors = tail_errors,
-                    .p50_ns = tail_pcts[0],
-                    .p99_ns = tail_pcts[1],
+                    .p50_ns = if (histogram) |*hist| hist.percentile(50.0) else 0,
+                    .p99_ns = if (histogram) |*hist| hist.percentile(99.0) else 0,
+                    .latency_histogram = if (h.include_histogram and histogram_window_valid and histogram != null) &histogram.? else null,
                     .rss_kb = tail_proc.rss_kb,
                     .fds = tail_proc.fds,
                     .cpu_pct = tail_proc.cpu_pct,
@@ -452,26 +628,19 @@ pub fn runEngineWithHook(
         }
     }
 
-    // abort 时窗口必须截短到实际结束时刻，否则 QPS 分母仍是标称时长（虚假低吞吐）
-    const measured_end = if (aborted) time.nanoTimestamp() else end_time;
-    measurement_end_ns.store(measured_end, .release);
-    if (aborted) stop_flag.store(true, .release);
+    reportPhase(hook, if (aborted or stopRequested(config)) .stopping else .draining);
     for (threads) |t| {
         t.join();
     }
 
-    var worker_metrics = try allocator.alloc(metrics.WorkerMetrics, effective_config.threads);
-    defer allocator.free(worker_metrics);
-
     for (0..effective_config.threads) |i| {
         worker_metrics[i] = workers[i].metrics;
-        workers[i].deinit();
     }
 
     const measured_duration = @as(f64, @floatFromInt(measured_end - start_time)) / 1_000_000_000.0;
     var agg = metrics.AggregatedMetrics.aggregate(worker_metrics, measured_duration, config.connections, config.streams, config.tolerate_errors);
     agg.drain_duration_s = @as(f64, @floatFromInt(time.nanoTimestamp() - measured_end)) / 1_000_000_000.0;
-    agg.aborted = aborted;
+    if (aborted or stopRequested(config)) markCancelled(&agg);
     return agg;
 }
 
@@ -483,7 +652,7 @@ pub fn runEngineWithHook(
 ///
 /// 这解决了原单 Worker 路径在高并发下的瓶颈：单线程 epoll 无法利用多核，
 /// 且单线程的连接管理（TLS 握手、帧解析）成为吞吐量上限。
-fn runWsGrpcMultiThreaded(allocator: std.mem.Allocator, config: cli.Config, quiet: bool) !metrics.AggregatedMetrics {
+fn runWsGrpcMultiThreaded(allocator: std.mem.Allocator, config: cli.Config, quiet: bool, hook: ?SampleHook) !metrics.AggregatedMetrics {
     const num_threads = blk: {
         const t = @min(config.threads, config.connections);
         break :blk if (t == 0) 1 else t;
@@ -496,6 +665,8 @@ fn runWsGrpcMultiThreaded(allocator: std.mem.Allocator, config: cli.Config, quie
     defer allocator.free(contexts);
     var threads = try allocator.alloc(std.Thread, num_threads);
     defer allocator.free(threads);
+    const worker_metrics = try allocator.alloc(metrics.WorkerMetrics, num_threads);
+    defer allocator.free(worker_metrics);
 
     for (0..num_threads) |i| {
         const assigned = conns_per_thread + if (remainder > 0) @as(usize, 1) else @as(usize, 0);
@@ -508,14 +679,22 @@ fn runWsGrpcMultiThreaded(allocator: std.mem.Allocator, config: cli.Config, quie
         };
     }
 
-    // 启动所有线程
-    for (0..num_threads) |i| {
-        threads[i] = try std.Thread.spawn(.{}, WsGrpcThreadCtx.run, .{&contexts[i]});
+    {
+        var started: usize = 0;
+        errdefer {
+            for (contexts[0..started]) |*ctx| ctx.stop_flag.store(true, .release);
+            for (threads[0..started]) |thread| thread.join();
+        }
+        for (0..num_threads) |i| {
+            threads[i] = try std.Thread.spawn(.{}, WsGrpcThreadCtx.run, .{&contexts[i]});
+            started += 1;
+        }
     }
 
     // 等待测量结束（与 HTTP 路径一致的计时逻辑）
     const duration_ns: u64 = @intFromFloat(config.duration_s * 1_000_000_000.0);
     const start_time = time.nanoTimestamp();
+    reportPhase(hook, .measuring);
     if (!quiet and !config.json_output) {
         std.debug.print("Running {s} benchmark for {d:.1}s with {d} threads x {d} conns...\n", .{
             @tagName(config.proto),
@@ -525,7 +704,7 @@ fn runWsGrpcMultiThreaded(allocator: std.mem.Allocator, config: cli.Config, quie
         });
     }
     const end_target_ns = start_time + duration_ns;
-    while (!signals.requested()) {
+    while (!stopRequested(config)) {
         const now = time.nanoTimestamp();
         if (now >= end_target_ns) break;
         const remain = end_target_ns - now;
@@ -535,16 +714,17 @@ fn runWsGrpcMultiThreaded(allocator: std.mem.Allocator, config: cli.Config, quie
     const measured_end = time.nanoTimestamp();
 
     // 通知所有线程停止
+    reportPhase(hook, if (stopRequested(config)) .stopping else .draining);
     for (contexts) |*ctx| ctx.stop_flag.store(true, .release);
     for (threads) |t| t.join();
 
     // 聚合各线程的 WorkerMetrics
-    var worker_metrics = try allocator.alloc(metrics.WorkerMetrics, num_threads);
-    defer allocator.free(worker_metrics);
     for (0..num_threads) |i| {
         worker_metrics[i] = contexts[i].wm;
     }
 
     const measured_duration = @as(f64, @floatFromInt(measured_end - start_time)) / 1_000_000_000.0;
-    return metrics.AggregatedMetrics.aggregate(worker_metrics, measured_duration, config.connections, 1, config.tolerate_errors);
+    var agg = metrics.AggregatedMetrics.aggregate(worker_metrics, measured_duration, config.connections, 1, config.tolerate_errors);
+    if (stopRequested(config)) markCancelled(&agg);
+    return agg;
 }

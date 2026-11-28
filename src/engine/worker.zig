@@ -9,6 +9,11 @@ const swallowed = @import("../swallowed.zig");
 
 pub const c = http1.c;
 
+fn noteExpiry(nearest: *?u64, expiry: ?u64) void {
+    const at = expiry orelse return;
+    nearest.* = if (nearest.*) |prior| @min(prior, at) else at;
+}
+
 pub const Worker = struct {
     worker_id: usize,
     epoll_fd: c_int,
@@ -17,6 +22,9 @@ pub const Worker = struct {
     progress_completed: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     progress_errors: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     progress_bytes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    progress_success: std.atomic.Value(u64) = .init(0),
+    progress_non_2xx: std.atomic.Value(u64) = .init(0),
+    progress_failed: std.atomic.Value(u64) = .init(0),
     http1_conns: ?[]http1.Http1Conn = null,
     http2_conns: ?[]http2.Http2Conn = null,
     http3_conns: ?[]http3.Http3Conn = null,
@@ -65,14 +73,17 @@ pub const Worker = struct {
     pub fn init(allocator: std.mem.Allocator, worker_id: usize, conns_for_this_worker: usize, config: cli.Config) !*Worker {
         const ep_fd = c.epoll_create1(0);
         if (ep_fd < 0) return error.EpollCreateFailed;
+        errdefer _ = c.close(ep_fd);
 
         const w = try allocator.create(Worker);
+        errdefer allocator.destroy(w);
         w.* = Worker{
             .worker_id = worker_id,
             .epoll_fd = ep_fd,
             .config = config,
             .allocator = allocator,
         };
+        errdefer if (w.ssl_ctx) |ctx| c.SSL_CTX_free(ctx);
 
         // 令牌桶限速：总 QPS 在各 Worker 间均分
         if (config.rate_limit > 0) {
@@ -110,10 +121,13 @@ pub const Worker = struct {
         }
 
         if (config.proto == .h3) {
-            w.http3_conns = try allocator.alloc(http3.Http3Conn, conns_for_this_worker);
-            for (0..conns_for_this_worker) |i| {
+            const conns = try allocator.alloc(http3.Http3Conn, conns_for_this_worker);
+            errdefer allocator.free(conns);
+            var initialized: usize = 0;
+            errdefer for (conns[0..initialized]) |*conn| conn.deinit();
+            for (conns, 0..) |*conn, i| {
                 const conn_bind_ip = selectBindIp(config.bind_ip, worker_id * conns_for_this_worker + i);
-                w.http3_conns.?[i] = try http3.Http3Conn.init(
+                conn.* = try http3.Http3Conn.init(
                     allocator,
                     i,
                     config.target_ip,
@@ -126,14 +140,19 @@ pub const Worker = struct {
                     config.headers,
                     config.data,
                 );
-                w.http3_conns.?[i].sock_buf_bytes = sockBufBytes(config);
-                w.http3_conns.?[i].verify_tls = config.verify_tls;
+                initialized += 1;
+                conn.sock_buf_bytes = sockBufBytes(config);
+                conn.verify_tls = config.verify_tls;
             }
+            w.http3_conns = conns;
         } else if (config.proto == .h2) {
-            w.http2_conns = try allocator.alloc(http2.Http2Conn, conns_for_this_worker);
-            for (0..conns_for_this_worker) |i| {
+            const conns = try allocator.alloc(http2.Http2Conn, conns_for_this_worker);
+            errdefer allocator.free(conns);
+            var initialized: usize = 0;
+            errdefer for (conns[0..initialized]) |*conn| conn.deinit();
+            for (conns, 0..) |*conn, i| {
                 const conn_bind_ip = selectBindIp(config.bind_ip, worker_id * conns_for_this_worker + i);
-                w.http2_conns.?[i] = try http2.Http2Conn.init(
+                conn.* = try http2.Http2Conn.init(
                     allocator,
                     i,
                     config.target_ip,
@@ -147,13 +166,18 @@ pub const Worker = struct {
                     config.headers,
                     config.data,
                 );
-                w.http2_conns.?[i].sock_buf_bytes = sockBufBytes(config);
+                initialized += 1;
+                conn.sock_buf_bytes = sockBufBytes(config);
             }
+            w.http2_conns = conns;
         } else {
-            w.http1_conns = try allocator.alloc(http1.Http1Conn, conns_for_this_worker);
-            for (0..conns_for_this_worker) |i| {
+            const conns = try allocator.alloc(http1.Http1Conn, conns_for_this_worker);
+            errdefer allocator.free(conns);
+            var initialized: usize = 0;
+            errdefer for (conns[0..initialized]) |*conn| conn.deinit();
+            for (conns, 0..) |*conn, i| {
                 const conn_bind_ip = selectBindIp(config.bind_ip, worker_id * conns_for_this_worker + i);
-                w.http1_conns.?[i] = try http1.Http1Conn.init(
+                conn.* = try http1.Http1Conn.init(
                     allocator,
                     i,
                     config.target_ip,
@@ -168,8 +192,10 @@ pub const Worker = struct {
                     config.headers,
                     config.data,
                 );
-                w.http1_conns.?[i].sock_buf_bytes = sockBufBytes(config);
+                initialized += 1;
+                conn.sock_buf_bytes = sockBufBytes(config);
             }
+            w.http1_conns = conns;
         }
 
         return w;
@@ -214,7 +240,9 @@ pub const Worker = struct {
         const bit_idx = (target_cpu % 1024) % bits_per_word;
         cpuset[word_idx] |= (@as(usize, 1) << @truncate(bit_idx));
 
-        _ = std.os.linux.sched_setaffinity(0, &cpuset) catch { swallowed.note(.sched_setaffinity); };
+        _ = std.os.linux.sched_setaffinity(0, &cpuset) catch {
+            swallowed.note(.sched_setaffinity);
+        };
     }
 
     pub fn run(
@@ -226,20 +254,25 @@ pub const Worker = struct {
     ) void {
         self.bindCpuCore();
 
+        var h3_deadline: ?u64 = null;
         if (self.http3_conns) |conns| {
             for (conns) |*conn| {
+                if (stop.load(.acquire)) return;
                 conn.startConnect(self.epoll_fd, &self.metrics) catch {
                     self.metrics.recordConnectErrorAt(time.nanoTimestamp());
                 };
+                noteExpiry(&h3_deadline, conn.getExpiry());
             }
         } else if (self.http2_conns) |conns| {
             for (conns) |*conn| {
+                if (stop.load(.acquire)) return;
                 conn.startConnect(self.epoll_fd, &self.metrics) catch {
                     self.metrics.recordConnectErrorAt(time.nanoTimestamp());
                 };
             }
         } else if (self.http1_conns) |conns| {
             for (conns) |*conn| {
+                if (stop.load(.acquire)) return;
                 conn.startConnect(self.epoll_fd, &self.metrics) catch {
                     self.metrics.recordConnectErrorAt(time.nanoTimestamp());
                 };
@@ -251,10 +284,12 @@ pub const Worker = struct {
 
         while (!stop.load(.acquire)) {
             if (measurement_active.load(.acquire)) {
-                if (!self.metrics.measurement_active) self.metrics.beginMeasurement(
-                    measurement_start_ns.load(.acquire),
-                    measurement_end_ns.load(.acquire),
-                );
+                const cutoff_ns = measurement_end_ns.load(.acquire);
+                if (!self.metrics.measurement_active) {
+                    self.metrics.beginMeasurement(measurement_start_ns.load(.acquire), cutoff_ns);
+                } else {
+                    self.metrics.measurement_end_ns = cutoff_ns;
+                }
             } else {
                 self.metrics.measurement_active = false;
             }
@@ -268,31 +303,18 @@ pub const Worker = struct {
             const timeout: c_int = blk: {
                 if (rate_limited and any_awaiting) break :blk 1;
                 if (is_draining and self.measuredInflight() > 0) break :blk 1;
-                if (self.http3_conns) |conns| {
-                    // QUIC 定时器驱动：epoll 超时取最近到期时间，避免空闲 1ms 空转
-                    var min_expiry_ns: u64 = std.math.maxInt(u64);
-                    var has_timer = false;
-                    for (conns) |*conn| {
-                        if (conn.conn) |cn| {
-                            const e = http3.c.ngtcp2_conn_get_expiry(cn);
-                            if (e < min_expiry_ns) min_expiry_ns = e;
-                            has_timer = true;
-                        }
-                    }
-                    if (has_timer) {
-                        const now_ns = time.nanoTimestamp();
-                        const until_ms = if (min_expiry_ns > now_ns) (min_expiry_ns - now_ns) / 1_000_000 else 0;
-                        const clamped = @min(@as(u64, 100), @max(@as(u64, 1), until_ms));
-                        break :blk @intCast(clamped);
-                    }
-                    if (idle_streak > 5) break :blk 50;
-                    break :blk 10;
+                if (h3_deadline) |deadline| {
+                    const until_ms = (deadline -| time.nanoTimestamp()) / std.time.ns_per_ms;
+                    break :blk @intCast(std.math.clamp(until_ms, 1, 100));
                 }
                 if (idle_streak > 5) break :blk 50;
                 break :blk 10;
             };
 
             const n = c.epoll_wait(self.epoll_fd, &events, events.len, timeout);
+            if (self.metrics.measurement_active) {
+                self.metrics.measurement_end_ns = measurement_end_ns.load(.acquire);
+            }
             if (n < 0) {
                 const err = std.c._errno().*;
                 if (err == c.EINTR) continue;
@@ -335,27 +357,30 @@ pub const Worker = struct {
                 self.tickAwaitingConns();
             }
 
-            // H3 状态驱动：ET 模式下 UDP 的 EPOLLOUT 不会重复触发，
-            // 当处于 active 且在途流数未达到上限时，主动补充新流；
-            // 无论在途流数多少，当有流容量或定时器到期时调用 driveSend；
-            // 握手阶段继续重试 driveSend 驱动握手完成
+            // ET 模式下主动按连接顺序补流，并在同一轮记录发送后的最近定时器。
+            // epoll 前直接读取该值，省去一次完整连接扫描。
             if (self.http3_conns) |conns| {
                 const now_h3 = time.nanoTimestamp();
+                h3_deadline = null;
                 for (conns) |*conn| {
+                    var expiry = conn.getExpiry();
                     if (conn.state == .active) {
-                        // 只按 active_stream_count 判断会漏掉"槽位已满但请求字节没写完"
-                        // 的续传，那种流会永远挂住；resume_pending 由 fillStreams 维护。
-                        const needs_fill = conn.active_stream_count < conn.max_streams or conn.resume_pending > 0;
-                        const timer_expired = conn.isExpiryDue(now_h3);
-                        if (needs_fill) {
-                            conn.fillStreams(&self.metrics);
-                        }
+                        const needs_fill = conn.needsFill();
+                        const timer_expired = if (expiry) |at| at <= now_h3 else false;
+                        if (needs_fill) conn.fillStreams(&self.metrics);
                         if (needs_fill or timer_expired or conn.pending_count > 0 or (is_draining and conn.active_stream_count > 0)) {
-                            conn.driveSend(self.epoll_fd, &self.metrics) catch { swallowed.note(.worker_drive); };
+                            conn.driveSend(self.epoll_fd, &self.metrics) catch {
+                                swallowed.note(.worker_drive);
+                            };
+                            expiry = conn.getExpiry();
                         }
                     } else if (conn.state == .handshaking) {
-                        conn.driveSend(self.epoll_fd, &self.metrics) catch { swallowed.note(.worker_drive); };
+                        conn.driveSend(self.epoll_fd, &self.metrics) catch {
+                            swallowed.note(.worker_drive);
+                        };
+                        expiry = conn.getExpiry();
                     }
+                    noteExpiry(&h3_deadline, expiry);
                 }
             }
 
@@ -363,7 +388,7 @@ pub const Worker = struct {
             const now = time.nanoTimestamp();
             if (now - self.last_scan_ns >= 100_000_000) {
                 self.last_scan_ns = now;
-                self.maintainConns(now);
+                h3_deadline = self.maintainConns(now);
             }
             self.publishProgressThrottled(now);
         }
@@ -381,6 +406,11 @@ pub const Worker = struct {
         self.progress_completed.store(self.metrics.requests_completed, .release);
         self.progress_errors.store(self.metrics.totalErrors(), .release);
         self.progress_bytes.store(self.metrics.bytes_received, .release);
+        if (self.snapshot != null) {
+            self.progress_success.store(self.metrics.status_2xx, .release);
+            self.progress_non_2xx.store(self.metrics.requests_completed -| self.metrics.status_2xx, .release);
+            self.progress_failed.store(self.metrics.requests_failed, .release);
+        }
         self.last_publish_ns = time.nanoTimestamp();
     }
 
@@ -451,14 +481,19 @@ pub const Worker = struct {
         }
     }
 
-    fn maintainConns(self: *Worker, now: u64) void {
+    fn maintainConns(self: *Worker, now: u64) ?u64 {
+        var nearest: ?u64 = null;
         if (self.http3_conns) |conns| {
-            for (conns) |*conn| conn.maintain(self.epoll_fd, &self.metrics, now, self.timeout_ns);
+            for (conns) |*conn| {
+                conn.maintain(self.epoll_fd, &self.metrics, now, self.timeout_ns);
+                noteExpiry(&nearest, conn.getExpiry());
+            }
         } else if (self.http2_conns) |conns| {
             for (conns) |*conn| conn.maintain(self.epoll_fd, &self.metrics, now, self.timeout_ns);
         } else if (self.http1_conns) |conns| {
             for (conns) |*conn| conn.maintain(self.epoll_fd, &self.metrics, now, self.timeout_ns);
         }
+        return nearest;
     }
 };
 
@@ -475,6 +510,30 @@ test "worker: unexpected epoll exit is reported as a measured generator error" {
     var end_ns = std.atomic.Value(u64).init(0);
     w.run(&stop, &measurement_active, &start_ns, &end_ns);
     try std.testing.expectEqual(@as(u64, 1), w.metrics.errors_read_write);
+}
+
+fn testWorkerInitialization(allocator: std.mem.Allocator, proto: cli.Protocol) !void {
+    const w = try Worker.init(allocator, 0, 2, .{
+        .proto = proto,
+        .target_ip = "127.0.0.1",
+        .url = try cli.ParsedUrl.parse("https://127.0.0.1/"),
+    });
+    w.deinit();
+}
+
+test "worker: partial initialization releases connections and epoll" {
+    const initial_fd = c.epoll_create1(0);
+    try std.testing.expect(initial_fd >= 0);
+    _ = c.close(initial_fd);
+
+    for ([_]cli.Protocol{ .h1, .h2, .h3 }) |proto| {
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, testWorkerInitialization, .{proto});
+    }
+
+    const next_fd = c.epoll_create1(0);
+    try std.testing.expect(next_fd >= 0);
+    defer _ = c.close(next_fd);
+    try std.testing.expectEqual(initial_fd, next_fd);
 }
 
 test "worker: selectBindIp single ip and multi-ip list round robin" {

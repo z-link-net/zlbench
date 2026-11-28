@@ -97,9 +97,11 @@ pub fn runWebSocketEngine(
     for (conns) |*conn| {
         conn.* = WsConnection.init();
     }
+    defer for (conns) |*conn| closeWs(conn);
 
     // 建立所有并发 WebSocket 连接
     for (conns, 0..) |*conn, idx| {
+        if (stop_flag.load(.acquire)) return;
         try startWsConnect(conn, cfg, is_tls, ssl_ctx, epoll_fd, @intCast(idx));
     }
 
@@ -152,11 +154,6 @@ pub fn runWebSocketEngine(
                 maintainWs(conn, cfg, metrics, epoll_fd, @intCast(idx), now, rate_per_conn);
             }
         }
-    }
-
-    // 优雅关闭
-    for (conns) |*conn| {
-        closeWs(conn);
     }
 }
 

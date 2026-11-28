@@ -1,11 +1,14 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const http_request = @import("../proto/http_request.zig");
+const address = @import("../proto/address.zig");
+const timeseries = @import("../report/timeseries.zig");
 const signals = @import("../signals.zig");
 const time = @import("../stats/time.zig");
 const cli = @import("../cli.zig");
 const metrics_mod = @import("../stats/metrics.zig");
 const security = @import("../security/guard.zig");
+const remote_exec = @import("../orchestrator/remote_exec.zig");
 const swallowed = @import("../swallowed.zig");
 
 pub const c = @cImport({
@@ -14,10 +17,13 @@ pub const c = @cImport({
     @cInclude("arpa/inet.h");
     @cInclude("unistd.h");
     @cInclude("fcntl.h");
+    @cInclude("poll.h");
     @cInclude("errno.h");
     @cInclude("stdlib.h");
     @cInclude("sys/time.h");
 });
+
+extern "c" fn mkostemp(template: [*:0]u8, flags: c_int) c_int;
 
 pub const AgentTaskStatus = enum {
     IDLE,
@@ -25,6 +31,7 @@ pub const AgentTaskStatus = enum {
     RUNNING,
     COMPLETED,
     FAILED,
+    STOPPED,
 };
 
 /// 单进程任务槽上限（评审 P2-10：agent 并发任务数可配）。
@@ -49,15 +56,16 @@ pub const TaskSlot = struct {
     /// 编排侧拿到残缺 JSON 整场误判 FAIL）。所有权归 c_allocator，
     /// 覆盖/重置时释放；一律在 agent 锁保护下读写。
     report_buf: []u8 = &.{},
+    sample_fd: ?c_int = null,
+    sample_release_ns: u64 = 0,
+    sample_loss: ?timeseries.SampleLoss = null,
     p50_ms: f64 = 0.0,
     p99_ms: f64 = 0.0,
     errors: u64 = 0,
-    /// 本槽停止哨兵（写：task/stop；读：T0 等待循环）。
+    /// 本槽停止哨兵（由 T0 等待和子进程执行检查）。
     /// 必须按槽独立，否则全局标志会让"停一个"变成"停全部"。
     stop_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    /// 任务线程是否尚未收尾。task/stop 会立刻把 running 标 false（编排侧轮询要
-    /// 尽快看到终态），但槽在此时仍属旧线程——线程写完终态前不得把槽分给新任务，
-    /// 否则旧线程回填会污染新任务的数据。
+    /// 线程收尾并写完报告之前禁止复用槽。
     thread_alive: bool = false,
 };
 
@@ -68,9 +76,11 @@ pub const AgentState = struct {
     /// 允许同时承载的任务数（评审 P2-10）。1 = 旧单任务语义：第二个 dispatch
     /// 直接 429，且无 id 轮询看到的仍是同一个槽，编排侧行为完全不变。
     max_tasks: usize = 1,
+    sample_max_bytes: usize = 64 * 1024 * 1024,
+    sample_ttl_ns: u64 = 3600 * std.time.ns_per_s,
     slots: [MAX_TASK_SLOTS]TaskSlot = std.mem.zeroes([MAX_TASK_SLOTS]TaskSlot),
     /// 最近一次分配/读取的槽下标：不带 task id 的 status 轮询读它，
-    /// 保住 cluster.zig「GET /agent/v1/task/status」的既有契约。
+    /// 保持无任务 ID 的查询兼容。
     last_slot: usize = 0,
     next_id: u64 = 1,
     lock: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -148,6 +158,10 @@ pub fn startAgentDaemon(allocator: std.mem.Allocator, bind_ip: []const u8, port:
     global_agent_state.port = port;
     // 评审 P2-10：并发任务数可配（CLI 显式值优先，其次 env，最终 clamp）
     global_agent_state.max_tasks = resolveMaxTasks(max_tasks);
+    const budget = resolveSampleSetting("ZLBENCH_AGENT_SAMPLE_MAX_BYTES", global_agent_state.sample_max_bytes, timeseries.budget_marker.len, 1024 * 1024 * 1024);
+    const ttl_s = resolveSampleSetting("ZLBENCH_AGENT_SAMPLE_TTL_SECONDS", 3600, 1, 7 * 86400);
+    global_agent_state.sample_max_bytes = budget;
+    global_agent_state.sample_ttl_ns = @as(u64, ttl_s) * std.time.ns_per_s;
     std.debug.print("Agent Capacity:     [OK] max concurrent tasks = {d} (slots {d})\n", .{ global_agent_state.max_tasks, MAX_TASK_SLOTS });
 
     // P3-16: 从环境变量加载 API Token 进行鉴权
@@ -253,11 +267,17 @@ pub fn startAgentDaemon(allocator: std.mem.Allocator, bind_ip: []const u8, port:
     }
 
     var client_addr: c.sockaddr_storage = std.mem.zeroes(c.sockaddr_storage);
-    var client_len: c.socklen_t = @sizeOf(c.sockaddr_storage);
+    var listener: c.pollfd = .{ .fd = sock_fd, .events = c.POLLIN, .revents = 0 };
+    var next_sample_cleanup_ns: u64 = 0;
 
     while (true) {
         if (signals.requested()) {
             const drain = drainRunningSlots();
+            global_agent_state.acquire();
+            for (&global_agent_state.slots) |*slot| {
+                if (!slot.running and !slot.thread_alive) resetSlotLocked(slot, 0);
+            }
+            global_agent_state.release();
             if (drain.inflight == 0) {
                 std.debug.print("Agent: 收到终止信号，关闭 RPC 监听并退出\n", .{});
             } else {
@@ -265,6 +285,21 @@ pub fn startAgentDaemon(allocator: std.mem.Allocator, bind_ip: []const u8, port:
             }
             break;
         }
+        const now = time.nanoTimestamp();
+        if (now >= next_sample_cleanup_ns) {
+            global_agent_state.acquire();
+            for (&global_agent_state.slots) |*slot| {
+                if (slot.sample_release_ns != 0 and now >= slot.sample_release_ns) {
+                    closeSample(slot);
+                    slot.sample_release_ns = 0;
+                    slot.sample_loss = .retention_expired;
+                }
+            }
+            global_agent_state.release();
+            next_sample_cleanup_ns = now +| std.time.ns_per_s;
+        }
+        if (c.poll(&listener, 1, 1000) <= 0 or (listener.revents & c.POLLIN) == 0) continue;
+        var client_len: c.socklen_t = @sizeOf(c.sockaddr_storage);
         const client_fd = c.accept(sock_fd, @ptrCast(&client_addr), &client_len);
         if (client_fd < 0) {
             time.sleepNs(10_000_000);
@@ -277,7 +312,9 @@ pub fn startAgentDaemon(allocator: std.mem.Allocator, bind_ip: []const u8, port:
         const snd_tv = c.timeval{ .tv_sec = 10, .tv_usec = 0 };
         _ = c.setsockopt(client_fd, c.SOL_SOCKET, c.SO_SNDTIMEO, &snd_tv, @sizeOf(c.timeval));
 
-        handleAgentRpc(allocator, client_fd) catch { swallowed.note(.agent_rpc); };
+        handleAgentRpc(allocator, client_fd) catch {
+            swallowed.note(.agent_rpc);
+        };
     }
 }
 
@@ -289,6 +326,7 @@ const TaskSpec = struct {
     streams: usize = 1,
     proto: []const u8 = "",
     t0_ns: u64 = 0,
+    live_samples: bool = false,
     /// 其余 CLI 参数统一透传（--method/--data/--rate/--pipeline/--header/...），
     /// 避免 Agent 侧字段白名单化导致分布式参数静默丢失。
     extra_args: []const []const u8 = &.{},
@@ -324,6 +362,7 @@ fn parseTaskSpec(allocator: std.mem.Allocator, req: []const u8) ?TaskSpec {
     spec.streams = numField(obj, "streams", spec.streams);
     spec.duration_s = numFloatField(obj, "duration_s", spec.duration_s);
     spec.t0_ns = numField(obj, "t0_ns", @as(usize, 0));
+    if (obj.get("live_samples")) |v| spec.live_samples = v == .bool and v.bool;
 
     if (obj.get("extra_args")) |v| {
         if (v == .array and v.array.items.len > 0) {
@@ -376,33 +415,52 @@ fn handleAgentRpc(allocator: std.mem.Allocator, fd: c_int) !void {
         if (std.mem.startsWith(u8, path, "/agent/v1/health")) {
             // 诚实上报：cpu_cores 取实际值，不再硬编码
             const cores = std.Thread.getCpuCount() catch 0;
-            var buf: [256]u8 = undefined;
+            global_agent_state.acquire();
+            const busy = global_agent_state.busyCountLocked();
+            global_agent_state.release();
+            var buf: [384]u8 = undefined;
             const fallback = "{\"status\":\"HEALTHY\",\"role\":\"LOAD_GENERATOR\"}";
-            const json = std.fmt.bufPrint(&buf, "{{\"status\":\"HEALTHY\",\"role\":\"LOAD_GENERATOR\",\"cpu_cores\":{d},\"port\":{d}}}", .{ cores, global_agent_state.port }) catch fallback;
+            const json = std.fmt.bufPrint(&buf, "{{\"status\":\"HEALTHY\",\"role\":\"LOAD_GENERATOR\",\"cpu_cores\":{d},\"port\":{d},\"git_sha\":\"{s}\",\"max_tasks\":{d},\"busy_tasks\":{d}}}", .{ cores, global_agent_state.port, build_options.git_sha, global_agent_state.max_tasks, busy }) catch fallback;
             return sendAgentJson(fd, 200, json);
         } else if (std.mem.startsWith(u8, path, "/agent/v1/task/status")) {
             // 带 ?task=<id> 定位具体槽；不带 id 时读"最近一次分配的槽"。
-            // cluster.zig 的轮询正是不带 id 的形态，max_tasks=1 下与旧单槽输出等价。
             // 已完成任务把子进程的完整 JSON 报告一并回传：分布式聚合需要
             // latency_buckets/latency_stats 才能算出真实分位。
             global_agent_state.acquire();
             defer global_agent_state.release();
-            const cur = blk: {
-                break :blk if (parseTaskIdParam(path)) |id|
-                    global_agent_state.findSlotLocked(id) orelse global_agent_state.primarySlotLocked()
-                else
-                    global_agent_state.primarySlotLocked();
-            };
+            const want_id = parseTaskIdParam(path) catch return sendAgentJson(fd, 400, "{\"status\":\"error\",\"message\":\"invalid task id\"}");
+            const cur = if (want_id) |id|
+                global_agent_state.findSlotLocked(id) orelse return sendAgentJson(fd, 404, "{\"status\":\"error\",\"message\":\"task not found\"}")
+            else
+                global_agent_state.primarySlotLocked();
+            const cursor = parseSampleCursor(path) catch return sendAgentJson(fd, 400, "{\"status\":\"error\",\"message\":\"invalid sample cursor\"}");
+            const sample_page = if (cursor) |offset| blk: {
+                const sample_fd = cur.sample_fd orelse break :blk null;
+                break :blk try readSamplePage(allocator, sample_fd, offset);
+            } else null;
+            defer if (sample_page) |page| allocator.free(page);
             var report_field: ?[]u8 = null;
             defer if (report_field) |rf| allocator.free(rf);
             if (cur.report_buf.len > 0) {
                 report_field = try std.fmt.allocPrint(allocator, ",\"report\":{s}", .{cur.report_buf});
             }
+            var sample_buffer: [2 * timeseries.max_histogram_row_bytes]u8 = undefined;
+            const tail = if (cur.sample_fd) |sample_fd| latestSample(sample_fd, &sample_buffer) else null;
+            const budget_exceeded = if (tail) |line| std.mem.eql(u8, line, std.mem.trimEnd(u8, timeseries.budget_marker, "\n")) else false;
+            const sample = if (budget_exceeded) null else tail;
+            const sample_loss = if (budget_exceeded)
+                timeseries.SampleLoss.budget_exceeded
+            else if (cur.sample_fd != null and !cur.running and tail == null)
+                timeseries.SampleLoss.spool_unavailable
+            else
+                cur.sample_loss;
+            const phase = if (sample) |row| readPhaseTag(row) else null;
             const tasks_json = try renderTaskList(allocator);
             defer allocator.free(tasks_json);
-            const resp_json = try std.fmt.allocPrint(allocator, "{{\"status\":\"{s}\",\"running\":{any},\"qps\":{d:.1},\"p50_ms\":{d:.2},\"p99_ms\":{d:.2},\"errors\":{d},\"git_sha\":\"{s}\",\"task_id\":{d},\"max_tasks\":{d},\"busy_tasks\":{d},\"tasks\":{s}{s}}}", .{
+            const resp_json = try std.fmt.allocPrint(allocator, "{{\"status\":\"{s}\",\"running\":{any},\"stop_requested\":{any},\"qps\":{d:.1},\"p50_ms\":{d:.2},\"p99_ms\":{d:.2},\"errors\":{d},\"git_sha\":\"{s}\",\"task_id\":{d},\"max_tasks\":{d},\"busy_tasks\":{d},\"tasks\":{s},\"phase\":{s},\"sample\":{s},\"sample_page\":{s},\"sample_loss\":{s},\"wall_clock_ns\":{d}{s}}}", .{
                 @tagName(cur.status),
                 cur.running,
+                cur.running and cur.stop_requested.load(.acquire),
                 cur.qps,
                 cur.p50_ms,
                 cur.p99_ms,
@@ -412,6 +470,13 @@ fn handleAgentRpc(allocator: std.mem.Allocator, fd: c_int) !void {
                 global_agent_state.max_tasks,
                 global_agent_state.busyCountLocked(),
                 tasks_json,
+                phase orelse "null",
+                if (phase == null) sample orelse "null" else "null",
+                sample_page orelse "null",
+                if (sample_loss) |loss| switch (loss) {
+                    inline else => |value| "\"" ++ @tagName(value) ++ "\"",
+                } else "null",
+                time.wallNs(),
                 if (report_field) |rf| rf else "",
             });
             defer allocator.free(resp_json);
@@ -419,37 +484,36 @@ fn handleAgentRpc(allocator: std.mem.Allocator, fd: c_int) !void {
         }
     } else if (std.mem.eql(u8, method, "POST")) {
         // P3-16: 鉴权检查——如果配置了 API Token，验证 Authorization 头
-        if (global_agent_state.api_token != null) {
-            const expected = global_agent_state.api_token.?;
-            const auth_header = "Authorization: Bearer ";
-            if (std.mem.indexOf(u8, req, auth_header)) |ah_idx| {
-                const tok_start = ah_idx + auth_header.len;
-                const tok_end = std.mem.indexOfScalar(u8, req[tok_start..], '\r') orelse tok_start;
-                const provided = req[tok_start .. tok_start + @min(tok_end, req.len - tok_start)];
-                if (!security.tokenEquals(expected, provided)) {
-                    return sendAgentJson(fd, 401, "{\"status\":\"error\",\"message\":\"invalid api token\"}");
-                }
-            } else {
+        if (global_agent_state.api_token) |expected| {
+            const raw = http_request.header(req, "authorization") orelse
                 return sendAgentJson(fd, 401, "{\"status\":\"error\",\"message\":\"missing authorization header\"}");
+            if (!std.ascii.startsWithIgnoreCase(raw, "Bearer ") or !security.tokenEquals(expected, raw[7..])) {
+                return sendAgentJson(fd, 401, "{\"status\":\"error\",\"message\":\"invalid api token\"}");
             }
         }
 
+        if (std.mem.eql(u8, path, "/agent/v1/probe/source")) return handleSourceProbe(fd, req);
         if (std.mem.startsWith(u8, path, "/agent/v1/task/dispatch")) {
             return handleDispatch(allocator, fd, req);
         } else if (std.mem.startsWith(u8, path, "/agent/v1/task/stop")) {
             // 带 ?task=<id> 只停那一个槽；不带 id 停全部占用中的槽。
             // 旧实现是全局 bool，多任务下停 A 会连带杀掉 B（评审 P2-10）。
-            const want_id = parseTaskIdParam(path);
+            const want_id = parseTaskIdParam(path) catch return sendAgentJson(fd, 400, "{\"status\":\"error\",\"message\":\"invalid task id\"}");
             global_agent_state.acquire();
             var stopped: usize = 0;
             if (want_id) |id| {
                 if (global_agent_state.findSlotLocked(id)) |sl| {
-                    requestStopLocked(sl);
-                    stopped += 1;
+                    if (sl.running) {
+                        requestStopLocked(sl);
+                        stopped += 1;
+                    }
+                } else {
+                    global_agent_state.release();
+                    return sendAgentJson(fd, 404, "{\"status\":\"error\",\"message\":\"task not found\"}");
                 }
             } else {
                 for (&global_agent_state.slots) |*sl| {
-                    if (sl.running or sl.thread_alive) {
+                    if (sl.running) {
                         requestStopLocked(sl);
                         stopped += 1;
                     }
@@ -459,8 +523,8 @@ fn handleAgentRpc(allocator: std.mem.Allocator, fd: c_int) !void {
             global_agent_state.release();
 
             var sbuf: [128]u8 = undefined;
-            const resp = std.fmt.bufPrint(&sbuf, "{{\"status\":\"STOPPED\",\"stopped_tasks\":{d},\"busy_tasks\":{d}}}", .{ stopped, busy_after }) catch
-                "{\"status\":\"STOPPED\",\"message\":\"Task halt requested\"}";
+            const resp = std.fmt.bufPrint(&sbuf, "{{\"status\":\"STOP_REQUESTED\",\"stopped_tasks\":{d},\"busy_tasks\":{d}}}", .{ stopped, busy_after }) catch
+                "{\"status\":\"STOP_REQUESTED\",\"message\":\"Task halt requested\"}";
             return sendAgentJson(fd, 200, resp);
         }
     }
@@ -500,7 +564,8 @@ fn handleDispatch(allocator: std.mem.Allocator, fd: c_int, req: []const u8) !voi
         return sendAgentJson(fd, 429, gmsg);
     }
     const slot = &global_agent_state.slots[slot_idx.?];
-    resetSlotLocked(slot, global_agent_state.next_id);
+    const task_id = global_agent_state.next_id;
+    resetSlotLocked(slot, task_id);
     global_agent_state.next_id += 1;
     slot.status = .SCHEDULED;
     slot.running = true;
@@ -509,6 +574,15 @@ fn handleDispatch(allocator: std.mem.Allocator, fd: c_int, req: []const u8) !voi
     slot.concurrency = spec.concurrency;
     slot.duration_s = spec.duration_s;
     global_agent_state.release();
+
+    var handed_off = false;
+    defer if (!handed_off) {
+        global_agent_state.acquire();
+        slot.running = false;
+        slot.thread_alive = false;
+        slot.status = .FAILED;
+        global_agent_state.release();
+    };
 
     // 复制到长生命周期堆，交给后台线程（arena 会在本帧返回后失效）
     const owned_url = allocator.dupe(u8, spec.target_url) catch return sendAgentJson(fd, 500, "{\"status\":\"error\",\"message\":\"oom\"}");
@@ -540,23 +614,21 @@ fn handleDispatch(allocator: std.mem.Allocator, fd: c_int, req: []const u8) !voi
     }
     owned_spec.extra_args = owned_extra;
 
-    _ = std.Thread.spawn(.{}, runAgentTaskThread, .{ allocator, owned_url, owned_proto, owned_spec, slot }) catch {
+    const thread = std.Thread.spawn(.{}, runAgentTaskThread, .{ allocator, owned_url, owned_proto, owned_spec, slot }) catch {
         for (owned_extra) |a| allocator.free(a);
         if (owned_extra.len > 0) allocator.free(owned_extra);
         allocator.free(owned_url);
         allocator.free(owned_proto);
-        global_agent_state.acquire();
-        slot.running = false;
-        slot.thread_alive = false;
-        slot.status = .FAILED;
-        global_agent_state.release();
         return sendAgentJson(fd, 500, "{\"status\":\"error\",\"message\":\"failed to spawn task thread\"}");
     };
+
+    handed_off = true;
+    thread.detach();
 
     // 202 Accepted：任务已调度（等待 T0 栅栏后真实执行），绝不伪造完成指标。
     // 回带 task_id：多任务并发时调用方要靠它区分 stop/status 的目标槽。
     var rbuf: [256]u8 = undefined;
-    const r202 = std.fmt.bufPrint(&rbuf, "{{\"status\":\"ACCEPTED\",\"state\":\"SCHEDULED\",\"task_id\":{d},\"message\":\"task scheduled; await T0 barrier then run real benchmark (poll /agent/v1/task/status?task={d})\"}}", .{ slot.id, slot.id }) catch
+    const r202 = std.fmt.bufPrint(&rbuf, "{{\"status\":\"ACCEPTED\",\"state\":\"SCHEDULED\",\"task_id\":{d},\"message\":\"task scheduled; await T0 barrier then run real benchmark (poll /agent/v1/task/status?task={d})\"}}", .{ task_id, task_id }) catch
         "{\"status\":\"ACCEPTED\",\"state\":\"SCHEDULED\"}";
     return sendAgentJson(fd, 202, r202);
 }
@@ -574,6 +646,7 @@ fn runAgentTaskThread(allocator: std.mem.Allocator, url: []const u8, proto: []co
     defer {
         global_agent_state.acquire();
         slot.thread_alive = false;
+        if (slot.sample_fd != null) slot.sample_release_ns = time.nanoTimestamp() +| global_agent_state.sample_ttl_ns;
         global_agent_state.release();
     }
 
@@ -599,6 +672,11 @@ fn runAgentTaskThread(allocator: std.mem.Allocator, url: []const u8, proto: []co
                 return;
             }
         }
+    }
+
+    if (slot.stop_requested.load(.acquire)) {
+        markStopped(slot);
+        return;
     }
 
     global_agent_state.acquire();
@@ -628,7 +706,7 @@ fn runAgentTaskThread(allocator: std.mem.Allocator, url: []const u8, proto: []co
     const c_str = std.fmt.bufPrint(&c_buf, "{d}", .{spec.concurrency}) catch "1000";
     const threads = if (spec.threads > 0) spec.threads else @max(1, @min(spec.concurrency, 8));
     const t_str = std.fmt.bufPrint(&t_buf, "{d}", .{threads}) catch "1";
-    const d_str = std.fmt.bufPrint(&d_buf, "{d:.1}", .{spec.duration_s}) catch "10.0";
+    const d_str = std.fmt.bufPrint(&d_buf, "{d:.3}s", .{spec.duration_s}) catch "10s";
     const s_str = std.fmt.bufPrint(&s_buf, "{d}", .{spec.streams}) catch "1";
 
     argv_buf[i] = "-c";
@@ -656,13 +734,32 @@ fn runAgentTaskThread(allocator: std.mem.Allocator, url: []const u8, proto: []co
         i += 1;
         _ = p_str;
     }
-    if (i + spec.extra_args.len + 1 > argv_buf.len) {
+    var spool_path_buf: [64]u8 = undefined;
+    var spool_budget_buf: [32]u8 = undefined;
+    if (i + spec.extra_args.len + 1 + @as(usize, if (spec.live_samples) 3 else 0) > argv_buf.len) {
         markFailed(slot);
         return;
     }
     for (spec.extra_args) |a| {
         argv_buf[i] = a;
         i += 1;
+    }
+    if (spec.live_samples) {
+        if (openSampleSpool()) |sample_fd| {
+            const spool_path = std.fmt.bufPrint(&spool_path_buf, "/proc/{d}/fd/{d}", .{ c.getpid(), sample_fd }) catch unreachable; // unreachable-proof: two decimal c_int values and prefix fit 64 bytes
+            const spool_budget = std.fmt.bufPrint(&spool_budget_buf, "{d}", .{global_agent_state.sample_max_bytes}) catch unreachable; // unreachable-proof: configured budget has at most ten digits
+            global_agent_state.acquire();
+            slot.sample_fd = sample_fd;
+            global_agent_state.release();
+            argv_buf[i] = "--timeseries-spool";
+            argv_buf[i + 1] = spool_path;
+            argv_buf[i + 2] = spool_budget;
+            i += 3;
+        } else {
+            global_agent_state.acquire();
+            slot.sample_loss = .spool_unavailable;
+            global_agent_state.release();
+        }
     }
     argv_buf[i] = "--json";
     i += 1;
@@ -673,26 +770,23 @@ fn runAgentTaskThread(allocator: std.mem.Allocator, url: []const u8, proto: []co
     defer threaded.deinit();
     const io = threaded.io();
 
-    const result = std.process.run(allocator, io, .{
-        .argv = argv,
-        .stdout_limit = .limited(16 * 1024 * 1024),
-        .stderr_limit = .limited(1024 * 1024),
-    }) catch {
+    const result = remote_exec.runCancelable(allocator, io, argv, &slot.stop_requested, .signal, 16 * 1024 * 1024, 1024 * 1024) catch {
         markFailed(slot);
         return;
     };
     defer allocator.free(result.stdout);
-    defer if (result.stderr.len > 0) allocator.free(result.stderr);
+    defer allocator.free(result.stderr);
 
-    switch (result.term) {
-        .exited => |code| if (code != 0) {
-            markFailed(slot);
-            return;
-        },
+    const exit_code = switch (result.term) {
+        .exited => |code| code,
         else => {
             markFailed(slot);
             return;
         },
+    };
+    if (exit_code != 0 and exit_code != 2) {
+        markFailed(slot);
+        return;
     }
 
     // 解析真实 JSON 指标
@@ -724,7 +818,7 @@ fn runAgentTaskThread(allocator: std.mem.Allocator, url: []const u8, proto: []co
 
     global_agent_state.acquire();
     slot.running = false;
-    slot.status = .COMPLETED;
+    slot.status = if (slot.stop_requested.load(.acquire)) .STOPPED else if (exit_code == 0) .COMPLETED else .FAILED;
     slot.qps = qps;
     slot.p50_ms = p50;
     slot.p99_ms = p99;
@@ -752,24 +846,24 @@ fn storeReportLocked(slot: *TaskSlot, report: []const u8) void {
 fn markFailed(slot: *TaskSlot) void {
     global_agent_state.acquire();
     slot.running = false;
-    slot.status = .FAILED;
+    slot.status = if (slot.stop_requested.load(.acquire)) .STOPPED else .FAILED;
     global_agent_state.release();
 }
 
 fn markStopped(slot: *TaskSlot) void {
     global_agent_state.acquire();
     slot.running = false;
-    slot.status = .COMPLETED;
+    slot.status = .STOPPED;
     global_agent_state.release();
 }
 
-/// 置停止位并立刻落终态（须持锁）：编排侧轮询要尽快看到非 RUNNING，
-/// 但槽本身要等线程自己把 thread_alive 清掉才可复用。
+/// Signal the task while retaining its slot until the child exits and reports.
 fn requestStopLocked(slot: *TaskSlot) void {
+    if (!slot.running) return;
     slot.stop_requested.store(true, .release);
-    if (slot.running) {
+    if (!slot.thread_alive) {
         slot.running = false;
-        slot.status = .COMPLETED;
+        slot.status = .STOPPED;
     }
 }
 
@@ -778,7 +872,7 @@ fn requestStopLocked(slot: *TaskSlot) void {
 const ShutdownDrain = struct { inflight: usize = 0, leftover: usize = 0 };
 
 /// 排空预算：够 engine 侧在 tick 点落终态并写完报表，又不至于拖住 systemd 停机。
-const SHUTDOWN_DRAIN_BUDGET_NS: u64 = 5_000_000_000;
+const SHUTDOWN_DRAIN_BUDGET_NS: u64 = 8_000_000_000;
 const SHUTDOWN_DRAIN_STEP_NS: u64 = 100_000_000;
 
 /// SIGTERM/SIGINT 停机排空（评审 P2-11）：单元里 KillSignal=SIGTERM 后，旧行为是
@@ -817,20 +911,86 @@ fn drainRunningSlots() ShutdownDrain {
 /// 不重置就会让编排侧读到串槽数据。
 fn resetSlotLocked(slot: *TaskSlot, id: u64) void {
     if (slot.report_buf.len > 0) std.c.free(slot.report_buf.ptr);
+    closeSample(slot);
     slot.* = .{ .id = id };
 }
 
-/// 从请求路径解析 ?task=<id>；无 query 或非法 → null（走默认槽，保持旧契约）
-fn parseTaskIdParam(path: []const u8) ?u64 {
+fn closeSample(slot: *TaskSlot) void {
+    if (slot.sample_fd) |fd| _ = c.close(fd);
+    slot.sample_fd = null;
+}
+
+fn openSampleSpool() ?c_int {
+    var path = "/tmp/zlbench-agent-sample-XXXXXX".*;
+    const fd = mkostemp(&path, c.O_CLOEXEC);
+    if (fd < 0) return null;
+    if (c.unlink(&path) != 0) {
+        _ = c.close(fd);
+        return null;
+    }
+    return fd;
+}
+
+fn resolveSampleSetting(name: [*:0]const u8, default: usize, min: usize, max: usize) usize {
+    const raw = c.getenv(name) orelse return default;
+    const value = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch return default;
+    return std.math.clamp(value, min, max);
+}
+
+fn parseSampleCursor(path: []const u8) !?u64 {
+    const query = std.mem.indexOfScalar(u8, path, '?') orelse return null;
+    var items = std.mem.splitScalar(u8, path[query + 1 ..], '&');
+    const key = "sample_cursor=";
+    var result: ?u64 = null;
+    while (items.next()) |item| {
+        if (!std.mem.startsWith(u8, item, key)) continue;
+        if (result != null) return error.DuplicateCursor;
+        result = try std.fmt.parseInt(u64, item[key.len..], 10);
+    }
+    return result;
+}
+
+fn readSamplePage(allocator: std.mem.Allocator, fd: c_int, cursor: u64) !?[]u8 {
+    const end = c.lseek(fd, 0, c.SEEK_END);
+    if (end < 0 or cursor > @as(u64, @intCast(end))) return null;
+    var bytes: [4 * timeseries.max_histogram_row_bytes]u8 = undefined;
+    const wanted = @min(bytes.len, @as(usize, @intCast(@as(u64, @intCast(end)) - cursor)));
+    const read = c.pread(fd, &bytes, wanted, @intCast(cursor));
+    if (read < 0) return null;
+    const count: usize = @intCast(read);
+    const complete = if (std.mem.lastIndexOfScalar(u8, bytes[0..count], '\n')) |last| last + 1 else 0;
+    if (complete == 0 and count == bytes.len) return null;
+    const next = cursor + complete;
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.print(allocator, "{{\"next_cursor\":{d},\"more\":{any},\"items\":[", .{ next, complete > 0 and count == bytes.len and next < @as(u64, @intCast(end)) });
+    var lines = std.mem.splitScalar(u8, bytes[0..complete], '\n');
+    var first = true;
+    while (lines.next()) |line| {
+        if (line.len < 2 or line[0] != '{' or line[line.len - 1] != '}') continue;
+        if (!first) try out.append(allocator, ',');
+        try out.appendSlice(allocator, line);
+        first = false;
+    }
+    try out.appendSlice(allocator, "]}");
+    return try out.toOwnedSlice(allocator);
+}
+
+/// An absent ID preserves the legacy default. A malformed ID must never select it.
+fn parseTaskIdParam(path: []const u8) error{InvalidTaskId}!?u64 {
     const q = std.mem.indexOfScalar(u8, path, '?') orelse return null;
     var it = std.mem.splitScalar(u8, path[q + 1 ..], '&');
     const key = "task=";
+    var result: ?u64 = null;
     while (it.next()) |kv| {
-        if (std.mem.startsWith(u8, kv, key)) {
-            return std.fmt.parseInt(u64, kv[key.len..], 10) catch null;
-        }
+        if (std.mem.eql(u8, kv, "task")) return error.InvalidTaskId;
+        if (!std.mem.startsWith(u8, kv, key)) continue;
+        if (result != null) return error.InvalidTaskId;
+        const id = std.fmt.parseInt(u64, kv[key.len..], 10) catch return error.InvalidTaskId;
+        if (id == 0) return error.InvalidTaskId;
+        result = id;
     }
-    return null;
+    return result;
 }
 
 /// 列出全部已使用槽的摘要，供多任务观测。旧解析只读顶层字段，多出来的键被忽略，
@@ -856,18 +1016,66 @@ fn renderTaskList(allocator: std.mem.Allocator) ![]u8 {
     return list.toOwnedSlice(allocator);
 }
 
+fn readPhaseTag(line: []const u8) ?[]const u8 {
+    inline for (.{ "scheduled", "warming_up", "measuring", "draining", "stopping" }) |phase| {
+        if (std.mem.eql(u8, line, std.fmt.comptimePrint("{{\"phase\":\"{s}\"}}", .{phase}))) return std.fmt.comptimePrint("\"{s}\"", .{phase});
+    }
+    return null;
+}
+
+fn latestSample(fd: c_int, buf: []u8) ?[]const u8 {
+    const end = c.lseek(fd, 0, c.SEEK_END);
+    if (end <= 0) return null;
+    const start = @max(0, end - @as(c_long, @intCast(buf.len)));
+    const count = c.pread(fd, buf.ptr, buf.len, start);
+    if (count <= 0) return null;
+    const bytes = buf[0..@intCast(count)];
+    const last = std.mem.lastIndexOfScalar(u8, bytes, '\n') orelse return null;
+    const prev = std.mem.lastIndexOfScalar(u8, bytes[0..last], '\n');
+    if (prev == null and start != 0) return null;
+    const line = bytes[if (prev) |n| n + 1 else 0..last];
+    if (line.len < 2 or line[0] != '{' or line[line.len - 1] != '}') return null;
+    return line;
+}
+
+fn handleSourceProbe(fd: c_int, req: []const u8) !void {
+    const header_end = std.mem.indexOf(u8, req, "\r\n\r\n") orelse return error.InvalidRequest;
+    const ip = req[header_end + 4 ..];
+    const invalid = "{\"status\":\"error\",\"message\":\"expected an IPv4 or IPv6 literal\"}";
+    if (std.mem.indexOfScalar(u8, ip, 0) != null) return sendAgentJson(fd, 400, invalid);
+    const source = address.parseBindLiteral(ip) orelse return sendAgentJson(fd, 400, invalid);
+
+    const sock = c.socket(source.family(), c.SOCK_STREAM | c.SOCK_CLOEXEC, 0);
+    if (sock < 0) return sendAgentJson(fd, 500, "{\"status\":\"error\",\"message\":\"probe socket unavailable\"}");
+    defer _ = c.close(sock);
+    const bound = c.bind(sock, @ptrCast(&source.sa), source.len) == 0;
+    return sendAgentJson(fd, 200, if (bound) "{\"source_present\":true}" else "{\"source_present\":false}");
+}
+
 fn sendAgentJson(fd: c_int, code: u16, json: []const u8) !void {
     var hdr_buf: [256]u8 = undefined;
     const status_text = switch (code) {
         200 => "OK",
         202 => "Accepted",
         400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
         429 => "Too Many Requests",
         else => "Internal Server Error",
     };
     const hdr = try std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 {d} {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ code, status_text, json.len });
-    _ = c.send(fd, hdr.ptr, hdr.len, 0);
-    _ = c.send(fd, json.ptr, json.len, 0);
+    try sendAll(fd, hdr);
+    try sendAll(fd, json);
+}
+
+fn sendAll(fd: c_int, bytes: []const u8) !void {
+    var sent: usize = 0;
+    while (sent < bytes.len) {
+        const n = c.send(fd, bytes[sent..].ptr, bytes.len - sent, c.MSG_NOSIGNAL);
+        if (n < 0 and std.c._errno().* == c.EINTR) continue;
+        if (n <= 0) return error.ResponseSendFailed;
+        sent += @intCast(n);
+    }
 }
 
 /// 通过 /proc/self/exe 读取自身可执行路径（Linux），用于以子进程方式复用完整 run 引擎
@@ -967,7 +1175,7 @@ test "agent: drainRunningSlots stops running tasks before shutdown" {
     defer st.release();
     try std.testing.expect(!st.slots[2].running);
     try std.testing.expect(st.slots[2].stop_requested.load(.acquire));
-    try std.testing.expectEqual(AgentTaskStatus.COMPLETED, st.slots[2].status);
+    try std.testing.expectEqual(AgentTaskStatus.STOPPED, st.slots[2].status);
     resetSlotsForTest(st);
 }
 
@@ -1025,11 +1233,12 @@ test "agent: agent stop targets one slot by id and never touches siblings" {
     requestStopLocked(&st.slots[0]);
     try std.testing.expect(st.slots[0].stop_requested.load(.acquire));
     try std.testing.expect(!st.slots[1].stop_requested.load(.acquire));
-    try std.testing.expectEqual(AgentTaskStatus.COMPLETED, st.slots[0].status);
+    try std.testing.expectEqual(AgentTaskStatus.RUNNING, st.slots[0].status);
     try std.testing.expectEqual(AgentTaskStatus.RUNNING, st.slots[1].status);
-    // 终态立刻可见，但槽要等线程收尾才释放（busy 仍算 2）
-    try std.testing.expect(!st.slots[0].running);
+    // The slot remains active until its worker stores the terminal report.
+    try std.testing.expect(st.slots[0].running);
     try std.testing.expectEqual(@as(usize, 2), st.busyCountLocked());
+    st.slots[0].running = false;
     st.slots[0].thread_alive = false;
     try std.testing.expectEqual(@as(usize, 1), st.busyCountLocked());
     resetSlotsForTest(st);
@@ -1065,13 +1274,15 @@ test "agent: resolveMaxTasks clamps into [1, MAX_TASK_SLOTS] and keeps CLI prece
     try std.testing.expectEqual(@as(usize, MAX_TASK_SLOTS), resolveMaxTasks(MAX_TASK_SLOTS + 100));
 }
 
-test "agent: parseTaskIdParam reads query and ignores junk" {
-    try std.testing.expectEqual(@as(?u64, null), parseTaskIdParam("/agent/v1/task/status"));
-    try std.testing.expectEqual(@as(?u64, 42), parseTaskIdParam("/agent/v1/task/status?task=42"));
-    try std.testing.expectEqual(@as(?u64, 7), parseTaskIdParam("/agent/v1/task/stop?foo=1&task=7&bar=2"));
-    // 非法 id 必须回 null 走默认槽，不能停错槽
-    try std.testing.expectEqual(@as(?u64, null), parseTaskIdParam("/agent/v1/task/stop?task=abc"));
-    try std.testing.expectEqual(@as(?u64, null), parseTaskIdParam("/agent/v1/task/stop?task="));
+test "agent: only an absent task ID selects the default" {
+    try std.testing.expectEqual(@as(?u64, null), try parseTaskIdParam("/agent/v1/task/status"));
+    try std.testing.expectEqual(@as(?u64, 42), try parseTaskIdParam("/agent/v1/task/status?task=42"));
+    try std.testing.expectEqual(@as(?u64, 7), try parseTaskIdParam("/agent/v1/task/stop?foo=1&task=7&bar=2"));
+    for ([_][]const u8{ "abc", "", "0", "1&task=2" }) |param| {
+        var buf: [128]u8 = undefined;
+        const path = try std.fmt.bufPrint(&buf, "/agent/v1/task/stop?task={s}", .{param});
+        try std.testing.expectError(error.InvalidTaskId, parseTaskIdParam(path));
+    }
 }
 
 /// 测试专用：把全局槽复位，避免用例间串状态（report_buf 归 c_allocator，

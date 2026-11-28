@@ -175,6 +175,7 @@ pub const Http2Conn = struct {
             .data = data,
             .diag_enabled = h2_diag.enabled(),
         };
+        errdefer allocator.free(conn.stream_slots);
 
         conn.recv_buf = try allocator.alloc(u8, conn_fsm.recv_buf_initial);
         errdefer allocator.free(conn.recv_buf);

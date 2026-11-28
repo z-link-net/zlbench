@@ -13,8 +13,10 @@ ZLBENCH_API_TOKEN=<token> ./zig-out/bin/zlbench ui --port 8091 --host 0.0.0.0   
 ```
 
 - 嵌入式**暗黑玻璃拟态 SPA**，60FPS Canvas 实时波形，在线下发/终止压测、指标监控、日志追溯。
-- 静态资源（`/`、`/assets/*`）**优先从文件系统热更新读取**，失败回退到嵌入版本
-  （`webui/static.zig::INDEX_HTML`）。
+- 静态资源（`/`、`/assets/*`、`/styles.css`、`/js/*`）**优先从文件系统热更新读取**，
+  失败回退到编译期嵌入版本。页面使用相对路径引用资源，因此 IDE/子路径预览也能加载；
+  前端已拆分为 `src/webui/assets/index.html` + `styles.css` + `js/*.js`（ES Modules），
+  嵌入副本由 `webui/static.zig` 的 `@embedFile` 生成，不再维护第二份手写 HTML。
 - 分层实现见 [架构总览](01-architecture.md) §4。
 
 ### HTTP 端点（`webui/routes.zig`）

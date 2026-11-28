@@ -176,7 +176,6 @@ pub fn recvStreamDataCallback(
     user_data: ?*anyopaque,
     stream_user_data: ?*anyopaque,
 ) callconv(.c) c_int {
-    _ = stream_user_data;
     if (user_data == null) return 0;
     const self: *Http3Conn = @ptrCast(@alignCast(user_data.?));
 
@@ -209,31 +208,30 @@ pub fn recvStreamDataCallback(
         return 0;
     }
 
+    const slot = Http3Conn.callbackSlot(stream_id, stream_user_data) orelse return 0;
     // 检查 FIN 标志位
     if ((flags & c.NGTCP2_STREAM_DATA_FLAG_FIN) != 0) {
         const slice = if (data != null and datalen > 0) data[0..datalen] else &.{};
         if (self.metrics) |m| {
-            const slot = self.findSlot(stream_id) orelse return 0;
             if (offset != slot.recv_offset) {
-                self.completeStream(stream_id, 0, m);
+                self.completeStream(slot, 0, m);
                 return 0;
             }
             slot.recv_offset += datalen;
             const status = slot.response.feedWithDyn(slice, true, self.allocator, &self.qpack_dyn_table) catch {
-                self.completeStream(stream_id, 0, m);
+                self.completeStream(slot, 0, m);
                 return 0;
             };
-            self.completeStream(stream_id, status orelse 0, m);
+            self.completeStream(slot, status orelse 0, m);
         }
     } else if (datalen > 0 and data != null) {
-        const slot = self.findSlot(stream_id) orelse return 0;
         if (offset != slot.recv_offset) {
-            if (self.metrics) |m| self.completeStream(stream_id, 0, m);
+            if (self.metrics) |m| self.completeStream(slot, 0, m);
             return 0;
         }
         slot.recv_offset += datalen;
         _ = slot.response.feedWithDyn(data[0..datalen], false, self.allocator, &self.qpack_dyn_table) catch {
-            if (self.metrics) |m| self.completeStream(stream_id, 0, m);
+            if (self.metrics) |m| self.completeStream(slot, 0, m);
             return 0;
         };
     }
@@ -268,7 +266,6 @@ pub fn streamCloseCallback(
 ) callconv(.c) c_int {
     _ = flags;
     _ = app_error_code;
-    _ = stream_user_data;
     if (conn) |c_conn| {
         if ((stream_id & 0x03) == 0) {
             c.ngtcp2_conn_extend_max_streams_bidi(c_conn, 1);
@@ -276,11 +273,8 @@ pub fn streamCloseCallback(
     }
     if (user_data) |ud| {
         const self: *Http3Conn = @ptrCast(@alignCast(ud));
-        if ((stream_id & 0x03) == 0) {
-            if (self.metrics) |m| {
-                self.completeStream(stream_id, 0, m);
-            }
-        }
+        const slot = Http3Conn.callbackSlot(stream_id, stream_user_data) orelse return 0;
+        if (self.metrics) |m| self.completeStream(slot, 0, m);
     }
     return 0;
 }

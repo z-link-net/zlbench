@@ -1,12 +1,14 @@
 const std = @import("std");
 pub const cli = @import("../cli.zig");
-pub const config_mod = @import("../config/config.zig");
 pub const runner = @import("../scenarios/runner.zig");
 pub const cluster = @import("../orchestrator/cluster.zig");
 pub const metrics_mod = @import("../stats/metrics.zig");
 pub const time = @import("../stats/time.zig");
 pub const security = @import("../security/guard.zig");
 const job_store = @import("job_store.zig");
+const http_util = @import("http_util.zig");
+const live_aggregate = @import("live_aggregate.zig");
+const soak_report = @import("soak_report.zig");
 
 const c = @cImport({
     @cInclude("sys/types.h");
@@ -29,6 +31,7 @@ pub const JobStatus = enum {
     RUNNING,
     COMPLETED,
     FAILED,
+    CANCELLED,
 
     pub fn asString(self: JobStatus) []const u8 {
         return switch (self) {
@@ -36,6 +39,7 @@ pub const JobStatus = enum {
             .RUNNING => "RUNNING",
             .COMPLETED => "COMPLETED",
             .FAILED => "FAILED",
+            .CANCELLED => "CANCELLED",
         };
     }
 };
@@ -58,6 +62,9 @@ pub const BenchmarkJob = struct {
     max_error_rate: f64 = 0.5,
     status: JobStatus = .QUEUED,
     sla_pass: bool = false,
+    sample_valid: ?bool = null,
+    reason_buf: [96]u8 = undefined,
+    reason_len: usize = 0,
     qps: f64 = 0.0,
     mb_s: f64 = 0.0,
     p50_ms: f64 = 0.0,
@@ -71,6 +78,30 @@ pub const BenchmarkJob = struct {
     elapsed_s: f64 = 0.0,
     created_at_s: i64 = 0,
     last_agg: ?metrics_mod.AggregatedMetrics = null,
+    endpoint_json: ?[]u8 = null,
+    run_config_json: ?[]u8 = null,
+    soak_json: ?[]u8 = null,
+    soak_verdict: ?soak_report.Verdict = null,
+    overall_sla_pass: ?bool = null,
+
+    pub fn protocol(self: *const BenchmarkJob) []const u8 {
+        return self.protocol_buf[0..self.protocol_len];
+    }
+
+    pub fn reportMetrics(self: *const BenchmarkJob) metrics_mod.AggregatedMetrics {
+        return self.last_agg orelse .{
+            .concurrency = self.concurrency,
+            .duration_s = self.elapsed_s,
+            .qps = self.qps,
+            .valid = self.sample_valid orelse false,
+            .validity_reason = self.validityReason(),
+            .aborted = self.status == .CANCELLED,
+        };
+    }
+
+    pub fn validityReason(self: *const BenchmarkJob) []const u8 {
+        return self.reason_buf[0..self.reason_len];
+    }
 
     pub fn id(self: *const BenchmarkJob) []const u8 {
         return self.job_id_buf[0..self.job_id_len];
@@ -91,9 +122,12 @@ pub const MAX_JOBS = 32;
 pub const WebUiState = struct {
     lock: FutexMutex = .{},
     running: bool = false,
-    stop_requested: bool = false,
-    current_job_id_buf: [32]u8 = [_]u8{0} ** 32,
-    current_job_id_len: usize = 0,
+    stop_requested: std.atomic.Value(bool) = .init(false),
+    live_sample: ?runner.ProgressSample = null,
+    live_phase: ?runner.Phase = null,
+    live_endpoints: std.ArrayListUnmanaged(cluster.LiveEndpoint) = .empty,
+    live_clock_out_of_budget: bool = false,
+    soak: ?soak_report.Tracker = null,
 
     jobs: [MAX_JOBS]BenchmarkJob = [_]BenchmarkJob{.{}} ** MAX_JOBS,
     job_count: usize = 0,
@@ -140,6 +174,7 @@ pub fn storeStatusOf(st: JobStatus) job_store.Status {
         .RUNNING => .RUNNING,
         .COMPLETED => .COMPLETED,
         .FAILED => .FAILED,
+        .CANCELLED => .CANCELLED,
     };
 }
 
@@ -151,14 +186,24 @@ pub fn recordOfJob(j: *const BenchmarkJob) job_store.Record {
         .project = j.project(),
         .target_url = j.targetUrl(),
         .scenario = j.scenario(),
+        .protocol = j.protocol(),
         .status = storeStatusOf(j.status),
         .sla_pass = j.sla_pass,
+        .sample_valid = j.sample_valid,
+        .validity_reason = j.validityReason(),
         .concurrency = j.concurrency,
         .duration_s = j.duration_s,
         .qps = j.qps,
         .p50_ms = j.p50_ms,
         .p90_ms = j.p90_ms,
         .p99_ms = j.p99_ms,
+        .mb_s = j.mb_s,
+        .error_rate_pct = j.error_rate_pct,
+        .endpoint_json = j.endpoint_json,
+        .run_config_json = j.run_config_json,
+        .soak_json = j.soak_json,
+        .soak_verdict = j.soak_verdict,
+        .overall_sla_pass = j.overall_sla_pass,
         .errors = j.errors,
         .total_requests = j.total_requests,
         .elapsed_s = j.elapsed_s,
@@ -184,22 +229,30 @@ pub fn fillJobFromRecord(j: *BenchmarkJob, r: *const job_store.Record) bool {
     if (!putFixedField(&j.job_id_buf, &j.job_id_len, r.job_id) or
         !putFixedField(&j.project_buf, &j.project_len, r.project) or
         !putFixedField(&j.target_url_buf, &j.target_url_len, r.target_url) or
-        !putFixedField(&j.scenario_buf, &j.scenario_len, r.scenario)) return false;
+        !putFixedField(&j.scenario_buf, &j.scenario_len, r.scenario) or
+        !putFixedField(&j.reason_buf, &j.reason_len, r.validity_reason) or
+        !putFixedField(&j.protocol_buf, &j.protocol_len, r.protocol)) return false;
     j.concurrency = r.concurrency;
     j.duration_s = r.duration_s;
     j.qps = r.qps;
     j.p50_ms = r.p50_ms;
     j.p90_ms = r.p90_ms;
     j.p99_ms = r.p99_ms;
+    j.mb_s = r.mb_s;
+    j.error_rate_pct = r.error_rate_pct;
     j.errors = r.errors;
     j.total_requests = r.total_requests;
     j.elapsed_s = r.elapsed_s;
     j.created_at_s = r.created_at_s;
     j.sla_pass = r.sla_pass;
+    j.soak_verdict = r.soak_verdict;
+    j.overall_sla_pass = r.overall_sla_pass;
+    j.sample_valid = r.sample_valid;
     // 上一个进程已经没了：非终态事实上就是没跑完，绝不能显示成"还在跑"
     j.status = switch (r.status) {
         .QUEUED, .RUNNING, .FAILED => .FAILED,
         .COMPLETED => .COMPLETED,
+        .CANCELLED => .CANCELLED,
     };
     j.last_agg = null;
     return true;
@@ -251,6 +304,12 @@ pub fn restoreJobHistory(allocator: std.mem.Allocator) usize {
             skipped += 1;
             continue;
         }
+        if (target.?.endpoint_json) |old| std.heap.page_allocator.free(old);
+        target.?.endpoint_json = restoreEndpointJson(allocator, r.endpoint_json);
+        if (target.?.run_config_json) |old| std.heap.page_allocator.free(old);
+        target.?.run_config_json = if (r.run_config_json) |source| restoreRunConfig(allocator, source) else null;
+        if (target.?.soak_json) |old| std.heap.page_allocator.free(old);
+        target.?.soak_json = if (r.soak_json) |source| restoreSoakReport(allocator, source) else null;
         if (is_new) {
             jobs.global_ui_state.job_count += 1;
             filled += 1;
@@ -264,6 +323,29 @@ pub fn restoreJobHistory(allocator: std.mem.Allocator) usize {
     }
     if (skipped > 0) std.debug.print("WARN: 任务历史有 {d} 条字段超长被跳过（未截断）\n", .{skipped});
     return filled;
+}
+
+fn restoreEndpointJson(allocator: std.mem.Allocator, json: ?[]const u8) ?[]u8 {
+    const source = json orelse return null;
+    const parsed = std.json.parseFromSlice([]const metrics_mod.PerNodeMetric, allocator, source, .{
+        .ignore_unknown_fields = true,
+    }) catch return null;
+    defer parsed.deinit();
+    return std.heap.page_allocator.dupe(u8, source) catch null;
+}
+
+fn restoreRunConfig(allocator: std.mem.Allocator, source: []const u8) ?[]u8 {
+    const parsed = std.json.parseFromSlice(SavedRun, allocator, source, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value.version != 1) return null;
+    return std.heap.page_allocator.dupe(u8, source) catch null;
+}
+
+fn restoreSoakReport(allocator: std.mem.Allocator, source: []const u8) ?[]u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, source, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    return std.heap.page_allocator.dupe(u8, source) catch null;
 }
 
 /// 并发请求计数器：限制同时处理的客户端连接数，防止恶意/误操作耗尽 fd/线程资源。
@@ -300,11 +382,21 @@ pub fn targetRejection(url: []const u8) ?[]const u8 {
     };
 }
 
-pub fn prepareConfigForUrl(allocator: std.mem.Allocator, url: []const u8, concurrency: usize, duration_s: f64) !cli.Config {
+fn prepareConfig(allocator: std.mem.Allocator, spec: ParsedJobSpec) !cli.Config {
+    const concurrency = spec.concurrency;
+    const url = spec.target_url;
     var cfg = cli.Config{
         .connections = concurrency,
-        .duration_s = duration_s,
-        .threads = @max(1, @min(concurrency, std.Thread.getCpuCount() catch 4)),
+        .duration_s = spec.duration_s,
+        .raw_url = url,
+        .proto = spec.protocol orelse return error.InvalidProtocol,
+        .verify_tls = spec.verify_tls,
+        .prefer_ipv6 = spec.prefer_ipv6,
+        .dns_resolver = spec.dns_resolver orelse return error.InvalidDnsResolver,
+        .distributed = spec.distributed,
+        .selected_nodes = if (spec.nodes.len > 0) spec.nodes else null,
+        .cancel_requested = &global_ui_state.stop_requested,
+        .threads = spec.threadCount(),
     };
     errdefer cfg.deinit(allocator);
 
@@ -316,12 +408,14 @@ pub fn prepareConfigForUrl(allocator: std.mem.Allocator, url: []const u8, concur
         cfg.target_ip = res.ip;
         cfg.target_ip_owned = res.ip;
         if (res.family == .ipv6) cfg.is_ipv6 = true;
-    } else if (cfg.dns_resolver == .posix) {
-        if (cli.resolveHostDual(allocator, cfg.url.host, false)) |res| {
-            cfg.target_ip = res.ip;
-            cfg.target_ip_owned = res.ip;
-            if (res.family == .ipv6) cfg.is_ipv6 = true;
-        } else |_| {}
+    } else if (!spec.distributed) {
+        const res = switch (cfg.dns_resolver) {
+            .posix => try cli.resolveHostDual(allocator, cfg.url.host, cfg.prefer_ipv6),
+            .zlstack => try cli.resolveHostZlstackDual(allocator, cfg.url.host, cfg.prefer_ipv6),
+        };
+        cfg.target_ip = res.ip;
+        cfg.target_ip_owned = res.ip;
+        cfg.is_ipv6 = res.family == .ipv6;
     }
 
     if (cfg.proto == .auto) {
@@ -339,91 +433,169 @@ pub fn prepareConfigForUrl(allocator: std.mem.Allocator, url: []const u8, concur
     return cfg;
 }
 
-pub fn runAsyncJobWorker(allocator: std.mem.Allocator, slot: usize, url: []const u8, conns: usize, dur: f64, max_p99: f64, min_qps: f64, max_err: f64, distributed: bool, nodes: ?[][]const u8) void {
-    // url 是 handleAsyncJobSubmit 为本线程专门 dupe 的堆拷贝，线程负责释放
-    defer allocator.free(url);
-    // nodes 同理：如非空则由线程负责逐个释放后释放数组
-    defer if (nodes) |owned| {
-        for (owned) |n| allocator.free(n);
-        allocator.free(owned);
-    };
+pub fn runAsyncJobWorker(allocator: std.mem.Allocator, owned_arena: std.heap.ArenaAllocator, slot: usize, spec: ParsedJobSpec) void {
+    var arena = owned_arena;
+    const result = runJob(allocator, slot, spec);
+    arena.deinit();
+    _ = finishJob(allocator, slot, result);
+}
 
-    var raw_cfg = prepareConfigForUrl(allocator, url, conns, dur) catch {
-        jobs.global_ui_state.lock.lock();
-        jobs.global_ui_state.running = false;
-        jobs.global_ui_state.jobs[slot].status = .FAILED;
-        persistJobLocked(&jobs.global_ui_state.jobs[slot]);
-        jobs.global_ui_state.lock.unlock();
-        return;
-    };
-    defer raw_cfg.deinit(allocator);
+pub fn executeJob(allocator: std.mem.Allocator, slot: usize, spec: ParsedJobSpec) BenchmarkJob {
+    return finishJob(allocator, slot, runJob(allocator, slot, spec));
+}
 
-    // 分布式模式：通过 SSH 远程发压机执行；非分布式：本地引擎直打
-    const agg = if (distributed) blk: {
-        var zl_cfg = config_mod.ZlbenchConfig.loadDefaultOrFile(allocator, null) catch {
-            jobs.global_ui_state.lock.lock();
-            jobs.global_ui_state.running = false;
-            jobs.global_ui_state.jobs[slot].status = .FAILED;
-            persistJobLocked(&jobs.global_ui_state.jobs[slot]);
-            jobs.global_ui_state.lock.unlock();
-            return;
+fn finishJob(allocator: std.mem.Allocator, slot: usize, result: anyerror!metrics_mod.AggregatedMetrics) BenchmarkJob {
+    global_ui_state.lock.lock();
+    defer global_ui_state.lock.unlock();
+    const job = &global_ui_state.jobs[slot];
+    const stop_requested = global_ui_state.stop_requested.load(.acquire);
+    if (result) |value| {
+        var agg = value;
+        if (agg.per_node) |nodes| {
+            job.endpoint_json = std.json.Stringify.valueAlloc(std.heap.page_allocator, nodes, .{}) catch null;
+            agg.freePerNode(allocator);
+        }
+        agg.aborted = agg.aborted or stop_requested;
+        if (!agg.aborted and global_ui_state.live_clock_out_of_budget) {
+            agg.valid = false;
+            agg.validity_reason = "generator_clock_skew";
+        }
+        applyJobResult(job, agg);
+    } else |err| {
+        const cancelled = err == error.Canceled or stop_requested;
+        job.status = if (cancelled) .CANCELLED else .FAILED;
+        job.sample_valid = false;
+        _ = putFixedField(&job.reason_buf, &job.reason_len, if (cancelled) "cancelled" else @errorName(err));
+    }
+    if (global_ui_state.soak) |*tracker| {
+        const verdict = tracker.finish(if (job.status == .COMPLETED) job.duration_s else null);
+        job.overall_sla_pass = job.sla_pass;
+        job.soak_verdict = verdict;
+        job.sla_pass = job.sla_pass and verdict == .PASS;
+        job.soak_json = tracker.toJson(std.heap.page_allocator) catch null;
+        tracker.deinit(std.heap.page_allocator);
+        global_ui_state.soak = null;
+    }
+    persistJobLocked(job);
+    global_ui_state.running = false;
+    return job.*;
+}
+
+fn publishSample(_: *anyopaque, sample: runner.ProgressSample) void {
+    global_ui_state.lock.lock();
+    defer global_ui_state.lock.unlock();
+    global_ui_state.live_sample = sample;
+    if (global_ui_state.soak) |*tracker| {
+        tracker.observe(std.heap.page_allocator, 0, "local", "", .{
+            .t_s = sample.elapsed_s,
+            .interval_s = sample.interval_s,
+            .qps = 0,
+            .errors = 0,
+            .bytes = 0,
+            .p99_ms = 0,
+            .outcomes = sample.outcomes,
+            .requests = sample.delta_requests,
+            .window_start_ns = sample.window_start_ns,
+            .window_end_ns = sample.window_end_ns,
+            .rss_kb = if (sample.rss_kb > 0) sample.rss_kb else null,
+            .fds = if (sample.fds > 0) sample.fds else null,
+        }) catch {
+            tracker.noteObservationFailure();
         };
-        defer zl_cfg.deinit();
+    }
+}
 
-        // 设置 CLI 级别的节点过滤
-        raw_cfg.distributed = true;
-        if (nodes) |owned| {
-            if (owned.len > 0) {
-                raw_cfg.selected_nodes = owned;
+fn publishPhase(_: *anyopaque, phase: runner.Phase) void {
+    global_ui_state.lock.lock();
+    defer global_ui_state.lock.unlock();
+    global_ui_state.live_phase = phase;
+}
+
+fn publishEndpoint(_: *anyopaque, update: cluster.LiveEndpoint) void {
+    const state = &global_ui_state;
+    state.lock.lock();
+    defer state.lock.unlock();
+    if (state.soak) |*tracker| {
+        tracker.observe(std.heap.page_allocator, update.index, update.host, update.bind_ip, update.sample) catch {
+            tracker.noteObservationFailure();
+        };
+        if (update.sample_loss) |loss| tracker.noteSampleLoss(update.index, loss);
+    }
+    var entry = update;
+    if (entry.sample != null) entry.sample_received_ns = time.nanoTimestamp();
+    // Latch a confirmed skew even if the pair returns within budget later.
+    defer state.live_clock_out_of_budget = state.live_clock_out_of_budget or
+        live_aggregate.clockOutOfBudget(state.live_endpoints.items);
+    for (state.live_endpoints.items) |*current| {
+        if (current.index != entry.index) continue;
+        entry.previous_sample = current.previous_sample;
+        entry.previous_sample_received_ns = current.previous_sample_received_ns;
+        if (current.sample) |previous| {
+            if (entry.sample == null or entry.sample.?.t_s == previous.t_s) {
+                entry.sample = previous;
+                entry.sample_received_ns = current.sample_received_ns;
+            } else {
+                entry.previous_sample = previous;
+                entry.previous_sample_received_ns = current.sample_received_ns;
             }
         }
-        break :blk cluster.runDistributed(allocator, zl_cfg, raw_cfg, true, false) catch {
-            jobs.global_ui_state.lock.lock();
-            jobs.global_ui_state.running = false;
-            jobs.global_ui_state.jobs[slot].status = .FAILED;
-            persistJobLocked(&jobs.global_ui_state.jobs[slot]);
-            jobs.global_ui_state.lock.unlock();
-            return;
-        };
-    } else runner.runEngine(allocator, raw_cfg, true) catch {
-        jobs.global_ui_state.lock.lock();
-        jobs.global_ui_state.running = false;
-        jobs.global_ui_state.jobs[slot].status = .FAILED;
-        persistJobLocked(&jobs.global_ui_state.jobs[slot]);
-        jobs.global_ui_state.lock.unlock();
+        current.* = entry;
         return;
-    };
+    }
+    state.live_endpoints.append(std.heap.page_allocator, entry) catch return;
+}
 
-    const p50_ms = if (agg.requests_completed > 0) @as(f64, @floatFromInt(agg.latency.percentile(50.0))) / 1_000_000.0 else 0.0;
-    const p90_ms = if (agg.requests_completed > 0) @as(f64, @floatFromInt(agg.latency.percentile(90.0))) / 1_000_000.0 else 0.0;
-    const p99_ms = if (agg.requests_completed > 0) @as(f64, @floatFromInt(agg.latency.percentile(99.0))) / 1_000_000.0 else 0.0;
-    const err_count = agg.requests_failed + agg.errors_connect + agg.errors_timeout;
-    const total_reqs = agg.requests_completed + err_count;
-    const error_rate_pct = if (total_reqs > 0) (@as(f64, @floatFromInt(err_count)) * 100.0) / @as(f64, @floatFromInt(total_reqs)) else 0.0;
+fn runJob(allocator: std.mem.Allocator, slot: usize, spec: ParsedJobSpec) !metrics_mod.AggregatedMetrics {
+    var cfg = try prepareConfig(allocator, spec);
+    defer cfg.deinit(allocator);
+    global_ui_state.lock.lock();
+    const job = &global_ui_state.jobs[slot];
+    _ = putFixedField(&job.protocol_buf, &job.protocol_len, @tagName(cfg.proto));
+    global_ui_state.lock.unlock();
+    if (!spec.distributed) return runner.runEngineWithHook(allocator, cfg, true, .{
+        .ctx = &global_ui_state,
+        .interval_s = 1,
+        .on_sample = publishSample,
+        .on_phase = publishPhase,
+    });
+    const zl_cfg = http_util.g_zl_cfg orelse return error.NoClusterConfiguration;
+    return cluster.runDistributedObserved(allocator, zl_cfg.*, cfg, true, true, .{
+        .ctx = &global_ui_state,
+        .publish = publishEndpoint,
+        .backfill_agent_samples = spec.soak_settings != null,
+    });
+}
 
-    const sla_pass = (agg.requests_completed > 0) and
-        (agg.qps >= min_qps) and
-        (p99_ms <= max_p99) and
-        (error_rate_pct <= max_err);
+fn applyJobResult(job: *BenchmarkJob, agg: metrics_mod.AggregatedMetrics) void {
+    const has_samples = agg.latency.count > 0;
+    job.p50_ms = if (has_samples) latencyMs(agg.latency.percentile(50.0)) else 0;
+    job.p90_ms = if (has_samples) latencyMs(agg.latency.percentile(90.0)) else 0;
+    job.p99_ms = if (has_samples) latencyMs(agg.latency.percentile(99.0)) else 0;
+    const non_success = agg.requests_completed -| agg.status_2xx;
+    job.errors = non_success + agg.requests_failed + agg.requests_aborted_at_stop +
+        agg.requests_drained_failed + agg.requests_drained_non_2xx;
+    job.total_requests = agg.requests_sent;
+    job.error_rate_pct = if (job.total_requests > 0)
+        @as(f64, @floatFromInt(job.errors)) * 100.0 / @as(f64, @floatFromInt(job.total_requests))
+    else
+        0;
+    job.sample_valid = agg.valid and !agg.aborted;
+    _ = putFixedField(&job.reason_buf, &job.reason_len, if (agg.aborted) "cancelled" else agg.validity_reason);
+    job.status = if (agg.aborted) .CANCELLED else .COMPLETED;
+    job.sla_pass = job.sample_valid.? and agg.requests_completed > 0 and
+        agg.qps >= job.min_qps and job.p99_ms <= job.max_p99_ms and job.error_rate_pct <= job.max_error_rate;
+    job.qps = agg.qps;
+    job.mb_s = agg.throughput_mb_s;
+    job.elapsed_s = agg.duration_s;
+    job.last_agg = agg;
+    if (job.status == .CANCELLED) {
+        job.last_agg.?.valid = false;
+        job.last_agg.?.validity_reason = "cancelled";
+    }
+}
 
-    jobs.global_ui_state.lock.lock();
-    jobs.global_ui_state.running = false;
-    var j = &jobs.global_ui_state.jobs[slot];
-    j.status = .COMPLETED;
-    j.sla_pass = sla_pass;
-    j.qps = agg.qps;
-    j.mb_s = agg.throughput_mb_s;
-    j.p50_ms = p50_ms;
-    j.p90_ms = p90_ms;
-    j.p99_ms = p99_ms;
-    j.errors = err_count;
-    j.error_rate_pct = error_rate_pct;
-    j.total_requests = total_reqs;
-    j.elapsed_s = dur;
-    j.last_agg = agg;
-    if (j.created_at_s == 0) j.created_at_s = nowSec();
-    persistJobLocked(j);
-    jobs.global_ui_state.lock.unlock();
+fn latencyMs(ns: u64) f64 {
+    return @as(f64, @floatFromInt(ns)) / 1_000_000.0;
 }
 
 pub const ParsedJobSpec = struct {
@@ -432,13 +604,32 @@ pub const ParsedJobSpec = struct {
     /// JSON 解析失败时会静默拿它去打流（评审 P3-15 附带发现）。
     target_url: []const u8 = "",
     scenario: []const u8 = "blast",
+    protocol: ?cli.Protocol = .auto,
+    dns_resolver: ?cli.DnsResolver = .posix,
+    verify_tls: bool = false,
+    prefer_ipv6: bool = false,
     concurrency: usize = 1000,
+    thread_count: ?usize = null,
     duration_s: f64 = 10.0,
     max_p99_ms: f64 = 25.0,
     min_qps: f64 = 100.0,
     max_error_rate: f64 = 0.5,
     distributed: bool = false,
-    nodes: []const []const u8 = &.{}, // 选中的节点 ssh_host IP 列表
+    invalid_options: bool = false,
+    nodes: []const []const u8 = &.{}, // 主机或发压端点 ID
+    soak_settings: ?soak_report.Settings = null,
+
+    pub fn threadCount(self: ParsedJobSpec) usize {
+        return self.thread_count orelse @max(1, @min(self.concurrency, std.Thread.getCpuCount() catch 4));
+    }
+};
+
+pub const SavedRun = struct {
+    version: u8 = 1,
+    spec: ParsedJobSpec,
+    transport: enum { local, agent, ssh },
+    agent_port: ?u16 = null,
+    ssh_bind_ip: ?[]const u8 = null,
 };
 
 /// 从 HTTP body 提取 JSON 对象文本（容忍前后 header/换行），用于 std.json 解析
@@ -464,8 +655,8 @@ pub fn jsonNum(obj: std.json.ObjectMap, key: []const u8, dflt: f64) f64 {
     return switch (v) {
         .integer => |n| @floatFromInt(n),
         .float => |f| f,
-        .number_string => |s| std.fmt.parseFloat(f64, s) catch dflt,
-        else => dflt,
+        .number_string => |s| std.fmt.parseFloat(f64, s) catch std.math.nan(f64),
+        else => std.math.nan(f64),
     };
 }
 
@@ -486,40 +677,65 @@ pub fn parseJobSpecFromHttp(allocator: std.mem.Allocator, req: []const u8) Parse
 
     spec.project = jsonStr(obj, allocator, &.{"project"}, spec.project);
     spec.target_url = jsonStr(obj, allocator, &.{ "target_url", "url" }, spec.target_url);
-    spec.scenario = jsonStr(obj, allocator, &.{"scenario"}, spec.scenario);
-
-    const conc = jsonNum(obj, "concurrency", 0);
-    if (conc > 0) spec.concurrency = @intFromFloat(conc);
+    if (obj.get("scenario")) |value| {
+        if (value != .string) {
+            spec.invalid_options = true;
+            return spec;
+        }
+        spec.scenario = allocator.dupe(u8, value.string) catch {
+            spec.invalid_options = true;
+            return spec;
+        };
+    }
+    if (obj.get("protocol") orelse obj.get("proto")) |value|
+        spec.protocol = if (value == .string) cli.Protocol.parse(value.string) else null;
+    if (obj.get("dns_resolver")) |value|
+        spec.dns_resolver = if (value == .string) std.meta.stringToEnum(cli.DnsResolver, value.string) else null;
+    const conc = jsonNum(obj, "concurrency", jsonNum(obj, "connections", @floatFromInt(spec.concurrency)));
+    spec.concurrency = if (conc >= 1 and conc < @as(f64, @floatFromInt(@as(u128, 1) << @bitSizeOf(usize))) and @floor(conc) == conc) @intFromFloat(conc) else 0;
     spec.duration_s = jsonNum(obj, "duration_s", spec.duration_s);
-    spec.max_p99_ms = jsonNum(obj, "max_p99_ms", spec.max_p99_ms);
+    spec.max_p99_ms = jsonNum(obj, "max_p99_ms", jsonNum(obj, "sla_p99_ms", spec.max_p99_ms));
     spec.min_qps = jsonNum(obj, "min_qps", spec.min_qps);
     spec.max_error_rate = jsonNum(obj, "max_error_rate", spec.max_error_rate);
 
-    // 解析 distributed 标志
-    if (obj.get("distributed")) |v| {
-        if (v == .bool) spec.distributed = v.bool;
-    }
-
-    // 解析 nodes 数组（节点 ssh_host IP 列表）
-    if (obj.get("nodes")) |v| {
-        if (v == .array) {
-            var node_list: std.ArrayListUnmanaged([]const u8) = .empty;
-            for (v.array.items) |item| {
-                if (item == .string and item.string.len > 0) {
-                    const dup = allocator.dupe(u8, item.string) catch continue;
-                    node_list.append(allocator, dup) catch {
-                        allocator.free(dup);
-                        break;
-                    };
-                }
+    inline for (.{ "distributed", "verify_tls", "prefer_ipv6" }) |name| {
+        if (obj.get(name)) |value| {
+            if (value != .bool) {
+                spec.invalid_options = true;
+                return spec;
             }
-            if (node_list.items.len > 0) {
-                spec.nodes = node_list.toOwnedSlice(allocator) catch &.{};
-            }
+            @field(spec, name) = value.bool;
         }
     }
 
+    if (obj.get("nodes")) |value| {
+        spec.nodes = readNodeSelection(allocator, value) catch {
+            spec.invalid_options = true;
+            return spec;
+        };
+    }
+    if (std.mem.eql(u8, spec.scenario, "soak")) {
+        const config = if (http_util.g_zl_cfg) |cfg| cfg.soak else http_util.config_mod.SoakConfig{};
+        spec.soak_settings = .{
+            .interval_s = @max(1, config.interval_s),
+            .min_qps = spec.min_qps,
+            .endpoint_min_qps = config.endpoint_min_qps,
+            .max_error_rate = spec.max_error_rate,
+            .max_rss_growth_pct = @max(0, config.max_rss_growth_pct),
+        };
+    }
+
     return spec;
+}
+
+fn readNodeSelection(allocator: std.mem.Allocator, value: std.json.Value) ![]const []const u8 {
+    if (value != .array) return error.InvalidNodes;
+    const nodes = try allocator.alloc([]const u8, value.array.items.len);
+    for (value.array.items, nodes) |item, *node| {
+        if (item != .string or item.string.len == 0) return error.InvalidNodes;
+        node.* = try allocator.dupe(u8, item.string);
+    }
+    return nodes;
 }
 
 test "jobs: restoreJobHistory merges event lines per job and marks interrupted runs failed" {
@@ -642,4 +858,37 @@ test "jobs: WebUiState ring buffer wraps cleanly" {
     try std.testing.expectEqual(@as(usize, 32), state.job_count);
     // 35 个任务后，latestJob 必须对应第 35 个（concurrency=35, slot=2）
     try std.testing.expectEqual(@as(usize, 35), state.latestJob().?.concurrency);
+}
+
+test "jobs: failed samples cannot pass the SLA and cancelled samples retain their reason" {
+    var job: BenchmarkJob = .{ .min_qps = 1 };
+    const valid: metrics_mod.AggregatedMetrics = .{
+        .qps = 100,
+        .valid = true,
+        .validity_reason = "valid",
+        .requests_completed = 100,
+        .requests_sent = 100,
+        .status_2xx = 100,
+    };
+    applyJobResult(&job, valid);
+    try std.testing.expect(job.sla_pass);
+
+    var invalid = valid;
+    invalid.valid = false;
+    invalid.validity_reason = "non_2xx_response";
+    invalid.status_2xx = 0;
+    invalid.status_5xx = 100;
+    applyJobResult(&job, invalid);
+    try std.testing.expect(!job.sla_pass);
+    try std.testing.expectEqual(@as(u64, 100), job.errors);
+    try std.testing.expectEqualStrings("non_2xx_response", job.validityReason());
+
+    invalid.aborted = true;
+    applyJobResult(&job, invalid);
+    try std.testing.expectEqual(JobStatus.CANCELLED, job.status);
+    var restored: BenchmarkJob = .{};
+    const record = recordOfJob(&job);
+    try std.testing.expect(fillJobFromRecord(&restored, &record));
+    try std.testing.expectEqual(JobStatus.CANCELLED, restored.status);
+    try std.testing.expectEqualStrings("cancelled", restored.reportMetrics().validity_reason);
 }

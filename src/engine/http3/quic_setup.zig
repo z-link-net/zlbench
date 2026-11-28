@@ -124,14 +124,11 @@ pub fn initNgtcp2Client(self: *Http3Conn, m: *metrics.WorkerMetrics) !void {
 
 /// 开启 HTTP/3 控制流与 QPACK 单向流 (RFC 9114 §6.2)，三包合并为一次 sendmmsg
 ///
-/// SETTINGS 帧宣告 QPACK 动态表能力：
-///   - SETTINGS_QPACK_MAX_TABLE_CAPACITY (0x01) = 4096 字节
-///   - SETTINGS_QPACK_BLOCKED_STREAMS (0x07) = 100
-/// 这让服务端知道客户端可以解码动态表引用，从而在响应中复用动态表条目，
-/// 减少 benchmark 高并发场景下的响应头字节开销。
+/// SETTINGS_QPACK_MAX_TABLE_CAPACITY 保持 4096 字节。解码器无法挂起字段段，
+/// SETTINGS_QPACK_BLOCKED_STREAMS 取 0，要求对端只发送可立即解码的响应头。
 // ngtcp2 retains stream data until acknowledgment. These bytes must outlive
 // every connection and its retransmissions.
-const control_payload = [_]u8{ 0x00, 0x04, 0x0b, 0x01, 0x50, 0x00, 0x07, 0x40, 0x64, 0x06, 0x80, 0x00, 0x40, 0x00 };
+const control_payload = [_]u8{ 0x00, 0x04, 0x0a, 0x01, 0x50, 0x00, 0x07, 0x00, 0x06, 0x80, 0x00, 0x40, 0x00 };
 const encoder_payload = [_]u8{0x02};
 const decoder_payload = [_]u8{0x03};
 const control_payloads = [_][]const u8{ &control_payload, &encoder_payload, &decoder_payload };

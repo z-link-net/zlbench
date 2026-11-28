@@ -1,6 +1,7 @@
 const std = @import("std");
 const time = @import("../stats/time.zig");
 const swallowed = @import("../swallowed.zig");
+const metrics = @import("../stats/metrics.zig");
 
 const c = @cImport({
     @cInclude("fcntl.h");
@@ -17,9 +18,12 @@ pub const Row = struct {
     t_s: f64 = 0,
     /// 本行覆盖的窗口长度（秒）
     interval_s: f64 = 0,
+    window_start_ns: u64 = 0,
+    window_end_ns: u64 = 0,
     qps: f64 = 0,
     requests: u64 = 0,
     errors: u64 = 0,
+    outcomes: metrics.RequestOutcomes = .{},
     bytes: u64 = 0,
     /// 本区间内的延迟分位（0 = 本次运行未采集区间分位）
     p50_ns: u64 = 0,
@@ -31,6 +35,11 @@ pub const Row = struct {
 };
 
 pub const Format = enum { csv, jsonl };
+const max_sparse_bytes = metrics.LatencyHistogram.BUCKET_COUNT * 26;
+pub const max_histogram_row_bytes = max_sparse_bytes + 1024;
+pub const SampleLoss = enum { budget_exceeded, retention_expired, spool_unavailable };
+pub const budget_marker = "{\"sample_loss\":\"budget_exceeded\"}\n";
+pub const telemetry_prefix = "ZLBENCH_LIVE_V1 ";
 
 /// 按扩展名选格式：`.jsonl` / `.ndjson` 走 JSONL，其余一律 CSV。
 /// JSONL 的优势是后续可以直接追加元数据行（CSV 表头位移会破坏下游解析）。
@@ -56,9 +65,10 @@ pub fn formatRow(row: Row, format: Format, buf: []u8) []const u8 {
             row.t_s, row.interval_s, row.qps,    row.requests, row.errors,  row.bytes,
             p50_ms,  p99_ms,         row.rss_kb, row.fds,      row.cpu_pct,
         }) catch "",
-        .jsonl => std.fmt.bufPrint(buf, "{{\"t_s\":{d:.2},\"interval_s\":{d:.2},\"qps\":{d:.1},\"requests\":{d},\"errors\":{d},\"bytes\":{d},\"p50_ms\":{d:.3},\"p99_ms\":{d:.3},\"rss_kb\":{d},\"fds\":{d},\"cpu_pct\":{d:.1}}}\n", .{
-            row.t_s, row.interval_s, row.qps,    row.requests, row.errors,  row.bytes,
-            p50_ms,  p99_ms,         row.rss_kb, row.fds,      row.cpu_pct,
+        .jsonl => std.fmt.bufPrint(buf, "{{\"t_s\":{d:.2},\"interval_s\":{d:.2},\"qps\":{d:.1},\"requests\":{d},\"errors\":{d},\"bytes\":{d},\"p50_ms\":{d:.3},\"p99_ms\":{d:.3},\"rss_kb\":{d},\"fds\":{d},\"cpu_pct\":{d:.1},\"window_start_ns\":{d},\"window_end_ns\":{d},\"outcomes\":{{\"success\":{d},\"non_2xx\":{d},\"failed\":{d}}}}}\n", .{
+            row.t_s,           row.interval_s,       row.qps,              row.requests,        row.errors,  row.bytes,
+            p50_ms,            p99_ms,               row.rss_kb,           row.fds,             row.cpu_pct, row.window_start_ns,
+            row.window_end_ns, row.outcomes.success, row.outcomes.non_2xx, row.outcomes.failed,
         }) catch "",
     };
 }
@@ -72,6 +82,22 @@ pub const Sink = struct {
     format: Format = .csv,
     rows: usize = 0,
     write_errors: usize = 0,
+    framed_stderr: bool = false,
+    remaining_bytes: ?usize = null,
+    budget_exhausted: bool = false,
+
+    pub fn stderrTelemetry() Sink {
+        return .{ .fd = c.STDERR_FILENO, .format = .jsonl, .framed_stderr = true };
+    }
+
+    pub fn openSpool(allocator: std.mem.Allocator, path: []const u8, budget: usize) !Sink {
+        if (budget < budget_marker.len) return error.InvalidSampleBudget;
+        const file = try std.fmt.allocPrintSentinel(allocator, "{s}", .{path}, 0);
+        defer allocator.free(file);
+        const fd = c.open(file.ptr, c.O_WRONLY | c.O_CLOEXEC);
+        if (fd < 0) return error.FileOpenFailed;
+        return .{ .fd = fd, .format = .jsonl, .remaining_bytes = budget };
+    }
 
     pub fn open(allocator: std.mem.Allocator, path: []const u8) !Sink {
         const p_z = try std.fmt.allocPrintSentinel(allocator, "{s}", .{path}, 0);
@@ -89,6 +115,33 @@ pub const Sink = struct {
     }
 
     fn writeRaw(self: *Sink, bytes: []const u8) bool {
+        if (self.remaining_bytes) |remaining| {
+            if (self.budget_exhausted) return false;
+            if (bytes.len > remaining - budget_marker.len) {
+                self.budget_exhausted = true;
+                _ = self.writeBytes(budget_marker);
+                self.write_errors += 1;
+                return false;
+            }
+            // Reserve the full write before attempting it, including on I/O errors.
+            self.remaining_bytes = remaining - bytes.len;
+        }
+        if (self.framed_stderr) {
+            var frame: [telemetry_prefix.len + max_histogram_row_bytes]u8 = undefined;
+            if (bytes.len > max_histogram_row_bytes) {
+                self.write_errors += 1;
+                return false;
+            }
+            @memcpy(frame[0..telemetry_prefix.len], telemetry_prefix);
+            @memcpy(frame[telemetry_prefix.len..][0..bytes.len], bytes);
+            _ = std.debug.lockStderr(&.{});
+            defer std.debug.unlockStderr();
+            return self.writeBytes(frame[0 .. telemetry_prefix.len + bytes.len]);
+        }
+        return self.writeBytes(bytes);
+    }
+
+    fn writeBytes(self: *Sink, bytes: []const u8) bool {
         if (self.fd < 0) return false;
         var written: usize = 0;
         while (written < bytes.len) {
@@ -115,9 +168,44 @@ pub const Sink = struct {
         self.rows += 1;
     }
 
+    pub fn emitPhase(self: *Sink, phase: []const u8) void {
+        if (self.format != .jsonl) return;
+        var buf: [64]u8 = undefined;
+        const row = std.fmt.bufPrint(&buf, "{{\"phase\":\"{s}\"}}\n", .{phase}) catch return;
+        _ = self.writeRaw(row);
+    }
+
+    pub fn emitHistogram(self: *Sink, row: Row, histogram: *const metrics.LatencyHistogram) void {
+        if (self.format != .jsonl) return self.emit(row);
+        if (self.fd < 0) return;
+        var buf: [max_histogram_row_bytes]u8 = undefined;
+        const base = formatRow(row, .jsonl, &buf);
+        if (base.len < 2) {
+            self.write_errors += 1;
+            return;
+        }
+        var len = base.len - 2;
+        const header = std.fmt.bufPrint(buf[len..], ",\"latency_histogram\":{{\"version\":1,\"count\":{d},\"max_ns\":{d},\"buckets\":\"", .{
+            histogram.count, histogram.max_ns,
+        }) catch {
+            self.write_errors += 1;
+            return;
+        };
+        len += header.len;
+        const suffix = "\"}}\n";
+        if (buf.len - len < max_sparse_bytes + suffix.len) {
+            self.write_errors += 1;
+            return;
+        }
+        len += histogram.writeSparseBuckets(buf[len..][0..max_sparse_bytes]).len;
+        @memcpy(buf[len..][0..suffix.len], suffix);
+        len += suffix.len;
+        if (self.writeRaw(buf[0..len])) self.rows += 1;
+    }
+
     pub fn close(self: *Sink) void {
         if (self.fd < 0) return;
-        _ = c.close(self.fd);
+        if (!self.framed_stderr) _ = c.close(self.fd);
         self.fd = -1;
     }
 };
@@ -162,7 +250,9 @@ test "timeseries: Sink writes header then rows to a real file" {
     const allocator = std.testing.allocator;
     var path_buf: [128]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "/tmp/zlbench-ts-{d}.csv", .{time.nanoTimestamp()});
-    defer std.Io.Dir.cwd().deleteFile(std.Io.Threaded.global_single_threaded.io(), path) catch { swallowed.note(.temp_cleanup); };
+    defer std.Io.Dir.cwd().deleteFile(std.Io.Threaded.global_single_threaded.io(), path) catch {
+        swallowed.note(.temp_cleanup);
+    };
 
     var sink = try Sink.open(allocator, path);
     sink.emit(.{ .t_s = 1.0, .interval_s = 1.0, .qps = 10.0 });

@@ -26,7 +26,6 @@ const jobStorePath = jobs.jobStorePath;
 const loadApiToken = http_util.loadApiToken;
 const restoreJobHistory = jobs.restoreJobHistory;
 pub fn startServer(allocator: std.mem.Allocator, host: []const u8, port: u16, zl_cfg: config_mod.ZlbenchConfig) !void {
-    http_util.g_zl_cfg = &zl_cfg;
     http_util.g_api_token = loadApiToken();
     // b5f: 绑定到非回环地址却没有令牌 = 把压测执行器裸露给整个网络。
     // 这类"方便调试"的默认值在真实事故里代价最高，直接在启动期 fail-closed。
@@ -139,6 +138,24 @@ pub fn startServer(allocator: std.mem.Allocator, host: []const u8, port: u16, zl
     }
     std.debug.print("===================================================================\n", .{});
 
+    http_util.g_zl_cfg = &zl_cfg;
+    defer {
+        jobs.global_ui_state.stop_requested.store(true, .release);
+        while (true) {
+            jobs.global_ui_state.lock.lock();
+            const running = jobs.global_ui_state.running;
+            jobs.global_ui_state.lock.unlock();
+            if (!running and http_util.g_concurrent_requests.load(.acquire) == 0) break;
+            time.sleepNs(10_000_000);
+        }
+        http_util.g_zl_cfg = null;
+        jobs.global_ui_state.live_endpoints.deinit(std.heap.page_allocator);
+        jobs.global_ui_state.live_endpoints = .empty;
+        for (&jobs.global_ui_state.jobs) |*job| {
+            if (job.endpoint_json) |detail| std.heap.page_allocator.free(detail);
+            job.endpoint_json = null;
+        }
+    }
     var client_addr: c.sockaddr_storage = std.mem.zeroes(c.sockaddr_storage);
     var client_len: c.socklen_t = @sizeOf(c.sockaddr_storage);
 
@@ -170,10 +187,11 @@ pub fn startServer(allocator: std.mem.Allocator, host: []const u8, port: u16, zl
             continue;
         }
 
-        _ = std.Thread.spawn(.{}, handleClientThread, .{ allocator, client_fd }) catch {
+        const thread = std.Thread.spawn(.{}, handleClientThread, .{ allocator, client_fd }) catch {
             _ = http_util.g_concurrent_requests.fetchSub(1, .release);
             _ = c.close(client_fd);
             continue;
         };
+        thread.detach();
     }
 }

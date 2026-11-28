@@ -16,7 +16,8 @@ pub fn writeRunMarkdown(writer: anytype, meta: report_mod.ReportMetadata, agg: *
     else
         0.0;
 
-    const badge = if (meta.sla_pass) "🟢 **SLA PASSED**" else "🔴 **SLA FAILED**";
+    const incomplete = if (meta.stability) |report| report.evidence_incomplete and std.mem.eql(u8, report.verdict, "INCOMPLETE") else false;
+    const badge = if (meta.sla_pass) "🟢 **SLA PASSED**" else if (incomplete) "🟠 **SLA INCOMPLETE**" else "🔴 **SLA FAILED**";
 
     try writer.print(
         \\# 🚀 ZLBench Benchmark Report
@@ -27,7 +28,8 @@ pub fn writeRunMarkdown(writer: anytype, meta: report_mod.ReportMetadata, agg: *
         \\
         \\| Metric | Value | Status |
         \\| :--- | :--- | :--- |
-        \\| **Throughput (QPS)** | **{d:.2} req/s** | ✅ Target Achieved |
+        \\| **Sample Validity** | {s} | {s} |
+        \\| **Throughput (QPS)** | **{d:.2} req/s** | - |
         \\| **P50 Latency** | `{d:.2} ms` | - |
         \\| **P90 Latency** | `{d:.2} ms` | - |
         \\| **P99 Latency** | `{d:.2} ms` | - |
@@ -47,6 +49,8 @@ pub fn writeRunMarkdown(writer: anytype, meta: report_mod.ReportMetadata, agg: *
         meta.target_url,
         meta.proto,
         badge,
+        if (agg.valid and !agg.aborted) "Valid" else "Invalid",
+        agg.validity_reason,
         agg.qps,
         p50_ms,
         p90_ms,
@@ -65,6 +69,23 @@ pub fn writeRunMarkdown(writer: anytype, meta: report_mod.ReportMetadata, agg: *
         agg.total_workers,
         agg.duration_s,
     });
+
+    if (meta.stability) |stability| {
+        try writer.print("\n### Stability report\n\n- Long-run verdict: **{s}**\n- Whole-run SLA: **{s}**\n- Sample coverage: {s}\n", .{
+            stability.verdict,                                               if (stability.overall_sla_pass) "PASS" else "FAIL",
+            if (stability.evidence_incomplete) "Incomplete" else "Complete",
+        });
+        if (stability.cluster_first_failure) |breach|
+            try writer.print("- Cluster first breach: {s} at {d:.2}s\n", .{ @tagName(breach.reason), breach.elapsed_s });
+        for (stability.endpoints) |endpoint| {
+            if (endpoint.sample_loss) |loss|
+                try writer.print("- Endpoint {d} sample loss: {s}\n", .{ endpoint.index, @tagName(loss) });
+            if (endpoint.incomplete or endpoint.gaps > 0)
+                try writer.print("- Endpoint {d}: incomplete coverage ({d} internal gaps)\n", .{ endpoint.index, endpoint.gaps });
+            if (endpoint.first_failure) |breach|
+                try writer.print("- Endpoint {d} first breach: {s} at {d:.2}s\n", .{ endpoint.index, @tagName(breach.reason), breach.elapsed_s });
+        }
+    }
 
     if (meta.environment) |env| {
         try writer.print(

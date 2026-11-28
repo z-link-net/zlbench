@@ -23,6 +23,26 @@ pub fn printStdout(comptime fmt: []const u8, args: anytype) void {
 
 /// 纳秒级高精度延迟直方图与基准指标统计器
 /// 采用对数分级桶，范围覆盖 1μs 至 60s，内存占用固定，热路径无锁零堆分配。
+pub const RequestOutcomes = struct {
+    success: u64 = 0,
+    non_2xx: u64 = 0,
+    failed: u64 = 0,
+
+    pub fn errorRatePct(self: RequestOutcomes) ?f64 {
+        const errors = @as(u128, self.non_2xx) + self.failed;
+        const total = errors + self.success;
+        return if (total == 0) null else 100 * @as(f64, @floatFromInt(errors)) / @as(f64, @floatFromInt(total));
+    }
+
+    pub fn delta(self: RequestOutcomes, previous: RequestOutcomes) RequestOutcomes {
+        return .{
+            .success = self.success -| previous.success,
+            .non_2xx = self.non_2xx -| previous.non_2xx,
+            .failed = self.failed -| previous.failed,
+        };
+    }
+};
+
 pub const LatencyHistogram = struct {
     // 桶配置：0~1000us (每10us一桶, 100桶), 1ms~100ms (每1ms一桶, 100桶), 100ms~10s (每50ms一桶, 200桶), >10s (100桶)
     // 采用更通用且连续的对数/分段线性桶：
@@ -475,6 +495,8 @@ pub const PerNodeMetric = struct {
     success: bool,
     qps: f64,
     p99_ms: f64,
+    duration_s: f64 = 0.0,
+    drain_duration_s: f64 = 0.0,
     requests_sent: u64,
     requests_completed: u64,
     requests_failed: u64,
@@ -1014,13 +1036,15 @@ pub const AggregatedMetrics = struct {
                         std.debug.print("FATAL: printJson node error_msg too long; emitting no JSON — gate must fail-closed.\n", .{});
                         return;
                     }) else "null";
-                    const obj = std.fmt.bufPrint(json_buf[n..], "    {{ \"host\": {s}, \"bind_ip\": {s}, \"conns\": {d}, \"success\": {}, \"qps\": {d:.2}, \"p99_ms\": {d:.3}, \"requests_sent\": {d}, \"requests_completed\": {d}, \"requests_failed\": {d}, \"requests_aborted_at_stop\": {d}, \"requests_drained_completed\": {d}, \"requests_drained_failed\": {d}, \"requests_drained_non_2xx\": {d}, \"status_2xx\": {d}, \"errors_connect\": {d}, \"errors_timeout\": {d}, \"errors_read_write\": {d}, \"client_samples\": {d}, \"client_cpu_pct_peak\": {d:.1}, \"client_saturation\": \"{s}\", \"error_msg\": {s} }}", .{
+                    const obj = std.fmt.bufPrint(json_buf[n..], "    {{ \"host\": {s}, \"bind_ip\": {s}, \"conns\": {d}, \"success\": {}, \"qps\": {d:.2}, \"p99_ms\": {d:.3}, \"duration_s\": {d:.3}, \"drain_duration_s\": {d:.3}, \"requests_sent\": {d}, \"requests_completed\": {d}, \"requests_failed\": {d}, \"requests_aborted_at_stop\": {d}, \"requests_drained_completed\": {d}, \"requests_drained_failed\": {d}, \"requests_drained_non_2xx\": {d}, \"status_2xx\": {d}, \"errors_connect\": {d}, \"errors_timeout\": {d}, \"errors_read_write\": {d}, \"client_samples\": {d}, \"client_cpu_pct_peak\": {d:.1}, \"client_saturation\": \"{s}\", \"error_msg\": {s} }}", .{
                         host_j,
                         bind_j,
                         nd.conns,
                         nd.success,
                         nd.qps,
                         nd.p99_ms,
+                        nd.duration_s,
+                        nd.drain_duration_s,
                         nd.requests_sent,
                         nd.requests_completed,
                         nd.requests_failed,

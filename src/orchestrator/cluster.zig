@@ -10,6 +10,9 @@ pub const Endpoint = config_mod.Endpoint;
 const build_options = @import("build_options");
 const http_request = @import("../proto/http_request.zig");
 const remote_exec = @import("remote_exec.zig");
+const timeseries = @import("../report/timeseries.zig");
+const signals = @import("../signals.zig");
+const runner = @import("../scenarios/runner.zig");
 
 /// 生成 P3-1 报告用的发压节点描述：单机返回 "local"，分布式返回去重后的
 /// 逗号分隔 ssh_host 列表（同一主机的多个 VIP 只记一次）。
@@ -79,6 +82,7 @@ pub const NodeResult = struct {
     success: bool,
     qps: f64 = 0.0,
     mb_s: f64 = 0.0,
+    duration_s: f64 = 0.0,
     drain_duration_s: f64 = 0.0,
     requests_sent: u64 = 0,
     requests_completed: u64 = 0,
@@ -407,6 +411,7 @@ const RemoteParams = struct {
     streams: usize,
     duration_s: f64,
     warmup_s: f64,
+    warmup_explicit: bool,
     timeout_s: f64,
     proto: []const u8,
     bind_ip: []const u8,
@@ -424,6 +429,7 @@ const RemoteParams = struct {
     start_at_ns: u64,
     sock_buf_kb: u32,
     prefer_ipv6: bool,
+    dns_resolver: cli.DnsResolver,
     seed: u64,
 
     fn from(cfg: cli.Config, bind_ip: []const u8, conns: usize, threads: usize, start_at_ns: u64) RemoteParams {
@@ -434,6 +440,7 @@ const RemoteParams = struct {
             .streams = cfg.streams,
             .duration_s = cfg.duration_s,
             .warmup_s = cfg.warmup_s,
+            .warmup_explicit = cfg.warmup_explicit,
             .timeout_s = cfg.timeout_s,
             .proto = @tagName(cfg.proto),
             .bind_ip = bind_ip,
@@ -451,6 +458,7 @@ const RemoteParams = struct {
             .start_at_ns = start_at_ns,
             .sock_buf_kb = cfg.sock_buf_kb,
             .prefer_ipv6 = cfg.prefer_ipv6,
+            .dns_resolver = cfg.dns_resolver,
             .seed = cfg.seed,
         };
     }
@@ -489,6 +497,10 @@ fn appendJsonArg(buf: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator,
 /// 构造 SSH 远端命令行。外层 `timeout` 是必须的：sshd 挂死或远端卡住时
 /// 编排线程才有界返回，否则 join 会永久阻塞、超时分支不 join 则泄漏线程。
 fn buildRemoteCommand(allocator: std.mem.Allocator, p: RemoteParams, remote_bin: []const u8) ![]u8 {
+    return buildRemoteCommandObserved(allocator, p, remote_bin, false);
+}
+
+fn buildRemoteCommandObserved(allocator: std.mem.Allocator, p: RemoteParams, remote_bin: []const u8, live: bool) ![]u8 {
     // 参数登记与引号渲染统一走 remote_exec.Argv：本函数只描述"发什么"，不碰引号。
     var argv = Argv.init(allocator);
     defer argv.deinit();
@@ -505,7 +517,7 @@ fn buildRemoteCommand(allocator: std.mem.Allocator, p: RemoteParams, remote_bin:
     try argv.add(p.proto);
     try argv.add("-b");
     try argv.add(p.bind_ip);
-    if (p.warmup_s > 0.0) {
+    if (p.warmup_explicit or p.warmup_s > 0.0) {
         try argv.add("--warmup");
         try argv.addFmt("{d:.3}s", .{p.warmup_s});
     }
@@ -554,10 +566,15 @@ fn buildRemoteCommand(allocator: std.mem.Allocator, p: RemoteParams, remote_bin:
         try argv.addFmt("{d}", .{p.start_at_ns});
     }
     if (p.prefer_ipv6) try argv.add("--ipv6");
+    if (p.dns_resolver == .zlstack) {
+        try argv.add("--dns-resolver");
+        try argv.add("zlstack");
+    }
     if (p.seed > 0) {
         try argv.add("--seed");
         try argv.addFmt("{d}", .{p.seed});
     }
+    if (live) try argv.add("--live-stderr");
     try argv.add("--json");
     try argv.add(p.url);
 
@@ -572,6 +589,10 @@ fn buildRemoteCommand(allocator: std.mem.Allocator, p: RemoteParams, remote_bin:
 /// 构造 Agent dispatch body。基础字段显式给出，其余参数统一走 `extra_args`
 /// 透传，Agent 侧只把数组追加进 argv —— 避免字段白名单化后再次漂移。
 fn buildAgentBody(allocator: std.mem.Allocator, p: RemoteParams) ![]u8 {
+    return buildAgentBodyObserved(allocator, p, false);
+}
+
+fn buildAgentBodyObserved(allocator: std.mem.Allocator, p: RemoteParams, live: bool) ![]u8 {
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer buf.deinit(allocator);
     var tmp: [64]u8 = undefined;
@@ -584,9 +605,14 @@ fn buildAgentBody(allocator: std.mem.Allocator, p: RemoteParams) ![]u8 {
     try appendJsonString(&buf, allocator, p.proto);
     if (p.start_at_ns > 0) try appendNum(&buf, allocator, ",\"t0_ns\":{d}", .{p.start_at_ns});
 
+    if (live) try buf.appendSlice(allocator, ",\"live_samples\":true");
     try buf.appendSlice(allocator, ",\"extra_args\":[");
     var first = true;
-    if (p.warmup_s > 0.0) {
+    if (p.bind_ip.len > 0) {
+        try appendJsonArg(&buf, allocator, &first, "--bind");
+        try appendJsonArg(&buf, allocator, &first, p.bind_ip);
+    }
+    if (p.warmup_explicit or p.warmup_s > 0.0) {
         try appendJsonArg(&buf, allocator, &first, "--warmup");
         try appendJsonArg(&buf, allocator, &first, std.fmt.bufPrint(&tmp, "{d:.3}s", .{p.warmup_s}) catch "0s");
     }
@@ -631,6 +657,10 @@ fn buildAgentBody(allocator: std.mem.Allocator, p: RemoteParams) ![]u8 {
         try appendJsonArg(&buf, allocator, &first, std.fmt.bufPrint(&tmp, "{d}", .{p.sock_buf_kb}) catch "0");
     }
     if (p.prefer_ipv6) try appendJsonArg(&buf, allocator, &first, "--ipv6");
+    if (p.dns_resolver == .zlstack) {
+        try appendJsonArg(&buf, allocator, &first, "--dns-resolver");
+        try appendJsonArg(&buf, allocator, &first, "zlstack");
+    }
     if (p.seed > 0) {
         try appendJsonArg(&buf, allocator, &first, "--seed");
         try appendJsonArg(&buf, allocator, &first, std.fmt.bufPrint(&tmp, "{d}", .{p.seed}) catch "0");
@@ -646,70 +676,246 @@ const NODE_TIMEOUT_GRACE_S: f64 = 60.0;
 /// 独立成纯函数是为了可单测——旧二进制不支持该子命令时这里必须给 error 而不是 null 语义混淆。
 /// 容忍 JSON 前后有 MOTD/换行垃圾：取首个 '{' 到末个 '}' 的包络。
 fn parseRemoteBuildSha(allocator: std.mem.Allocator, json_text: []const u8) ![]u8 {
-    const start = std.mem.indexOfScalar(u8, json_text, '{') orelse return error.NoJson;
-    const end = std.mem.lastIndexOfScalar(u8, json_text, '}') orelse return error.NoJson;
-    if (end < start) return error.NoJson;
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_text[start .. end + 1], .{}) catch return error.BadJson;
+    const parsed = try parseRemoteVersion(allocator, json_text);
     defer parsed.deinit();
-    if (parsed.value != .object) return error.BadJson;
     const v = parsed.value.object.get("git_sha") orelse return error.NoShaField;
     if (v != .string or v.string.len == 0) return error.NoShaField;
     return allocator.dupe(u8, v.string);
 }
 
-var sha_gate_passed = false;
+fn parseRemoteVersion(allocator: std.mem.Allocator, text: []const u8) !std.json.Parsed(std.json.Value) {
+    const start = std.mem.indexOfScalar(u8, text, '{') orelse return error.NoJson;
+    const end = std.mem.lastIndexOfScalar(u8, text, '}') orelse return error.NoJson;
+    if (end < start) return error.NoJson;
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, text[start .. end + 1], .{}) catch return error.BadJson;
+    errdefer parsed.deinit();
+    if (parsed.value != .object) return error.BadJson;
+    return parsed;
+}
+
+var sha_gate_passed = std.atomic.Value(bool).init(false);
 
 /// 分发前构建一致性门（fail-closed）。
 /// 教训（2026-10-26）：远端旧二进制与控制机版本字符串相同（v0.5.0）却拒绝 --start-at-ns，
 /// cluster status 显示 READY，分发整场 FAIL 且无原因——版本字符串不可信，唯一可信标识是构建 sha。
 /// 按 ssh_host 去重探测；进程级记忆，ladder/soak 每步分发不重复付 ssh 开销。
-pub fn verifyRemoteBuilds(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, endpoints: []const Endpoint) !void {
-    if (!zl_cfg.cluster.sha_check or sha_gate_passed) return;
+const RemoteProbe = struct {
+    telemetry: bool = false,
+    clock: ?ClockCheck = null,
+};
+
+fn verifyRemoteBuilds(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, endpoints: []const Endpoint, config: cli.Config, probes: ?[]RemoteProbe) !void {
+    if (zl_cfg.cluster.use_agent_mode) return;
     const local_sha = build_options.git_sha;
-    if (std.mem.eql(u8, local_sha, "unknown")) {
-        std.debug.print("  [!] 本地构建无 git_sha（dev 树），跳过远端一致性门\n", .{});
-        return;
-    }
-    var probed: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer probed.deinit(allocator);
+    const check_sha = zl_cfg.cluster.sha_check and !std.mem.eql(u8, local_sha, "unknown") and
+        !(config.selected_nodes == null and sha_gate_passed.load(.acquire));
+    if (!check_sha and probes == null) return;
     var mismatch = false;
-    for (endpoints) |ep| {
-        var dup = false;
-        for (probed.items) |h| {
-            if (std.mem.eql(u8, h, ep.ssh_host)) dup = true;
-        }
-        if (dup) continue;
-        try probed.append(allocator, ep.ssh_host);
-
-        var cmd: std.ArrayListUnmanaged(u8) = .empty;
-        defer cmd.deinit(allocator);
-        cmd.appendSlice(allocator, "timeout 15 ") catch return error.OutOfMemory;
-        appendShellArg(&cmd, allocator, zl_cfg.cluster.remote_bin) catch return;
-        cmd.appendSlice(allocator, " version --json") catch return error.OutOfMemory;
-
-        const res = execSsh(allocator, zl_cfg.cluster.bind_ip, ep.ssh_host, cmd.items, .{ .host_key_policy = zl_cfg.cluster.host_key_policy }) catch {
-            std.debug.print("  [!] {s}: 远端版本探测失败（ssh 不通/超时），先跑 'zlbench cluster deploy' 或检查节点\n", .{ep.ssh_host});
-            mismatch = true;
-            continue;
-        };
-        defer allocator.free(res.stdout);
-        defer allocator.free(res.stderr);
-        const remote_sha = parseRemoteBuildSha(allocator, res.stdout) catch {
-            std.debug.print("  [!] {s}: 远端构建信息不可用（旧二进制不支持 version --json？）—— 先跑 'zlbench cluster deploy' 同步\n", .{ep.ssh_host});
-            mismatch = true;
-            continue;
-        };
-        defer allocator.free(remote_sha);
-        if (!std.mem.eql(u8, remote_sha, local_sha)) {
-            std.debug.print("  [!] {s}: 远端构建 {s} != 本地 {s}，先跑 'zlbench cluster deploy'\n", .{ ep.ssh_host, remote_sha, local_sha });
-            mismatch = true;
+    for (endpoints, 0..) |ep, idx| {
+        if (jobCanceled(config)) return error.Canceled;
+        if (ep.local) continue;
+        for (endpoints[0..idx], 0..) |prior, prior_idx| {
+            if (prior.local or !std.mem.eql(u8, prior.ssh_host, ep.ssh_host)) continue;
+            if (probes) |found| found[idx] = found[prior_idx];
+            break;
+        } else {
+            try probeRemoteVersion(allocator, zl_cfg, ep, config, check_sha, if (probes) |found| &found[idx] else null, &mismatch);
         }
     }
     if (mismatch) return error.RemoteBuildMismatch;
-    sha_gate_passed = true;
+    if (check_sha and config.selected_nodes == null) sha_gate_passed.store(true, .release);
+}
+
+fn probeRemoteVersion(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, ep: Endpoint, config: cli.Config, check_sha: bool, probe: ?*RemoteProbe, mismatch: *bool) !void {
+    var cmd: std.ArrayListUnmanaged(u8) = .empty;
+    defer cmd.deinit(allocator);
+    try cmd.appendSlice(allocator, "timeout 15 ");
+    try appendShellArg(&cmd, allocator, zl_cfg.cluster.remote_bin);
+    try cmd.appendSlice(allocator, " version --json");
+    const started = if (probe != null) ClockReading.capture() else null;
+    const res = execSsh(allocator, zl_cfg.cluster.bind_ip, ep.ssh_host, cmd.items, .{
+        .host_key_policy = zl_cfg.cluster.host_key_policy,
+        .cancel_requested = config.cancel_requested,
+    }) catch {
+        if (jobCanceled(config)) return error.Canceled;
+        if (check_sha) {
+            std.debug.print("Remote version probe failed for {s}\n", .{ep.ssh_host});
+            mismatch.* = true;
+        }
+        return;
+    };
+    const ended = if (probe != null) ClockReading.capture() else null;
+    defer allocator.free(res.stdout);
+    defer allocator.free(res.stderr);
+    if (res.term != .exited or res.term.exited != 0) {
+        if (check_sha) {
+            std.debug.print("Remote version exited unsuccessfully for {s}\n", .{ep.ssh_host});
+            mismatch.* = true;
+        }
+        return;
+    }
+    const version = parseRemoteVersion(allocator, res.stdout) catch {
+        if (check_sha) {
+            std.debug.print("Remote version JSON unavailable for {s}\n", .{ep.ssh_host});
+            mismatch.* = true;
+        }
+        return;
+    };
+    defer version.deinit();
+    if (check_sha and !agentBuildMatches(version.value.object)) {
+        std.debug.print("Remote build does not match for {s}\n", .{ep.ssh_host});
+        mismatch.* = true;
+    }
+    if (probe) |found| {
+        found.clock = readClockCheck(version.value.object, started, ended);
+        const value = version.value.object.get("ssh_live_telemetry") orelse return;
+        found.telemetry = value == .integer and value.integer == 1;
+    }
 }
 
 /// 分布式执行工作上下文
+pub const LiveInterval = struct {
+    t_s: f64,
+    interval_s: f64,
+    qps: f64,
+    errors: u64,
+    bytes: u64,
+    p99_ms: f64,
+    outcomes: ?metrics.RequestOutcomes = null,
+    requests: ?u64 = null,
+    window_start_ns: u64 = 0,
+    window_end_ns: u64 = 0,
+    rss_kb: ?u64 = null,
+    fds: ?u64 = null,
+    histogram: ?metrics.LatencyHistogram = null,
+
+    pub fn jsonStringify(self: *const LiveInterval, writer: anytype) !void {
+        try writer.write(.{
+            .t_s = self.t_s,
+            .interval_s = self.interval_s,
+            .qps = self.qps,
+            .errors = self.errors,
+            .bytes = self.bytes,
+            .p99_ms = self.p99_ms,
+            .outcomes = self.outcomes,
+            .requests = self.requests,
+            .window_start_ns = self.window_start_ns,
+            .window_end_ns = self.window_end_ns,
+            .rss_kb = self.rss_kb,
+            .fds = self.fds,
+        });
+    }
+};
+
+pub const live_clock_budget_ns = 150_000_000;
+
+pub const ClockCheck = struct {
+    min_offset_ns: i64,
+    max_offset_ns: i64,
+    out_of_budget: bool,
+};
+
+const ClockReading = struct {
+    monotonic_before_ns: u64,
+    wall_ns: u64,
+    monotonic_after_ns: u64,
+
+    fn capture() ClockReading {
+        const before = time.nanoTimestamp();
+        const wall = time.wallNs();
+        return .{ .monotonic_before_ns = before, .wall_ns = wall, .monotonic_after_ns = time.nanoTimestamp() };
+    }
+
+    fn followsWithoutStep(end: ClockReading, start: ClockReading) bool {
+        if (start.wall_ns == 0 or end.wall_ns < start.wall_ns or
+            start.monotonic_before_ns == 0 or start.monotonic_after_ns < start.monotonic_before_ns or
+            end.monotonic_before_ns < start.monotonic_after_ns or end.monotonic_after_ns < end.monotonic_before_ns)
+            return false;
+        // Each wall read falls between two monotonic reads. The elapsed wall
+        // time must fit the range of possible monotonic durations.
+        const elapsed = end.wall_ns - start.wall_ns;
+        return elapsed >= end.monotonic_before_ns - start.monotonic_after_ns and
+            elapsed <= end.monotonic_after_ns - start.monotonic_before_ns;
+    }
+};
+
+fn readClockCheck(obj: std.json.ObjectMap, started: ?ClockReading, ended: ?ClockReading) ?ClockCheck {
+    const remote = obj.get("wall_clock_ns") orelse return null;
+    if (remote != .integer or remote.integer <= 0) return null;
+    return clockCheck(@intCast(remote.integer), started, ended);
+}
+
+fn clockCheck(remote_wall_ns: u64, started: ?ClockReading, ended: ?ClockReading) ?ClockCheck {
+    const start = started orelse return null;
+    const end = ended orelse return null;
+    if (remote_wall_ns == 0 or !end.followsWithoutStep(start)) return null;
+    // The peer sampled between the controller's sending and receiving timestamps.
+    const min = std.math.cast(i64, @as(i128, remote_wall_ns) - @as(i128, end.wall_ns)) orelse return null;
+    const max = std.math.cast(i64, @as(i128, remote_wall_ns) - @as(i128, start.wall_ns)) orelse return null;
+    return .{ .min_offset_ns = min, .max_offset_ns = max, .out_of_budget = min > live_clock_budget_ns or max < -live_clock_budget_ns };
+}
+
+test "cluster: a controller wall-clock step does not produce an offset bound" {
+    const epoch = 1_800_000_000_000_000_000;
+    const start: ClockReading = .{
+        .monotonic_before_ns = 1_000_000_000,
+        .wall_ns = epoch,
+        .monotonic_after_ns = 1_000_000_020,
+    };
+    const end: ClockReading = .{
+        .monotonic_before_ns = 1_500_000_000,
+        .wall_ns = epoch + 500_000_005,
+        .monotonic_after_ns = 1_500_000_020,
+    };
+
+    var obj: std.json.ObjectMap = .{};
+    defer obj.deinit(std.testing.allocator);
+    try obj.put(std.testing.allocator, "wall_clock_ns", .{ .integer = epoch - 300_000_000 });
+    const steady = readClockCheck(obj, start, end).?;
+    try std.testing.expect(steady.out_of_budget);
+    try std.testing.expectEqual(@as(i64, -800_000_005), steady.min_offset_ns);
+    try std.testing.expectEqual(@as(i64, -300_000_000), steady.max_offset_ns);
+
+    var stepped = end;
+    stepped.wall_ns += 200_000_000;
+    try std.testing.expect(readClockCheck(obj, start, stepped) == null);
+    stepped.wall_ns = end.wall_ns - 200_000_000;
+    try std.testing.expect(readClockCheck(obj, start, stepped) == null);
+}
+
+pub const LiveEndpoint = struct {
+    index: usize,
+    host: []const u8,
+    bind_ip: []const u8,
+    conns: usize,
+    state: enum { queued, dispatching, scheduled, running, warming_up, measuring, draining, stopping, disconnected, stopped, failed, completed },
+    sample: ?LiveInterval = null,
+    sample_received_ns: u64 = 0,
+    previous_sample: ?LiveInterval = null,
+    sample_loss: ?timeseries.SampleLoss = null,
+    previous_sample_received_ns: u64 = 0,
+    selected_count: usize = 0,
+    clock_check: ?ClockCheck = null,
+    clock_status: enum { reference, verified, unverified, out_of_budget } = .unverified,
+    clock_probe_count: usize = 0,
+};
+
+fn stateFromPhase(phase: runner.Phase) @FieldType(LiveEndpoint, "state") {
+    return switch (phase) {
+        .scheduled => .scheduled,
+        .warming_up => .warming_up,
+        .measuring => .measuring,
+        .draining => .draining,
+        .stopping => .stopping,
+    };
+}
+
+pub const LiveObserver = struct {
+    ctx: *anyopaque,
+    publish: *const fn (*anyopaque, LiveEndpoint) void,
+    backfill_agent_samples: bool = false,
+};
+
 const WorkerCtx = struct {
     allocator: std.mem.Allocator,
     zl_cfg: ZlbenchConfig,
@@ -722,15 +928,200 @@ const WorkerCtx = struct {
     /// 集群统一开跑时刻（墙钟纳秒），0 表示不对齐
     start_at_ns: u64 = 0,
     completed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    cancel: ?*const std.atomic.Value(bool) = null,
+
+    observer: ?LiveObserver = null,
+    live_index: usize = 0,
+    selected_count: usize = 0,
+    reported_stopped: bool = false,
+    ssh_live: bool = false,
+    clock_check: ?ClockCheck = null,
+    ssh_clock_start: ?ClockReading = null,
+    clock_probe_count: usize = 0,
+    live_state: @FieldType(LiveEndpoint, "state") = .queued,
+    sample_loss: ?timeseries.SampleLoss = null,
+
+    fn publish(self: *WorkerCtx, state: @FieldType(LiveEndpoint, "state"), sample: ?LiveInterval) void {
+        self.live_state = state;
+        if (self.observer) |observer| observer.publish(observer.ctx, .{
+            .index = self.live_index,
+            .host = self.endpoint.ssh_host,
+            .bind_ip = if (self.endpoint.local) self.base_cli_cfg.bind_ip orelse "" else self.endpoint.bind_ip,
+            .conns = self.assigned_conns,
+            .state = state,
+            .sample = sample,
+            .sample_loss = self.sample_loss,
+            .selected_count = self.selected_count,
+            .clock_check = self.clock_check,
+            .clock_status = if (self.endpoint.local) .reference else if (self.clock_check) |check| blk: {
+                if (check.out_of_budget) break :blk .out_of_budget;
+                break :blk if (check.min_offset_ns >= -live_clock_budget_ns and
+                    check.max_offset_ns <= live_clock_budget_ns) .verified else .unverified;
+            } else .unverified,
+            .clock_probe_count = self.clock_probe_count,
+        });
+    }
+
+    fn observeClock(self: *WorkerCtx, check: ClockCheck) void {
+        self.clock_probe_count += 1;
+        if (self.clock_check == null or !self.clock_check.?.out_of_budget) self.clock_check = check;
+    }
+
+    fn onSshClockSend(ctx: *anyopaque) void {
+        const self: *WorkerCtx = @ptrCast(@alignCast(ctx));
+        self.ssh_clock_start = ClockReading.capture();
+    }
+
+    fn onSshClockReply(ctx: *anyopaque, remote_wall_ns: u64) void {
+        const end = ClockReading.capture();
+        const self: *WorkerCtx = @ptrCast(@alignCast(ctx));
+        const check = clockCheck(remote_wall_ns, self.ssh_clock_start, end) orelse return;
+        self.observeClock(check);
+        self.publish(self.live_state, null);
+    }
+
+    fn onSshClockTimeout(ctx: *anyopaque) void {
+        const self: *WorkerCtx = @ptrCast(@alignCast(ctx));
+        if (self.clock_check != null and self.clock_check.?.out_of_budget) return;
+        self.clock_check = null;
+        self.publish(self.live_state, null);
+    }
+
+    fn onLocalSample(ctx: *anyopaque, sample: runner.ProgressSample) void {
+        const self: *WorkerCtx = @ptrCast(@alignCast(ctx));
+        if (sample.interval_s <= 0) return;
+        self.publish(.measuring, .{
+            .t_s = sample.elapsed_s,
+            .interval_s = sample.interval_s,
+            .qps = @as(f64, @floatFromInt(sample.delta_requests)) / sample.interval_s,
+            .errors = sample.delta_errors,
+            .outcomes = sample.outcomes,
+            .requests = sample.delta_requests,
+            .window_start_ns = sample.window_start_ns,
+            .window_end_ns = sample.window_end_ns,
+            .rss_kb = if (sample.rss_kb > 0) sample.rss_kb else null,
+            .fds = if (sample.fds > 0) sample.fds else null,
+            .histogram = if (sample.latency_histogram) |histogram| histogram.* else null,
+            .bytes = sample.delta_bytes,
+            .p99_ms = @as(f64, @floatFromInt(sample.p99_ns)) / 1_000_000,
+        });
+    }
+
+    fn onLocalPhase(ctx: *anyopaque, phase: runner.Phase) void {
+        const self: *WorkerCtx = @ptrCast(@alignCast(ctx));
+        self.publish(stateFromPhase(phase), null);
+    }
+
+    fn onSshTelemetry(ctx: *anyopaque, line: []const u8) void {
+        const self: *WorkerCtx = @ptrCast(@alignCast(ctx));
+        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, line, .{}) catch return;
+        defer parsed.deinit();
+        if (parsed.value != .object) return;
+        if (parsed.value.object.get("phase")) |value| {
+            if (value == .string) {
+                if (std.meta.stringToEnum(runner.Phase, value.string)) |phase| {
+                    self.publish(stateFromPhase(phase), null);
+                }
+            }
+        } else if (parseLiveInterval(self.allocator, parsed.value)) |sample| {
+            self.publish(.measuring, sample);
+        }
+    }
+
+    fn cancelRequested(self: *const WorkerCtx) bool {
+        return if (self.cancel) |flag| flag.load(.acquire) else false;
+    }
+
+    fn spawn(self: *WorkerCtx) !std.Thread {
+        return std.Thread.spawn(.{}, WorkerCtx.run, .{self});
+    }
 
     pub fn run(self: *WorkerCtx) void {
         defer self.completed.store(true, .release);
+        defer self.publish(if (self.result.success) .completed else if (self.reported_stopped or self.cancelRequested()) .stopped else .failed, null);
+        self.publish(.dispatching, null);
 
         self.result = NodeResult{
             .endpoint = self.endpoint,
             .conns = self.assigned_conns,
             .success = false,
         };
+
+        if (self.endpoint.local) {
+            var config = self.base_cli_cfg;
+            self.result.endpoint.bind_ip = config.bind_ip orelse "";
+            config.connections = self.assigned_conns;
+            config.threads = @max(1, @min(config.threads, self.assigned_conns));
+            config.start_at_ns = self.start_at_ns;
+            if (self.cancel) |cancel| config.cancel_requested = cancel;
+            var resolved_ip: ?[]const u8 = null;
+            const url = config.url;
+            if (address.parseIpLiteral(url.host, 0) == null and config.target_ip_owned == null) {
+                const resolved = switch (config.dns_resolver) {
+                    .posix => cli.resolveHostDual(self.allocator, url.host, config.prefer_ipv6),
+                    .zlstack => cli.resolveHostZlstackDual(self.allocator, url.host, config.prefer_ipv6),
+                } catch |err| {
+                    self.result.error_msg = @errorName(err);
+                    return;
+                };
+                resolved_ip = resolved.ip;
+                config.target_ip = resolved.ip;
+                config.is_ipv6 = resolved.family == .ipv6;
+            }
+            defer if (resolved_ip) |ip| self.allocator.free(ip);
+            self.publish(.scheduled, null);
+            const hook: ?runner.SampleHook = if (self.observer != null)
+                .{ .ctx = self, .interval_s = 1, .on_sample = onLocalSample, .include_histogram = true, .on_phase = onLocalPhase }
+            else
+                null;
+            const agg = runner.runEngineWithHook(self.allocator, config, true, hook) catch |err| {
+                self.result.error_msg = @errorName(err);
+                return;
+            };
+            self.result.success = agg.valid and !agg.aborted;
+            self.result.remote_valid = self.result.success;
+            self.result.qps = agg.qps;
+            self.result.mb_s = agg.throughput_mb_s;
+            self.result.p99_ms = @as(f64, @floatFromInt(agg.latency.percentile(99))) / 1_000_000;
+            if (!self.result.success) self.result.error_msg = agg.validity_reason;
+            self.result.requests_sent = agg.requests_sent;
+            self.result.requests_completed = agg.requests_completed;
+            self.result.requests_failed = agg.requests_failed;
+            self.result.requests_aborted_at_stop = agg.requests_aborted_at_stop;
+            self.result.requests_drained_completed = agg.requests_drained_completed;
+            self.result.requests_drained_failed = agg.requests_drained_failed;
+            self.result.requests_drained_non_2xx = agg.requests_drained_non_2xx;
+            self.result.status_2xx = agg.status_2xx;
+            self.result.status_3xx = agg.status_3xx;
+            self.result.status_4xx = agg.status_4xx;
+            self.result.status_5xx = agg.status_5xx;
+            self.result.status_other = agg.status_other;
+            self.result.bytes_sent = agg.bytes_sent;
+            self.result.bytes_received = agg.bytes_received;
+            self.result.errors_connect = agg.errors_connect;
+            self.result.errors_timeout = agg.errors_timeout;
+            self.result.errors_read_write = agg.errors_read_write;
+            self.result.duration_s = agg.duration_s;
+            self.result.drain_duration_s = agg.drain_duration_s;
+            self.result.latency_count = agg.latency.count;
+            self.result.latency_min_ns = agg.latency.min_ns;
+            self.result.latency_max_ns = agg.latency.max_ns;
+            self.result.latency_sum_ns = agg.latency.sum_ns;
+            const sparse = self.allocator.alloc(u8, 32768) catch {
+                self.result.success = false;
+                self.result.remote_valid = false;
+                return;
+            };
+            const encoded = agg.latency.writeSparseBuckets(sparse);
+            self.result.latency_buckets = self.allocator.dupe(u8, encoded) catch {
+                self.allocator.free(sparse);
+                self.result.success = false;
+                self.result.remote_valid = false;
+                return;
+            };
+            self.allocator.free(sparse);
+            return;
+        }
 
         // fail-closed：URL 含 shell 元字符时拒绝远程执行，防止命令注入
         if (!isSafeUrlForShell(self.base_cli_cfg.raw_url)) {
@@ -740,7 +1131,9 @@ const WorkerCtx = struct {
 
         // P1-5: Agent 模式——通过 HTTP RPC 分发到常驻 Agent daemon
         if (self.zl_cfg.cluster.use_agent_mode) {
-            self.runViaAgent();
+            self.runViaAgent() catch |err| {
+                if (self.result.error_msg == null) self.result.error_msg = @errorName(err);
+            };
             return;
         }
 
@@ -754,13 +1147,23 @@ const WorkerCtx = struct {
             assigned_threads,
             self.start_at_ns,
         );
-        const remote_cmd = buildRemoteCommand(self.allocator, params, self.zl_cfg.cluster.remote_bin) catch {
+        const remote_cmd = buildRemoteCommandObserved(self.allocator, params, self.zl_cfg.cluster.remote_bin, self.ssh_live) catch {
             self.result.error_msg = "remote command build failed";
             return;
         };
         defer self.allocator.free(remote_cmd);
 
-        const res = execSsh(self.allocator, self.zl_cfg.cluster.bind_ip, self.endpoint.ssh_host, remote_cmd, .{ .host_key_policy = self.zl_cfg.cluster.host_key_policy }) catch |err| {
+        const res = execSsh(self.allocator, self.zl_cfg.cluster.bind_ip, self.endpoint.ssh_host, remote_cmd, .{
+            .host_key_policy = self.zl_cfg.cluster.host_key_policy,
+            .cancel_requested = self.cancel,
+            .stderr_observer = if (self.ssh_live) .{ .ctx = self, .prefix = timeseries.telemetry_prefix, .on_line = onSshTelemetry } else null,
+            .clock_observer = if (self.observer != null) .{
+                .ctx = self,
+                .on_send = onSshClockSend,
+                .on_reply = onSshClockReply,
+                .on_timeout = onSshClockTimeout,
+            } else null,
+        }) catch |err| {
             self.diag_buf = std.fmt.allocPrint(self.allocator, "ssh exec failed: {any}", .{err}) catch null;
             self.result.error_msg = self.diag_buf;
             return;
@@ -796,65 +1199,26 @@ const WorkerCtx = struct {
     /// 共用同一份解析，避免两条分发路径的字段集合各自演化后漂移。
     fn applyReport(self: *WorkerCtx, root: std.json.Value) void {
         if (root != .object) return;
-        if (root.object.get("qps")) |q| {
-            if (q == .float) self.result.qps = q.float;
-            if (q == .integer) self.result.qps = @as(f64, @floatFromInt(q.integer));
-        }
-        if (root.object.get("throughput_mb_s")) |mb| {
-            if (mb == .float) self.result.mb_s = mb.float;
-            if (mb == .integer) self.result.mb_s = @as(f64, @floatFromInt(mb.integer));
-        }
-        if (root.object.get("drain_duration_s")) |v| {
-            if (v == .float and std.math.isFinite(v.float) and v.float >= 0) self.result.drain_duration_s = v.float;
-            if (v == .integer and v.integer >= 0) self.result.drain_duration_s = @floatFromInt(v.integer);
-        }
-        if (root.object.get("requests_sent")) |v| {
-            if (v == .integer) self.result.requests_sent = @intCast(v.integer);
-        }
-        if (root.object.get("requests_completed")) |v| {
-            if (v == .integer) self.result.requests_completed = @intCast(v.integer);
-        }
-        if (root.object.get("requests_failed")) |v| {
-            if (v == .integer) self.result.requests_failed = @intCast(v.integer);
-        }
-        if (root.object.get("status_2xx")) |v| {
-            if (v == .integer) self.result.status_2xx = @intCast(v.integer);
-        }
-        if (root.object.get("status_3xx")) |v| {
-            if (v == .integer) self.result.status_3xx = @intCast(v.integer);
-        }
-        if (root.object.get("status_4xx")) |v| {
-            if (v == .integer) self.result.status_4xx = @intCast(v.integer);
-        }
-        if (root.object.get("status_5xx")) |v| {
-            if (v == .integer) self.result.status_5xx = @intCast(v.integer);
-        }
-        if (root.object.get("errors_connect")) |v| {
-            if (v == .integer) self.result.errors_connect = @intCast(v.integer);
-        }
-        if (root.object.get("errors_timeout")) |v| {
-            if (v == .integer) self.result.errors_timeout = @intCast(v.integer);
-        }
-        if (root.object.get("errors_read_write")) |v| {
-            if (v == .integer) self.result.errors_read_write = @intCast(v.integer);
-        }
-        if (root.object.get("requests_aborted_at_stop")) |v| {
-            if (v == .integer) self.result.requests_aborted_at_stop = @intCast(v.integer);
-        }
-        if (root.object.get("requests_drained_completed")) |v| {
-            if (v == .integer and v.integer >= 0) self.result.requests_drained_completed = @intCast(v.integer);
-        }
-        if (root.object.get("requests_drained_failed")) |v| {
-            if (v == .integer and v.integer >= 0) self.result.requests_drained_failed = @intCast(v.integer);
-        }
-        if (root.object.get("requests_drained_non_2xx")) |v| {
-            if (v == .integer and v.integer >= 0) self.result.requests_drained_non_2xx = @intCast(v.integer);
-        }
-        if (root.object.get("bytes_sent")) |v| {
-            if (v == .integer) self.result.bytes_sent = @intCast(v.integer);
-        }
-        if (root.object.get("bytes_received")) |v| {
-            if (v == .integer) self.result.bytes_received = @intCast(v.integer);
+        self.result.qps = readRemoteNumber(root.object, "qps") orelse 0;
+        self.result.mb_s = readRemoteNumber(root.object, "throughput_mb_s") orelse 0;
+        self.result.duration_s = readRemoteNumber(root.object, "duration_s") orelse 0;
+        self.result.drain_duration_s = readRemoteNumber(root.object, "drain_duration_s") orelse 0;
+
+        var malformed_counter = false;
+        inline for (.{
+            "requests_sent",              "requests_completed",      "requests_failed",          "status_2xx",
+            "status_3xx",                 "status_4xx",              "status_5xx",               "status_other",
+            "errors_connect",             "errors_timeout",          "errors_read_write",        "requests_aborted_at_stop",
+            "requests_drained_completed", "requests_drained_failed", "requests_drained_non_2xx", "bytes_sent",
+            "bytes_received",
+        }) |field| {
+            if (root.object.get(field)) |value| {
+                if (value == .integer and value.integer >= 0) {
+                    @field(self.result, field) = @intCast(value.integer);
+                } else {
+                    malformed_counter = true;
+                }
+            }
         }
 
         // 直方图原始分布：必须 dupe（parsed 随后 deinit），缺失时聚合阶段 fail-closed
@@ -866,16 +1230,16 @@ const WorkerCtx = struct {
         if (root.object.get("latency_stats")) |v| {
             if (v == .object) {
                 if (v.object.get("count")) |c| {
-                    if (c == .integer) self.result.latency_count = @intCast(c.integer);
+                    if (c == .integer and c.integer >= 0) self.result.latency_count = @intCast(c.integer);
                 }
                 if (v.object.get("min_ns")) |c| {
-                    if (c == .integer) self.result.latency_min_ns = @intCast(c.integer);
+                    if (c == .integer and c.integer >= 0) self.result.latency_min_ns = @intCast(c.integer);
                 }
                 if (v.object.get("max_ns")) |c| {
-                    if (c == .integer) self.result.latency_max_ns = @intCast(c.integer);
+                    if (c == .integer and c.integer >= 0) self.result.latency_max_ns = @intCast(c.integer);
                 }
                 if (v.object.get("sum_ns")) |c| {
-                    if (c == .integer) self.result.latency_sum_ns = @intCast(c.integer);
+                    if (c == .integer and c.integer >= 0) self.result.latency_sum_ns = @intCast(c.integer);
                 }
             }
         }
@@ -902,45 +1266,26 @@ const WorkerCtx = struct {
         }
 
         applyRemoteClientMetrics(&self.result, root);
+        if (malformed_counter) self.result.remote_valid = false;
     }
 
-    /// P1-5: 通过 Agent HTTP RPC 分发任务（替代 SSH）
-    fn runViaAgent(self: *WorkerCtx) void {
-        const c = @cImport({
-            @cInclude("sys/socket.h");
-            @cInclude("netinet/in.h");
-            @cInclude("arpa/inet.h");
-            @cInclude("unistd.h");
-            @cInclude("netdb.h");
-        });
-
+    fn runViaAgent(self: *WorkerCtx) !void {
+        const host = self.endpoint.ssh_host;
         const port = self.zl_cfg.cluster.agent_port;
-        var host_buf: [128]u8 = undefined;
-        const host_z = std.fmt.bufPrintZ(&host_buf, "{s}", .{self.endpoint.ssh_host}) catch return;
+        const addresses = try lookupAgent(self.allocator, host, port);
+        defer agent_socket.freeaddrinfo(addresses);
 
-        // DNS 解析
-        var hints = std.mem.zeroes(c.addrinfo);
-        hints.ai_family = c.AF_UNSPEC;
-        hints.ai_socktype = c.SOCK_STREAM;
-        var port_buf: [16]u8 = undefined;
-        const port_str = std.fmt.bufPrintZ(&port_buf, "{d}", .{port}) catch "9091";
-        var addr_list: ?*c.addrinfo = null;
-        if (c.getaddrinfo(host_z.ptr, port_str.ptr, &hints, &addr_list) != 0) return;
-        defer if (addr_list) |a| c.freeaddrinfo(a);
-        const ai = addr_list orelse return;
+        const authority = if (std.mem.indexOfScalar(u8, host, ':') != null)
+            try std.fmt.allocPrint(self.allocator, "[{s}]:{d}", .{ host, port })
+        else
+            try std.fmt.allocPrint(self.allocator, "{s}:{d}", .{ host, port });
+        defer self.allocator.free(authority);
 
-        const sock_fd = c.socket(ai.ai_family, ai.ai_socktype, ai.ai_protocol);
-        if (sock_fd < 0) return;
-        defer _ = c.close(sock_fd);
+        const token = if (std.c.getenv("ZLBENCH_API_TOKEN")) |p| std.mem.span(p) else "";
+        if (std.mem.indexOfAny(u8, token, "\r\n") != null) return error.InvalidAgentToken;
+        const auth = if (token.len > 0) try std.fmt.allocPrint(self.allocator, "Authorization: Bearer {s}\r\n", .{token}) else "";
+        defer if (auth.len > 0) self.allocator.free(auth);
 
-        // 连接超时 10s
-        const tv = c.struct_timeval{ .tv_sec = 10, .tv_usec = 0 };
-        _ = c.setsockopt(sock_fd, c.SOL_SOCKET, c.SO_RCVTIMEO, &tv, @sizeOf(c.struct_timeval));
-        _ = c.setsockopt(sock_fd, c.SOL_SOCKET, c.SO_SNDTIMEO, &tv, @sizeOf(c.struct_timeval));
-
-        if (c.connect(sock_fd, ai.ai_addr, ai.ai_addrlen) != 0) return;
-
-        // 构造 JSON body（与 SSH 模式共用 RemoteParams，避免两套参数白名单漂移）
         const params = RemoteParams.from(
             self.base_cli_cfg,
             self.endpoint.bind_ip,
@@ -948,120 +1293,338 @@ const WorkerCtx = struct {
             @max(1, @min(self.base_cli_cfg.threads, self.assigned_conns)),
             self.start_at_ns,
         );
-        const body = buildAgentBody(self.allocator, params) catch {
-            self.result.error_msg = "agent body build failed";
-            return;
-        };
+        const body = try buildAgentBodyObserved(self.allocator, params, self.observer != null);
         defer self.allocator.free(body);
-
-        const http_req = std.fmt.allocPrint(
+        const dispatch = try std.fmt.allocPrint(
             self.allocator,
-            "POST /agent/v1/task/dispatch HTTP/1.1\r\nHost: {s}:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
-            .{ self.endpoint.ssh_host, port, body.len, body },
-        ) catch {
-            self.result.error_msg = "agent request build failed";
-            return;
-        };
-        defer self.allocator.free(http_req);
+            "POST /agent/v1/task/dispatch HTTP/1.1\r\nHost: {s}\r\n{s}Content-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ authority, auth, body.len, body },
+        );
+        defer self.allocator.free(dispatch);
 
-        _ = c.send(sock_fd, http_req.ptr, http_req.len, 0);
+        // Allocate all report space before admitting work on the agent.
+        const backfill = if (self.observer) |watch| watch.backfill_agent_samples else false;
+        const page_budget: usize = if (backfill) 5 * timeseries.max_histogram_row_bytes else 0;
+        const response = try self.allocator.alloc(u8, 4 * 1024 * 1024 + 8192 + page_budget);
+        defer self.allocator.free(response);
+        const stop_buf = try self.allocator.alloc(u8, authority.len + auth.len + 256);
+        defer self.allocator.free(stop_buf);
 
-        // 读取响应（202 Accepted）——响应带 Content-Length，单次 recv 收不齐必须循环读
-        var resp_buf: [8192]u8 = undefined;
-        const resp = http_request.readResponse(sock_fd, &resp_buf) catch {
-            self.result.error_msg = "agent dispatch: 无响应（端口未监听/超时）";
-            return;
-        };
-
-        // 检查是否 202
-        if (std.mem.indexOf(u8, resp, "202") == null) {
-            const head = std.mem.trim(u8, resp[0..@min(resp.len, 160)], "\r\n ");
-            self.diag_buf = std.fmt.allocPrint(self.allocator, "agent dispatch 被拒: {s}", .{head}) catch null;
-            self.result.error_msg = self.diag_buf;
-            return;
-        }
-
-        // 轮询 task/status 直到完成或超时
-        const deadline_ns = time.nanoTimestamp() + @as(u64, @intFromFloat((self.base_cli_cfg.duration_s + NODE_TIMEOUT_GRACE_S) * 1_000_000_000.0));
-        while (time.nanoTimestamp() < deadline_ns) {
-            time.sleepNs(500_000_000); // 0.5s 轮询间隔
-
-            // 重连查询
-            const poll_fd = c.socket(ai.ai_family, ai.ai_socktype, ai.ai_protocol);
-            if (poll_fd < 0) continue;
-            _ = c.setsockopt(poll_fd, c.SOL_SOCKET, c.SO_RCVTIMEO, &tv, @sizeOf(c.struct_timeval));
-            _ = c.setsockopt(poll_fd, c.SOL_SOCKET, c.SO_SNDTIMEO, &tv, @sizeOf(c.struct_timeval));
-            if (c.connect(poll_fd, ai.ai_addr, ai.ai_addrlen) != 0) {
-                _ = c.close(poll_fd);
-                continue;
-            }
-
-            const status_req = "GET /agent/v1/task/status HTTP/1.1\r\nHost: {s}:{d}\r\nConnection: close\r\n\r\n";
-            _ = c.send(poll_fd, status_req.ptr, status_req.len, 0);
-
-            // status 响应含完整 report（可达数百 KB），4KB 栈缓冲 + 单次 recv 都会截断——
-            // 堆上 4MB 缓冲并循环收齐（评审 P1-4/P1-5 的编排侧一半）
-            const poll_owned = self.allocator.alloc(u8, 4 * 1024 * 1024) catch {
-                _ = c.close(poll_fd);
-                continue;
-            };
-            defer self.allocator.free(poll_owned);
-            const poll_data = http_request.readResponse(poll_fd, poll_owned) catch {
-                _ = c.close(poll_fd);
-                continue;
-            };
-            _ = c.close(poll_fd);
-
-            // 解析 JSON 响应体
-            const body_idx = std.mem.indexOf(u8, poll_data, "\r\n\r\n") orelse continue;
-            const json_body = poll_data[body_idx + 4 ..];
-            const json_start = std.mem.indexOfScalar(u8, json_body, '{') orelse continue;
-            const json_end = std.mem.lastIndexOfScalar(u8, json_body, '}') orelse continue;
-            if (json_end <= json_start) continue;
-
-            var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, json_body[json_start .. json_end + 1], .{}) catch continue;
+        const check_build = self.zl_cfg.cluster.sha_check and !std.mem.eql(u8, build_options.git_sha, "unknown");
+        if (check_build) {
+            if (self.cancelRequested()) return error.Canceled;
+            var health_buf: [512]u8 = undefined;
+            const health_request = try std.fmt.bufPrint(&health_buf, "GET /agent/v1/health HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\n\r\n", .{authority});
+            const health = try sendAgentRpc(addresses, health_request, response);
+            if (health.code != 200) return error.AgentBuildMismatch;
+            var parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, health.body, .{});
             defer parsed.deinit();
-            if (parsed.value != .object) continue;
-            const obj = parsed.value.object;
-
-            // 构建一致性（sha_check）：agent 自报 sha 与控制机不一致 = 协议可能不兼容，fail-closed
-            if (self.zl_cfg.cluster.sha_check) {
-                if (obj.get("git_sha")) |gs| {
-                    if (gs == .string and !std.mem.eql(u8, gs.string, "unknown") and
-                        !std.mem.eql(u8, gs.string, build_options.git_sha))
-                    {
-                        self.diag_buf = std.fmt.allocPrint(self.allocator, "agent 构建不一致: remote={s} local={s}，先跑 'zlbench cluster deploy'", .{ gs.string, build_options.git_sha }) catch null;
-                        self.result.error_msg = self.diag_buf;
-                        return;
-                    }
-                }
-            }
-
-            // 检查状态
-            if (obj.get("status")) |s| {
-                if (s == .string) {
-                    if (std.mem.eql(u8, s.string, "COMPLETED") or std.mem.eql(u8, s.string, "FAILED")) {
-                        // 优先使用完整报告（含 latency_buckets/latency_stats）；
-                        // 旧版 Agent 不带 report 时只拿到 4 个标量，聚合阶段会
-                        // fail-closed（remote_latency_histogram_missing）而不是输出假分位。
-                        if (obj.get("report")) |rep| self.applyReport(rep);
-                        const completed = std.mem.eql(u8, s.string, "COMPLETED");
-                        self.result.success = completed and self.result.remote_valid;
-                        if (!self.result.success and self.result.error_msg == null) {
-                            self.result.error_msg = if (completed)
-                                "agent 样本无效（remote_valid=false，远端自带 validity_reason 未透传）"
-                            else
-                                "agent 任务 FAILED（远端未回 report 或未达 SLA）";
-                        }
-                        return;
-                    }
-                }
-            }
+            if (parsed.value != .object or !agentBuildMatches(parsed.value.object)) return error.AgentBuildMismatch;
         }
-        // 超时
-        self.result.error_msg = "agent task timeout";
+
+        if (self.cancelRequested()) return error.Canceled;
+        const accepted = try sendAgentRpc(addresses, dispatch, response);
+        if (accepted.code != 202) {
+            self.diag_buf = std.fmt.allocPrint(self.allocator, "agent dispatch rejected: HTTP {d}", .{accepted.code}) catch null;
+            self.result.error_msg = self.diag_buf;
+            return error.AgentDispatchRejected;
+        }
+        const task_id = try acceptedTaskId(self.allocator, accepted.body);
+        self.publish(.scheduled, null);
+
+        const stop_request = try std.fmt.bufPrint(stop_buf, "POST /agent/v1/task/stop?task={d} HTTP/1.1\r\nHost: {s}\r\n{s}Content-Length: 0\r\nConnection: close\r\n\r\n", .{ task_id, authority, auth });
+        var status_buf: [512]u8 = undefined;
+        var sample_cursor: u64 = 0;
+
+        var terminal = false;
+        var stop_acknowledged = false;
+        defer if (!terminal and !stop_acknowledged) {
+            _ = sendAgentRpc(addresses, stop_request, response) catch null;
+        };
+
+        const wait_s = self.base_cli_cfg.duration_s + self.base_cli_cfg.warmup_s + NODE_TIMEOUT_GRACE_S;
+        const deadline_ns = time.nanoTimestamp() + @as(u64, @intFromFloat(wait_s * 1_000_000_000.0));
+        var cancellation_deadline: ?u64 = null;
+        var next_poll_ns: u64 = 0;
+        while (time.nanoTimestamp() < (cancellation_deadline orelse deadline_ns)) {
+            const now = time.nanoTimestamp();
+            if (self.cancelRequested() and cancellation_deadline == null) {
+                cancellation_deadline = now + 9_000_000_000;
+                next_poll_ns = now;
+            }
+            if (now < next_poll_ns) {
+                time.sleepNs(@min(next_poll_ns - now, 50_000_000));
+                continue;
+            }
+            next_poll_ns = now + 500_000_000;
+            if (cancellation_deadline != null and !stop_acknowledged) {
+                if (sendAgentRpc(addresses, stop_request, response)) |stop| {
+                    if (stop.code == 404) return error.AgentTaskExpired;
+                    stop_acknowledged = stop.code == 200;
+                } else |_| {}
+            }
+
+            const status_request = if (backfill)
+                try std.fmt.bufPrint(&status_buf, "GET /agent/v1/task/status?task={d}&sample_cursor={d} HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\n\r\n", .{ task_id, sample_cursor, authority })
+            else
+                try std.fmt.bufPrint(&status_buf, "GET /agent/v1/task/status?task={d} HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\n\r\n", .{ task_id, authority });
+            const clock_start = if (self.observer != null) ClockReading.capture() else null;
+            const status = sendAgentRpc(addresses, status_request, response) catch {
+                self.publish(.disconnected, null);
+                continue;
+            };
+            const clock_end = if (self.observer != null) ClockReading.capture() else null;
+            if (status.code == 404) return error.AgentTaskExpired;
+            if (status.code != 200) return error.AgentStatusRejected;
+            var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, status.body, .{}) catch return error.InvalidAgentStatus;
+            defer parsed.deinit();
+            if (parsed.value != .object) return error.InvalidAgentStatus;
+            const obj = parsed.value.object;
+            if (agentTaskId(obj) != task_id) return error.MismatchedAgentTask;
+
+            if (check_build and !agentBuildMatches(obj)) return error.AgentBuildMismatch;
+            if (readClockCheck(obj, clock_start, clock_end)) |probe| self.observeClock(probe);
+
+            const state = obj.get("status") orelse return error.InvalidAgentStatus;
+            if (state != .string) return error.InvalidAgentStatus;
+            const completed = std.mem.eql(u8, state.string, "COMPLETED");
+            const stopped = std.mem.eql(u8, state.string, "STOPPED");
+            const failed = std.mem.eql(u8, state.string, "FAILED");
+            if (obj.get("sample_loss")) |value| {
+                if (value == .string) self.sample_loss = std.meta.stringToEnum(timeseries.SampleLoss, value.string);
+            }
+            var paged = false;
+            if (backfill) {
+                if (obj.get("sample_page")) |page| {
+                    if (page == .object) {
+                        paged = true;
+                        if (try self.ingestAgentPage(page.object, &sample_cursor)) {
+                            next_poll_ns = 0;
+                            continue;
+                        }
+                    }
+                }
+            }
+            if (!completed and !failed and !stopped) {
+                var interval: ?LiveInterval = null;
+                var phase: ?runner.Phase = null;
+                if (self.observer != null) {
+                    if (obj.get("phase")) |value| {
+                        if (value == .string) phase = std.meta.stringToEnum(runner.Phase, value.string);
+                    }
+                    if (obj.get("sample")) |sample| {
+                        if (!paged) interval = parseLiveInterval(self.allocator, sample);
+                    }
+                }
+                const stop_pending = if (obj.get("stop_requested")) |value| value == .bool and value.bool else false;
+                const live_state: @FieldType(LiveEndpoint, "state") = if (stop_pending) .stopping else if (phase) |stage| stateFromPhase(stage) else if (interval != null or (paged and self.live_state == .measuring)) .measuring else if (std.mem.eql(u8, state.string, "SCHEDULED")) .scheduled else .running;
+                self.publish(live_state, interval);
+                continue;
+            }
+            terminal = true;
+            self.reported_stopped = stopped;
+            if (obj.get("report")) |report| self.applyReport(report);
+            self.result.success = completed and self.result.remote_valid;
+            if (!self.result.success) self.result.error_msg = if (stopped) "agent task stopped" else "agent task failed or report invalid";
+            return;
+        }
+        return if (cancellation_deadline != null) error.Canceled else error.AgentTaskTimeout;
+    }
+
+    fn ingestAgentPage(self: *WorkerCtx, page: std.json.ObjectMap, cursor: *u64) !bool {
+        const next = page.get("next_cursor") orelse return error.InvalidAgentStatus;
+        const more = page.get("more") orelse return error.InvalidAgentStatus;
+        const items = page.get("items") orelse return error.InvalidAgentStatus;
+        if (next != .integer or next.integer < 0 or more != .bool or items != .array) return error.InvalidAgentStatus;
+        const offset: u64 = @intCast(next.integer);
+        if (offset < cursor.* or (offset == cursor.* and (more.bool or items.array.items.len > 0))) return error.InvalidAgentStatus;
+        for (items.array.items) |value| {
+            if (parseLiveInterval(self.allocator, value)) |sample| self.publish(.measuring, sample);
+        }
+        cursor.* = offset;
+        return more.bool;
     }
 };
+
+fn parseLiveInterval(allocator: std.mem.Allocator, value: std.json.Value) ?LiveInterval {
+    if (value != .object) return null;
+    const parsed = std.json.parseFromValue(LiveInterval, allocator, value, .{ .ignore_unknown_fields = true }) catch return null;
+    defer parsed.deinit();
+    var sample = parsed.value;
+    if (!std.math.isFinite(sample.t_s) or sample.t_s <= 0 or !std.math.isFinite(sample.interval_s) or sample.interval_s <= 0 or
+        !std.math.isFinite(sample.qps) or sample.qps < 0 or !std.math.isFinite(sample.p99_ms) or sample.p99_ms < 0) return null;
+    sample.histogram = readLiveHistogram(allocator, value.object.get("latency_histogram"));
+    if (sample.rss_kb == 0) sample.rss_kb = null;
+    if (sample.fds == 0) sample.fds = null;
+    return sample;
+}
+
+fn readLiveHistogram(allocator: std.mem.Allocator, encoded: ?std.json.Value) ?metrics.LatencyHistogram {
+    const value = encoded orelse return null;
+    const Wire = struct { version: u32, count: u64, max_ns: u64, buckets: []const u8 };
+    const parsed = std.json.parseFromValue(Wire, allocator, value, .{}) catch return null;
+    defer parsed.deinit();
+    const wire = parsed.value;
+    if (wire.version != 1 or wire.count > std.math.maxInt(i64) or wire.max_ns > std.math.maxInt(i64)) return null;
+    var histogram: metrics.LatencyHistogram = .{ .count = wire.count, .max_ns = wire.max_ns };
+    histogram.loadSparseBuckets(wire.buckets) catch return null;
+    var total: u128 = 0;
+    for (histogram.buckets) |count| total += count;
+    return if (total == wire.count) histogram else null;
+}
+
+const agent_socket = @cImport({
+    @cInclude("sys/socket.h");
+    @cInclude("netdb.h");
+    @cInclude("unistd.h");
+    @cInclude("errno.h");
+});
+
+const AgentHttpResponse = struct {
+    code: u16,
+    body: []const u8,
+};
+
+fn lookupAgent(allocator: std.mem.Allocator, host: []const u8, port: u16) !*agent_socket.addrinfo {
+    const host_z = try allocator.dupeZ(u8, host);
+    defer allocator.free(host_z);
+    var port_buf: [16]u8 = undefined;
+    const port_str = try std.fmt.bufPrintZ(&port_buf, "{d}", .{port});
+    var hints = std.mem.zeroes(agent_socket.addrinfo);
+    hints.ai_family = agent_socket.AF_UNSPEC;
+    hints.ai_socktype = agent_socket.SOCK_STREAM;
+    var addr_list: ?*agent_socket.addrinfo = null;
+    if (agent_socket.getaddrinfo(host_z.ptr, port_str.ptr, &hints, &addr_list) != 0) return error.AgentLookupFailed;
+    return addr_list orelse error.AgentLookupFailed;
+}
+
+pub const EndpointProbe = struct {
+    reachable: bool = true,
+    free_slots: ?u64 = null,
+    source_present: ?bool = null,
+    error_reason: ?[]const u8 = null,
+};
+
+pub fn probeEndpoint(allocator: std.mem.Allocator, cfg: *const config_mod.ClusterConfig, endpoint: Endpoint) !EndpointProbe {
+    if (endpoint.local) return .{};
+    if (!cfg.use_agent_mode) {
+        const result = try execSsh(allocator, cfg.bind_ip, endpoint.ssh_host, "ip -o addr show", .{
+            .host_key_policy = cfg.host_key_policy,
+            .timeout_s = 4,
+        });
+        defer allocator.free(result.stdout);
+        defer allocator.free(result.stderr);
+        if (result.term != .exited or result.term.exited != 0) return error.SshProbeFailed;
+        return .{ .source_present = if (endpoint.bind_ip.len > 0) hasAddress(result.stdout, endpoint.bind_ip) else null };
+    }
+
+    const addresses = try lookupAgent(allocator, endpoint.ssh_host, cfg.agent_port);
+    defer agent_socket.freeaddrinfo(addresses);
+    var buf: [2048]u8 = undefined;
+    const reply = try sendAgentRpc(addresses, "GET /agent/v1/health HTTP/1.1\r\nHost: zlbench-agent\r\nConnection: close\r\n\r\n", &buf);
+    if (reply.code != 200) return error.AgentHealthFailed;
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, reply.body, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.AgentHealthFailed;
+    const fields = parsed.value.object;
+    var result: EndpointProbe = .{};
+    if (fields.get("max_tasks")) |max| {
+        const busy = fields.get("busy_tasks") orelse return error.AgentHealthFailed;
+        if (max != .integer or busy != .integer or max.integer < 0 or busy.integer < 0) return error.AgentHealthFailed;
+        result.free_slots = @intCast(max.integer -| @min(max.integer, busy.integer));
+    }
+    if (endpoint.bind_ip.len > 0) {
+        result.source_present = probeAgentSource(allocator, addresses, endpoint.bind_ip, &buf) catch |err| {
+            result.error_reason = @errorName(err);
+            return result;
+        };
+    }
+    return result;
+}
+
+fn probeAgentSource(allocator: std.mem.Allocator, addresses: *agent_socket.addrinfo, source: []const u8, buf: []u8) !?bool {
+    if (std.mem.indexOfScalar(u8, source, 0) != null or address.parseBindLiteral(source) == null) return error.InvalidSourceIp;
+    const token = if (std.c.getenv("ZLBENCH_API_TOKEN")) |p| std.mem.span(p) else "";
+    if (std.mem.indexOfAny(u8, token, "\r\n") != null) return error.InvalidAgentToken;
+    const auth = if (token.len > 0) try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}\r\n", .{token}) else "";
+    defer if (auth.len > 0) allocator.free(auth);
+    const request = try std.fmt.allocPrint(allocator, "POST /agent/v1/probe/source HTTP/1.1\r\nHost: zlbench-agent\r\n{s}Content-Type: text/plain\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ auth, source.len, source });
+    defer allocator.free(request);
+    const reply = try sendAgentRpc(addresses, request, buf);
+    if (reply.code == 404) return null;
+    if (reply.code == 401) return error.AgentProbeUnauthorized;
+    if (reply.code != 200) return error.AgentSourceProbeFailed;
+    const parsed = try std.json.parseFromSlice(struct { source_present: bool }, allocator, reply.body, .{});
+    defer parsed.deinit();
+    return parsed.value.source_present;
+}
+
+fn sendAgentRpc(addresses: *agent_socket.addrinfo, req: []const u8, buf: []u8) !AgentHttpResponse {
+    var next: ?*agent_socket.addrinfo = addresses;
+    while (next) |ai| : (next = ai.ai_next) {
+        const fd = agent_socket.socket(ai.ai_family, ai.ai_socktype, ai.ai_protocol);
+        if (fd < 0) continue;
+        defer _ = agent_socket.close(fd);
+        const tv = agent_socket.struct_timeval{ .tv_sec = 2, .tv_usec = 0 };
+        _ = agent_socket.setsockopt(fd, agent_socket.SOL_SOCKET, agent_socket.SO_RCVTIMEO, &tv, @sizeOf(agent_socket.struct_timeval));
+        _ = agent_socket.setsockopt(fd, agent_socket.SOL_SOCKET, agent_socket.SO_SNDTIMEO, &tv, @sizeOf(agent_socket.struct_timeval));
+        if (agent_socket.connect(fd, ai.ai_addr, ai.ai_addrlen) != 0) continue;
+
+        var sent: usize = 0;
+        while (sent < req.len) {
+            const n = agent_socket.send(fd, req[sent..].ptr, req.len - sent, agent_socket.MSG_NOSIGNAL);
+            if (n < 0 and std.c._errno().* == agent_socket.EINTR) continue;
+            if (n <= 0) return error.AgentSendFailed;
+            sent += @intCast(n);
+        }
+
+        const data = try http_request.readResponse(fd, buf);
+        const line_end = std.mem.indexOf(u8, data, "\r\n") orelse return error.InvalidAgentHttpResponse;
+        var line = std.mem.splitScalar(u8, data[0..line_end], ' ');
+        const version = line.next() orelse return error.InvalidAgentHttpResponse;
+        if (!std.mem.eql(u8, version, "HTTP/1.1") and !std.mem.eql(u8, version, "HTTP/1.0"))
+            return error.InvalidAgentHttpResponse;
+        const code = try std.fmt.parseInt(u16, line.next() orelse return error.InvalidAgentHttpResponse, 10);
+        const body_start = std.mem.indexOf(u8, data, "\r\n\r\n") orelse return error.InvalidAgentHttpResponse;
+        return .{ .code = code, .body = data[body_start + 4 ..] };
+    }
+    return error.AgentConnectFailed;
+}
+
+fn agentBuildMatches(object: std.json.ObjectMap) bool {
+    const sha = object.get("git_sha") orelse return false;
+    return sha == .string and std.mem.eql(u8, sha.string, build_options.git_sha);
+}
+
+fn agentTaskId(object: std.json.ObjectMap) ?u64 {
+    const id = object.get("task_id") orelse return null;
+    return if (id == .integer and id.integer > 0) @intCast(id.integer) else null;
+}
+
+fn acceptedTaskId(allocator: std.mem.Allocator, body: []const u8) !u64 {
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.MissingAgentTaskId;
+    return agentTaskId(parsed.value.object) orelse error.MissingAgentTaskId;
+}
+
+test "cluster: dispatch task ID must be a positive integer" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectEqual(@as(u64, 42), try acceptedTaskId(allocator, "{\"task_id\":42}"));
+    for ([_][]const u8{ "{}", "{\"task_id\":0}", "{\"task_id\":-1}", "{\"task_id\":\"42\"}" }) |body| {
+        try std.testing.expectError(error.MissingAgentTaskId, acceptedTaskId(allocator, body));
+    }
+}
+
+fn readRemoteNumber(object: std.json.ObjectMap, key: []const u8) ?f64 {
+    const value = object.get(key) orelse return null;
+    const number: f64 = switch (value) {
+        .integer => @floatFromInt(value.integer),
+        .float => value.float,
+        else => return null,
+    };
+    return if (std.math.isFinite(number) and number >= 0) number else null;
+}
 
 /// Missing or malformed remote validity and telemetry cannot establish a valid sample.
 fn applyRemoteClientMetrics(result: *NodeResult, root: std.json.Value) void {
@@ -1120,9 +1683,72 @@ fn addRemoteClientMetrics(agg: *metrics.AggregatedMetrics, result: *const NodeRe
     if (std.mem.eql(u8, result.client_saturation, "critical")) {
         agg.client_saturation = "critical";
     } else if (std.mem.eql(u8, result.client_saturation, "warning") and
-        !std.mem.eql(u8, agg.client_saturation, "critical")) {
+        !std.mem.eql(u8, agg.client_saturation, "critical"))
+    {
         agg.client_saturation = "warning";
     }
+}
+
+fn startNodeWorkers(
+    contexts: []WorkerCtx,
+    threads: []std.Thread,
+    cancel: *std.atomic.Value(bool),
+    started: *usize,
+    comptime spawn: fn (*WorkerCtx) anyerror!std.Thread,
+) !void {
+    errdefer {
+        cancel.store(true, .release);
+        for (threads[0..started.*]) |thread| thread.join();
+    }
+    for (contexts, threads) |*ctx, *thread| {
+        thread.* = try spawn(ctx);
+        started.* += 1;
+    }
+}
+
+test "cluster: partial startup cancels and joins already running workers" {
+    const fixture = struct {
+        fn spawn(ctx: *WorkerCtx) !std.Thread {
+            if (ctx.assigned_conns == 2) return error.SimulatedSpawnFailure;
+            return std.Thread.spawn(.{}, run, .{ctx});
+        }
+
+        fn run(ctx: *WorkerCtx) void {
+            while (!ctx.cancelRequested()) time.sleepNs(1_000_000);
+            ctx.completed.store(true, .release);
+        }
+    };
+    var cancel = std.atomic.Value(bool).init(false);
+    var contexts = [_]WorkerCtx{
+        .{
+            .allocator = std.testing.allocator,
+            .zl_cfg = undefined,
+            .base_cli_cfg = undefined,
+            .endpoint = undefined,
+            .assigned_conns = 1,
+            .result = undefined,
+            .cancel = &cancel,
+        },
+        .{
+            .allocator = std.testing.allocator,
+            .zl_cfg = undefined,
+            .base_cli_cfg = undefined,
+            .endpoint = undefined,
+            .assigned_conns = 2,
+            .result = undefined,
+            .cancel = &cancel,
+        },
+    };
+    var threads: [2]std.Thread = undefined;
+    var started: usize = 0;
+    try std.testing.expectError(error.SimulatedSpawnFailure, startNodeWorkers(&contexts, &threads, &cancel, &started, fixture.spawn));
+    try std.testing.expectEqual(@as(usize, 1), started);
+    try std.testing.expect(contexts[0].completed.load(.acquire));
+    try std.testing.expect(!contexts[1].completed.load(.acquire));
+}
+
+fn jobCanceled(config: cli.Config) bool {
+    return signals.requested() or if (config.cancel_requested) |flag| flag.load(.acquire) else false;
 }
 
 /// 跨集群多节点分布式发压协调器
@@ -1135,6 +1761,17 @@ pub fn runDistributed(
     /// 默认 false：ladder/soak/adaptive/capacity 的子聚合不需要节点级明细，避免泄漏面。
     collect_per_node: bool,
 ) !metrics.AggregatedMetrics {
+    return runDistributedObserved(allocator, zl_cfg, base_cli_cfg, quiet, collect_per_node, null);
+}
+
+pub fn runDistributedObserved(
+    allocator: std.mem.Allocator,
+    zl_cfg: ZlbenchConfig,
+    base_cli_cfg: cli.Config,
+    quiet: bool,
+    collect_per_node: bool,
+    observer: ?LiveObserver,
+) !metrics.AggregatedMetrics {
     const endpoints = try zl_cfg.cluster.getEndpointsFiltered(allocator, base_cli_cfg.selected_nodes);
     defer allocator.free(endpoints);
 
@@ -1143,12 +1780,25 @@ pub fn runDistributed(
         return error.NoClusterEndpoints;
     }
 
+    if (base_cli_cfg.selected_nodes) |selections| {
+        for (selections) |selection| {
+            for (endpoints) |endpoint| {
+                if (endpoint.matchesSelection(selection)) break;
+            } else return error.UnknownClusterNode;
+        }
+    }
+    if (base_cli_cfg.connections < endpoints.len) return error.InsufficientConnections;
+    if (jobCanceled(base_cli_cfg)) return error.Canceled;
+
     if (!quiet and !base_cli_cfg.json_output) {
         std.debug.print(">>> [Distributed Orchestration] Dispatching to {d} Source IP Endpoints <<<\n", .{endpoints.len});
     }
 
     // 分发前构建一致性门：宁可不开跑，也不要整场 FAIL 查不出原因（2026-10-26 事故回归防护）
-    verifyRemoteBuilds(allocator, zl_cfg, endpoints) catch |err| {
+    const ssh_probes = if (observer != null and !zl_cfg.cluster.use_agent_mode) try allocator.alloc(RemoteProbe, endpoints.len) else null;
+    defer if (ssh_probes) |probes| allocator.free(probes);
+    if (ssh_probes) |probes| @memset(probes, .{});
+    verifyRemoteBuilds(allocator, zl_cfg, endpoints, base_cli_cfg, ssh_probes) catch |err| {
         if (err == error.RemoteBuildMismatch) {
             std.debug.print("Error: 远端构建一致性检查未通过，分发已拒绝（cluster.sha_check=false 可关闭，不建议）\n", .{});
         }
@@ -1169,8 +1819,16 @@ pub fn runDistributed(
     var contexts = try allocator.alloc(WorkerCtx, endpoints.len);
     defer allocator.free(contexts);
 
-    var threads = try allocator.alloc(std.Thread, endpoints.len);
+    const threads = try allocator.alloc(std.Thread, endpoints.len);
     defer allocator.free(threads);
+
+    var cancel = std.atomic.Value(bool).init(false);
+    var started: usize = 0;
+    defer for (contexts[0..started]) |*ctx| {
+        if (ctx.result.latency_buckets) |b| allocator.free(b);
+        if (ctx.diag_buf) |d| allocator.free(d);
+    };
+    if (jobCanceled(base_cli_cfg)) return error.Canceled;
 
     for (endpoints, 0..) |ep, idx| {
         const assigned = conns_per_ep + if (remainder > 0) @as(usize, 1) else @as(usize, 0);
@@ -1184,9 +1842,16 @@ pub fn runDistributed(
             .assigned_conns = assigned,
             .start_at_ns = barrier_ns,
             .result = undefined,
+            .cancel = &cancel,
+            .observer = observer,
+            .live_index = idx,
+            .selected_count = endpoints.len,
+            .ssh_live = if (ssh_probes) |probes| probes[idx].telemetry else false,
+            .clock_check = if (ssh_probes) |probes| probes[idx].clock else null,
         };
-        threads[idx] = try std.Thread.spawn(.{}, WorkerCtx.run, .{&contexts[idx]});
+        contexts[idx].publish(.queued, null);
     }
+    try startNodeWorkers(contexts, threads, &cancel, &started, WorkerCtx.spawn);
 
     // 所有节点线程都必须 join。SSH 命令外层已加 `timeout`，远端必然在有界时间内返回；
     // 早期实现在全局超时后 break 却不 join：未结束的线程继续写 ctx.result，
@@ -1196,13 +1861,17 @@ pub fn runDistributed(
     var budget_reported = false;
 
     for (threads, 0..) |t, idx| {
-        const elapsed = time.nanoTimestamp() - start_ns;
-        if (elapsed >= node_timeout_ns and !budget_reported) {
-            budget_reported = true;
-            std.debug.print("  [!] Node budget {d:.1}s exceeded; still waiting for bounded remote timeout ({s})\n", .{
-                @as(f64, @floatFromInt(elapsed)) / 1_000_000_000.0,
-                endpoints[idx].ssh_host,
-            });
+        while (!contexts[idx].completed.load(.acquire)) {
+            if (jobCanceled(base_cli_cfg)) cancel.store(true, .release);
+            const elapsed = time.nanoTimestamp() - start_ns;
+            if (elapsed >= node_timeout_ns and !budget_reported) {
+                budget_reported = true;
+                std.debug.print("  [!] Node budget {d:.1}s exceeded; still waiting for bounded remote timeout ({s})\n", .{
+                    @as(f64, @floatFromInt(elapsed)) / 1_000_000_000.0,
+                    endpoints[idx].ssh_host,
+                });
+            }
+            time.sleepNs(20_000_000);
         }
         t.join();
     }
@@ -1220,10 +1889,12 @@ pub fn runDistributed(
 
     var any_node_failed = false;
     var histogram_complete = true;
+    var observed_duration_s: f64 = 0;
 
     for (contexts) |*ctx| {
         const r = &ctx.result;
         if (!r.success) any_node_failed = true;
+        observed_duration_s = @max(observed_duration_s, r.duration_s);
 
         addRemoteClientMetrics(&agg, r);
 
@@ -1247,25 +1918,38 @@ pub fn runDistributed(
         agg.bytes_received += r.bytes_received;
 
         if (r.latency_count == 0) continue;
-        if (r.latency_buckets) |text| {
-            agg.latency.loadSparseBuckets(text) catch {
-                histogram_complete = false;
-            };
-        } else {
-            // 旧版远端不输出桶：分位不可信，必须 fail-closed 而不是静默输出 max
+        const buckets = r.latency_buckets orelse {
             histogram_complete = false;
+            continue;
+        };
+        var node_histogram = metrics.LatencyHistogram{
+            .count = r.latency_count,
+            .sum_ns = r.latency_sum_ns,
+            .min_ns = r.latency_min_ns,
+            .max_ns = r.latency_max_ns,
+        };
+        node_histogram.loadSparseBuckets(buckets) catch {
+            histogram_complete = false;
+            continue;
+        };
+        if (!node_histogram.isSelfConsistent()) {
+            histogram_complete = false;
+            continue;
         }
-        agg.latency.count += r.latency_count;
-        agg.latency.sum_ns += r.latency_sum_ns;
-        if (r.latency_min_ns > 0 and r.latency_min_ns < agg.latency.min_ns) agg.latency.min_ns = r.latency_min_ns;
-        if (r.latency_max_ns > agg.latency.max_ns) agg.latency.max_ns = r.latency_max_ns;
+        agg.latency.merge(&node_histogram);
     }
 
     if (agg.latency.min_ns == std.math.maxInt(u64)) agg.latency.min_ns = 0;
 
     // 用合并后的计数器重跑守恒式与门禁，而不是硬编码 valid = true。
+    const canceled = cancel.load(.acquire);
+    if (canceled) agg.duration_s = observed_duration_s;
     agg.finalize(base_cli_cfg.tolerate_errors);
-    if (!histogram_complete or !agg.latency.isSelfConsistent()) {
+    if (canceled) {
+        agg.aborted = true;
+        agg.valid = false;
+        agg.validity_reason = "canceled";
+    } else if (!histogram_complete or !agg.latency.isSelfConsistent()) {
         agg.valid = false;
         agg.validity_reason = "remote_latency_histogram_missing";
     } else if (any_node_failed) {
@@ -1330,6 +2014,8 @@ pub fn runDistributed(
                     .success = r.success,
                     .qps = r.qps,
                     .p99_ms = r.p99_ms,
+                    .duration_s = r.duration_s,
+                    .drain_duration_s = r.drain_duration_s,
                     .requests_sent = r.requests_sent,
                     .requests_completed = r.requests_completed,
                     .requests_failed = r.requests_failed,
@@ -1349,12 +2035,6 @@ pub fn runDistributed(
             }
             agg.per_node = nm;
         } else |_| {}
-    }
-
-    // NodeResult.latency_buckets / diag_buf 是 dupe/allocPrint 出来的，聚合完成后集中释放
-    for (contexts) |*ctx| {
-        if (ctx.result.latency_buckets) |b| allocator.free(b);
-        if (ctx.diag_buf) |d| allocator.free(d);
     }
 
     return agg;
@@ -1378,8 +2058,7 @@ test "cluster: parseRemoteBuildSha accepts new-binary json and rejects everythin
 
 test "cluster: remote client diagnostics are copied and remote invalidity remains fail-closed" {
     const a = std.testing.allocator;
-    var parsed = try std.json.parseFromSlice(std.json.Value, a,
-        "{\"valid\":false,\"client_samples\":12,\"client_cpu_pct_peak\":399.2,\"client_saturation\":\"critical\",\"drain_duration_s\":0,\"requests_drained_completed\":0,\"requests_drained_failed\":0,\"requests_drained_non_2xx\":0}", .{});
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"valid\":false,\"client_samples\":12,\"client_cpu_pct_peak\":399.2,\"client_saturation\":\"critical\",\"drain_duration_s\":0,\"requests_drained_completed\":0,\"requests_drained_failed\":0,\"requests_drained_non_2xx\":0}", .{});
     defer parsed.deinit();
 
     var result = NodeResult{
@@ -1406,8 +2085,7 @@ test "cluster: remote client diagnostics are copied and remote invalidity remain
     try std.testing.expect(!legacy_result.remote_valid);
     try std.testing.expectEqualStrings("unknown", legacy_result.client_saturation);
 
-    var complete = try std.json.parseFromSlice(std.json.Value, a,
-        "{\"valid\":true,\"client_samples\":2,\"client_cpu_pct_peak\":4,\"client_saturation\":\"none\",\"drain_duration_s\":0,\"requests_drained_completed\":0,\"requests_drained_failed\":0,\"requests_drained_non_2xx\":0}", .{});
+    var complete = try std.json.parseFromSlice(std.json.Value, a, "{\"valid\":true,\"client_samples\":2,\"client_cpu_pct_peak\":4,\"client_saturation\":\"none\",\"drain_duration_s\":0,\"requests_drained_completed\":0,\"requests_drained_failed\":0,\"requests_drained_non_2xx\":0}", .{});
     defer complete.deinit();
     applyRemoteClientMetrics(&legacy_result, complete.value);
     try std.testing.expect(legacy_result.remote_valid);
@@ -1425,8 +2103,7 @@ test "cluster: remote drain terminals propagate and missing fields fail closed" 
         .start_at_ns = 0,
         .result = .{ .endpoint = .{ .ssh_host = "127.0.0.1", .bind_ip = "127.0.0.1" }, .conns = 1, .success = false },
     };
-    var report_json = try std.json.parseFromSlice(std.json.Value, a,
-        "{\"valid\":true,\"client_samples\":1,\"client_cpu_pct_peak\":2,\"client_saturation\":\"none\",\"drain_duration_s\":0.25,\"requests_sent\":2,\"requests_drained_completed\":1,\"requests_drained_failed\":1,\"requests_drained_non_2xx\":1}", .{});
+    var report_json = try std.json.parseFromSlice(std.json.Value, a, "{\"valid\":true,\"client_samples\":1,\"client_cpu_pct_peak\":2,\"client_saturation\":\"none\",\"drain_duration_s\":0.25,\"requests_sent\":2,\"requests_drained_completed\":1,\"requests_drained_failed\":1,\"requests_drained_non_2xx\":1}", .{});
     defer report_json.deinit();
     ctx.applyReport(report_json.value);
     try std.testing.expect(ctx.result.remote_valid);
@@ -1434,8 +2111,7 @@ test "cluster: remote drain terminals propagate and missing fields fail closed" 
     try std.testing.expectEqual(@as(u64, 1), ctx.result.requests_drained_failed);
     try std.testing.expectEqual(@as(u64, 1), ctx.result.requests_drained_non_2xx);
     try std.testing.expectEqual(@as(f64, 0.25), ctx.result.drain_duration_s);
-    var old_json = try std.json.parseFromSlice(std.json.Value, a,
-        "{\"valid\":true,\"client_samples\":1,\"client_cpu_pct_peak\":2,\"client_saturation\":\"none\"}", .{});
+    var old_json = try std.json.parseFromSlice(std.json.Value, a, "{\"valid\":true,\"client_samples\":1,\"client_cpu_pct_peak\":2,\"client_saturation\":\"none\"}", .{});
     defer old_json.deinit();
     ctx.applyReport(old_json.value);
     try std.testing.expect(!ctx.result.remote_valid);
@@ -1501,7 +2177,7 @@ test "cluster: buildRemoteCommand keeps flag/value pairing and quotes hostile ar
     try std.testing.expect(std.mem.startsWith(u8, cmd, "timeout ")); // 外层硬超时兜底仍在
 }
 
-test "cluster: buildRemoteCommand + buildAgentBody forward prefer_ipv6 and explicit seed" {
+test "cluster: buildRemoteCommand + buildAgentBody forward IPv6, resolver, and explicit seed" {
     const a = std.testing.allocator;
     var p = std.mem.zeroes(RemoteParams);
     p.url = "http://10.0.0.1/";
@@ -1512,19 +2188,25 @@ test "cluster: buildRemoteCommand + buildAgentBody forward prefer_ipv6 and expli
     p.proto = "h1";
     p.method = "GET";
     p.headers = &.{};
+    p.bind_ip = "192.168.2.31";
     p.prefer_ipv6 = true;
+    p.dns_resolver = .zlstack;
     p.seed = 99;
     const cmd = try buildRemoteCommand(a, p, "/usr/bin/zlbench");
     defer a.free(cmd);
+    try std.testing.expect(std.mem.indexOf(u8, cmd, "'--dns-resolver' 'zlstack'") != null);
     try std.testing.expect(std.mem.indexOf(u8, cmd, "'--ipv6'") != null);
     try std.testing.expect(std.mem.indexOf(u8, cmd, "'--seed' '99' '--json'") != null);
     const body = try buildAgentBody(a, p);
     defer a.free(body);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"--bind\",\"192.168.2.31\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"--dns-resolver\",\"zlstack\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"--ipv6\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"--seed\",\"99\"") != null);
 
     // 未显式指定（默认）→ 两条路径都不注入，保持节点各自按墙钟取种子
     p.prefer_ipv6 = false;
+    p.dns_resolver = .posix;
     p.seed = 0;
     const cmd2 = try buildRemoteCommand(a, p, "/usr/bin/zlbench");
     defer a.free(cmd2);
@@ -1532,6 +2214,7 @@ test "cluster: buildRemoteCommand + buildAgentBody forward prefer_ipv6 and expli
     try std.testing.expect(std.mem.indexOf(u8, cmd2, "--seed") == null);
     const body2 = try buildAgentBody(a, p);
     defer a.free(body2);
+    try std.testing.expect(std.mem.indexOf(u8, body2, "--dns-resolver") == null);
     try std.testing.expect(std.mem.indexOf(u8, body2, "--seed") == null);
 }
 

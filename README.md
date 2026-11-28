@@ -126,6 +126,16 @@ zlbench/
 
 ---
 
+WebUI 的同步和异步入口接受相同的任务参数。支持吞吐压测 `scenario: "blast"` 和持续压测 `scenario: "soak"`。持续压测入口可从 `GET /api/scenarios` 载入 TOML 中的时长、并发和 SLA。长稳报告按 `[soak]` 的 `interval_s` 汇集各发压端的连续采样，显示区间 QPS、请求错误率、RSS、FD 数和首次超限。分布式长稳只用所有选定端点的对齐区间判定集群 `min_qps`。可在 `[soak]` 中配置 `endpoint_min_qps` 单独检查各端点，默认 0 表示关闭。错误率和 `max_rss_growth_pct` 继续逐端点检查。历史页和 `GET /api/v1/jobs/<id>/soak` 保留最近 128 个明细点，并为每个端点保留最多 32 个覆盖全程采样的趋势桶，记录最低区间 QPS 和资源峰值。
+
+长稳 `soak_verdict` 为 `PASS`、`FAIL` 或 `INCOMPLETE`。`overall_sla_pass` 保留整轮 SLA 判定。同步接口仅在整轮 SLA 和长稳判定都通过时返回 HTTP 200，长稳失败或证据不足返回 HTTP 412。HTML 和 Markdown 导出也显示长稳判定、整轮 SLA 和超限或缺样证据。新版本 Agent 可按游标补拉错过的区间，任务完成时会先取回终态尾段再判定。Agent 按任务保留采样，`ZLBENCH_AGENT_SAMPLE_MAX_BYTES` 默认 64 MiB，`ZLBENCH_AGENT_SAMPLE_TTL_SECONDS` 默认 3600 秒。任务结束后达到保留期或任务槽被复用时释放采样。触及容量上限或保留期时，Agent 返回缺样原因。
+
+可通过 `proto` 选择协议，通过 `verify_tls`、`prefer_ipv6` 和 `dns_resolver` 配置传输与解析。分布式任务使用启动 WebUI 时加载的 TOML 配置和请求中的 `nodes` 筛选。同步任务的样本无效或 SLA 未达标时返回 412。同步响应和异步任务详情都包含 `sample_valid` 与 `validity_reason`。
+
+历史页支持按发压端点筛选，实时和历史端点报告均可按列排序。历史对比展示已保存的发压端点、传输和 SLA 配置。新任务重启后可从历史页查看配置并提交复跑。`POST /api/v1/jobs/<id>/rerun` 复用现有鉴权、目标检查和分布式预检，并分配新任务 ID。历史配置缺失或分布式端点、顺序及传输设置变化时返回 409。
+
+使用 `POST /api/stop?job_id=<id>` 取消指定的活动任务。接口接受取消后，任务在收尾结束时转为 `CANCELLED`。活动任务 ID 可从 `GET /api/status` 获取。
+
 ## 快速上手
 
 ### 1. 编译
@@ -273,6 +283,18 @@ sudo bash scripts/install_zlbench_units.sh --component agent --no-start   # 发�
   已存在的 `/usr/local/bin/zlbench`，只在缺失时才从 `--bin` 拷贝。
 
 ---
+
+## 选择分布式发压端
+
+在 WebUI 打开分布式模式后，可逐个选择源 IP、选择某台主机的全部源 IP，或选择本机用户态节点。总并发按选中端点分配，至少每个端点一条连接。同一 Agent 同时运行多个源 IP 时，`--max-tasks` 需覆盖选中的端点数。
+
+API 的 `nodes` 和 CLI 的 `--nodes` 均接受 `local`、主机名和 `endpoint:<主机>@<源IP>`。主机名选中该主机的全部已配置端点，精确 ID 可从 `GET /api/cluster/nodes` 获取。
+
+WebUI 的手动预检与同步、异步 API 提交共用检查逻辑。提交分布式任务时，控制台会重新检查所选端点。明显失败时返回 HTTP 409 和逐端点原因，不创建任务。预检整体等待预算为 5 秒，由最多 8 个全局后台线程并行检查。旧 Agent 未提供绑址或容量信息时显示「未验证」，实际任务槽仍由 Agent 派发时核定。
+
+SSH 发压端在 `zlbench version --json` 声明 `ssh_live_telemetry: 1` 时上报运行阶段、区间指标和延迟直方图。未声明该能力的版本继续返回最终报告。SSH 子进程继承控制台的环境，支持通过 `SSH_AUTH_SOCK` 使用已加载的密钥。
+
+控制台用 SSH 版本探测和 Agent 状态响应中的墙钟时间估计偏差区间。SSH 发压任务在同一会话里每 3 秒复测，计时从会话就绪后开始。端点表显示时钟已验证、超限或证据不足。发压端之间或相对控制端的偏差区间能确认超过 150ms 时，暂停集群实时汇总，并显示偏差范围。即使偏差后来恢复，该轮完成时仍会按 `generator_clock_skew` 标记样本无效，最终 SLA 判失败。端点实时采样与任务终态报告仍可用。检测到控制端墙钟跳变时丢弃本次探测。偏差证据不足时，现有测量窗口校验继续生效。
 
 ## 安全姿态与已知限制
 

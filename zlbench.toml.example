@@ -63,6 +63,8 @@ concurrency = 10000
 cooldown_s = 10.0
 # 允许的最大 RSS 漂移百分比（0 = 只报告不门禁）
 max_rss_growth_pct = 0.0
+# WebUI 长稳单端点最低 QPS（0 = 关闭）
+endpoint_min_qps = 0.0
 
 [sla]
 # 门禁通过最低期望 QPS

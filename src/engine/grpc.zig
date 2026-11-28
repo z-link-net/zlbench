@@ -356,11 +356,13 @@ pub fn runGrpcEngine(
         conn.* = .{};
         conn.max_concurrent_streams = if (max_streams > 0) max_streams else 1;
     }
+    defer for (conns) |*conn| closeGrpcConn(conn);
 
     const tip = if (cfg.target_ip.len > 0) cfg.target_ip else cfg.url.host;
     const parsed = address.parseIpLiteral(tip, cfg.url.port) orelse return error.InvalidTargetIp;
 
     for (conns, 0..) |*conn, idx| {
+        if (stop_flag.load(.acquire)) return;
         try openGrpcConn(conn, cfg, parsed, ssl_ctx, epoll_fd, @intCast(idx));
     }
 
@@ -456,8 +458,6 @@ pub fn runGrpcEngine(
             }
         }
     }
-
-    for (conns) |*conn| closeGrpcConn(conn);
 }
 
 /// 周期性维护：退避到期重连 + 超时检测 + 限速下主动驱动发送

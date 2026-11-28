@@ -84,6 +84,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     ignoreSigPipe();
     // SIGINT/SIGTERM -> 原子置位，场景循环在 tick 点提前收尾并输出部分报表
     signals.install();
+    @import("orchestrator/remote_exec.zig").controller_environ = init.environ;
     const allocator = std.heap.c_allocator;
 
     const args = try init.args.toSlice(allocator);
@@ -104,7 +105,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
             // `ssh ... version --json` 捕获 stdout，写 stderr 会探测不到 sha 而整场分发失败。
             for (config.sub_args) |a| {
                 if (std.mem.eql(u8, a, "--json")) {
-                    metrics.printStdout("{{\"version\":\"{s}\",\"git_sha\":\"{s}\"}}\n", .{ ZLBENCH_VERSION, build_options.git_sha });
+                    metrics.printStdout("{{\"version\":\"{s}\",\"git_sha\":\"{s}\",\"ssh_live_telemetry\":1,\"wall_clock_ns\":{d}}}\n", .{
+                        ZLBENCH_VERSION, build_options.git_sha, time.wallNs(),
+                    });
                     return;
                 }
             }
@@ -406,16 +409,22 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 if (config.distributed) {
                     std.debug.print("warning: --timeseries is ignored in distributed mode (interval sampling is local-only)\n", .{});
                 } else {
-                    ts_sink = try timeseries.Sink.open(allocator, path);
+                    ts_sink = if (config.timeseries_spool_bytes) |budget|
+                        timeseries.Sink.openSpool(allocator, path, budget) catch null
+                    else
+                        try timeseries.Sink.open(allocator, path);
                 }
             }
             defer if (ts_sink) |*s| s.close();
+            var telemetry = if (config.live_stderr and !config.distributed) timeseries.Sink.stderrTelemetry() else null;
 
             // P2-3: 客户端饱和监控——先撞墙的常常是发压机本身
             var sat_monitor = saturation.Monitor.init();
             var recorder = runner.SampleRecorder{
                 .allocator = allocator,
                 .sink = if (ts_sink != null) &ts_sink.? else null,
+                .telemetry = if (telemetry != null) &telemetry.? else null,
+                .include_histogram = config.timeseries_histogram or telemetry != null,
                 .monitor = if (config.distributed) null else &sat_monitor,
                 .keep = config.html_output != null,
             };
@@ -735,6 +744,7 @@ test {
     _ = @import("scenarios/soak.zig");
     _ = @import("scenarios/baseline.zig");
     _ = @import("orchestrator/cluster.zig");
+    _ = @import("orchestrator/remote_exec.zig");
     _ = @import("report/report.zig");
     _ = @import("report/csv.zig");
     _ = @import("proto/address.zig");
@@ -749,6 +759,7 @@ test {
     _ = @import("webui/http_util.zig");
     _ = @import("webui/jobs.zig");
     _ = @import("webui/routes.zig");
+    _ = @import("webui/live_aggregate.zig");
     _ = @import("agent/agent.zig");
     _ = @import("scenarios/capacity.zig");
     _ = @import("scenarios/chaos.zig");

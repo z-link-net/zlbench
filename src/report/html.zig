@@ -35,6 +35,11 @@ pub fn writeRunHtml(writer: anytype, meta: report_mod.ReportMetadata, agg: *cons
     defer a.free(title_h);
     const url_h = try escHtml(a, meta.target_url);
     defer a.free(url_h);
+    const proto_h = try escHtml(a, meta.proto);
+    defer a.free(proto_h);
+    const incomplete = if (meta.stability) |report| std.mem.eql(u8, report.verdict, "INCOMPLETE") else false;
+    const validity_h = if (!agg.valid or agg.aborted) try escHtml(a, agg.validity_reason) else null;
+    defer if (validity_h) |reason| a.free(reason);
 
     const total_reqs = agg.requests_completed + agg.requests_failed;
     const success_rate_pct = if (total_reqs > 0)
@@ -235,11 +240,11 @@ pub fn writeRunHtml(writer: anytype, meta: report_mod.ReportMetadata, agg: *cons
         url_h,
         title_h,
         url_h,
-        try escHtml(a, meta.proto),
+        proto_h,
         agg.concurrency,
         agg.duration_s,
         if (meta.sla_pass) "badge-pass" else "badge-fail",
-        if (meta.sla_pass) "SLA PASSED" else "SLA FAILED",
+        if (meta.sla_pass) "SLA PASSED" else if (incomplete) "SLA INCOMPLETE" else "SLA FAILED",
         agg.qps,
         agg.throughput_mb_s,
         p99_ms,
@@ -249,9 +254,27 @@ pub fn writeRunHtml(writer: anytype, meta: report_mod.ReportMetadata, agg: *cons
         agg.requests_completed,
         agg.requests_failed,
         if (meta.sla_pass) "val-emerald" else "val-rose",
-        if (meta.sla_pass) "PASS" else "FAIL",
-        if (meta.sla_pass) "All SLA criteria met" else "Threshold exceeded",
+        if (meta.sla_pass) "PASS" else if (incomplete) "INCOMPLETE" else "FAIL",
+        validity_h orelse if (meta.sla_pass) "All SLA criteria met" else if (incomplete) "Insufficient sample coverage" else if (meta.stability != null) "One or more SLA checks failed" else "Threshold exceeded",
     });
+
+    if (meta.stability) |stability| {
+        try writer.print("<section class=\"card\"><h2>Stability report</h2><ul><li>Long-run verdict: <strong>{s}</strong></li><li>Whole-run SLA: <strong>{s}</strong></li><li>Sample coverage: {s}</li>", .{
+            stability.verdict,                                               if (stability.overall_sla_pass) "PASS" else "FAIL",
+            if (stability.evidence_incomplete) "Incomplete" else "Complete",
+        });
+        if (stability.cluster_first_failure) |breach|
+            try writer.print("<li>Cluster first breach: {s} at {d:.2}s</li>", .{ @tagName(breach.reason), breach.elapsed_s });
+        for (stability.endpoints) |endpoint| {
+            if (endpoint.sample_loss) |loss|
+                try writer.print("<li>Endpoint {d} sample loss: {s}</li>", .{ endpoint.index, @tagName(loss) });
+            if (endpoint.incomplete or endpoint.gaps > 0)
+                try writer.print("<li>Endpoint {d}: incomplete coverage ({d} internal gaps)</li>", .{ endpoint.index, endpoint.gaps });
+            if (endpoint.first_failure) |breach|
+                try writer.print("<li>Endpoint {d} first breach: {s} at {d:.2}s</li>", .{ endpoint.index, @tagName(breach.reason), breach.elapsed_s });
+        }
+        try writer.print("</ul></section>\n", .{});
+    }
 
     // Part 2a: SVG Chart
     try writer.print(
@@ -456,7 +479,7 @@ pub fn writeRunHtml(writer: anytype, meta: report_mod.ReportMetadata, agg: *cons
         p90_ms,
         p95_ms,
         p99_ms,
-        if (meta.sla_pass) "✅ SLA Compliant" else "⚠️ SLA Exceeded",
+        if (meta.sla_pass) "✅ SLA Compliant" else if (incomplete) "⚠️ SLA Incomplete" else "⚠️ SLA Exceeded",
         p999_ms,
         max_ms,
     });

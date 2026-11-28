@@ -86,5 +86,12 @@ test "futex: Mutex and WebUI static asset validity" {
     try std.testing.expect(static.INDEX_HTML.len > 1000);
     try std.testing.expect(std.mem.indexOf(u8, static.INDEX_HTML, "ZLBench Platform") != null);
     try std.testing.expect(std.mem.indexOf(u8, static.INDEX_HTML, "perfCanvas") != null);
-    try std.testing.expect(std.mem.indexOf(u8, static.INDEX_HTML, "/api/status") != null);
+    try std.testing.expect(std.mem.indexOf(u8, static.INDEX_HTML, "styles.css") != null);
+    try std.testing.expect(std.mem.indexOf(u8, static.INDEX_HTML, "js/app.js") != null);
+    // 拆分后的脚本与样式也必须能从嵌入表取回，否则独立二进制部署会 404。
+    const runner_js = static.assetForPath("/assets/js/runner.js") orelse return error.MissingEmbeddedAsset;
+    try std.testing.expect(std.mem.indexOf(u8, runner_js, "/api/status") != null);
+    try std.testing.expect(static.assetForPath("/js/app.js") != null);
+    try std.testing.expect(static.assetForPath("/styles.css") != null);
+    try std.testing.expect(static.assetForPath("/assets/unknown.js") == null);
 }

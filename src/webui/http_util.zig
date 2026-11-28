@@ -6,6 +6,7 @@ pub const security = @import("../security/guard.zig");
 
 const c = @cImport({
     @cInclude("sys/types.h");
+    @cInclude("errno.h");
     @cInclude("sys/socket.h");
     @cInclude("netinet/in.h");
     @cInclude("arpa/inet.h");
@@ -120,22 +121,41 @@ pub fn loadStaticAsset(allocator: std.mem.Allocator, url_path: []const u8) ?[]co
     // 安全检查：防止路径穿越攻击
     if (std.mem.indexOf(u8, url_path, "..") != null) return null;
 
-    // 去掉 /assets/ 前缀
-    const prefix = "/assets/";
-    if (!std.mem.startsWith(u8, url_path, prefix)) return null;
-    const rel_path = url_path[prefix.len..];
-    if (rel_path.len == 0) return null;
+    // 同时兼容 /assets/styles.css（标准）与 /styles.css、/js/app.js（页面相对引用）。
+    const rel_path = if (std.mem.startsWith(u8, url_path, "/assets/"))
+        url_path["/assets/".len..]
+    else if (std.mem.startsWith(u8, url_path, "/"))
+        url_path[1..]
+    else
+        return null;
+    if (rel_path.len == 0 or !isStaticAssetPath(rel_path)) return null;
 
     // Zig 0.16 文件 IO 需要显式 std.Io 实例
     const io = std.Io.Threaded.global_single_threaded.io();
     var path_buf: [512]u8 = undefined;
-    const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ http_util.g_webui_dir, rel_path }) catch return null;
-    const buf = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(2_000_000)) catch return null;
+    const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ http_util.g_webui_dir, rel_path }) catch return embeddedAsset(allocator, url_path);
+    // 文件缺失时回退到编译期嵌入资源（独立二进制部署没有 assets 目录）。
+    const buf = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(2_000_000)) catch return embeddedAsset(allocator, url_path);
     if (buf.len == 0) {
         allocator.free(buf);
-        return null;
+        return embeddedAsset(allocator, url_path);
     }
     return buf;
+}
+
+/// 只放行前端静态资源扩展名，避免把 WebUI 目录里的配置/源码当静态文件送出。
+fn isStaticAssetPath(rel_path: []const u8) bool {
+    const extensions = [_][]const u8{ ".css", ".js", ".svg", ".png", ".jpg", ".jpeg", ".ico", ".webp", ".woff2" };
+    for (extensions) |ext| {
+        if (std.mem.endsWith(u8, rel_path, ext)) return true;
+    }
+    return false;
+}
+
+/// 复制一份嵌入资源，保证调用方可以无差别 free（与文件读取路径一致）。
+fn embeddedAsset(allocator: std.mem.Allocator, url_path: []const u8) ?[]const u8 {
+    const body = static.assetForPath(url_path) orelse return null;
+    return allocator.dupe(u8, body) catch null;
 }
 
 /// 根据文件扩展名返回 Content-Type
@@ -154,19 +174,7 @@ pub fn contentTypeForPath(path: []const u8) []const u8 {
 
 /// 从 HTTP 请求中提取指定头部值（大小写不敏感）
 /// 从 HTTP 请求中提取指定头部值（大小写不敏感）
-pub fn httpHeader(req: []const u8, name: []const u8) ?[]const u8 {
-    const header_end = std.mem.indexOf(u8, req, "\r\n\r\n") orelse req.len;
-    var it = std.mem.splitScalar(u8, req[0..header_end], '\n');
-    _ = it.next(); // 跳过 request line
-    while (it.next()) |raw_line| {
-        const line = std.mem.trim(u8, raw_line, "\r");
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        const key = std.mem.trim(u8, line[0..colon], " ");
-        const val = std.mem.trim(u8, line[colon + 1 ..], " ");
-        if (std.ascii.eqlIgnoreCase(key, name)) return val;
-    }
-    return null;
-}
+pub const httpHeader = @import("../proto/http_request.zig").header;
 
 /// 鉴权判定：未配置 token 时放行（启动已告警）；配置后要求
 /// Authorization: Bearer <token> 或 X-API-Token: <token> 精确匹配
@@ -202,19 +210,30 @@ pub fn sendStaticFileResponse(fd: c_int, content: []const u8, content_type: []co
 
 pub fn sendJsonResponse(fd: c_int, status_code: u16, json_content: []const u8) !void {
     var header_buf: [256]u8 = undefined;
-    const status_text = if (status_code == 200)
-        "OK"
-    else if (status_code == 201)
-        "Created"
-    else if (status_code == 412)
-        "Precondition Failed"
-    else if (status_code == 404)
-        "Not Found"
-    else
-        "Bad Request";
+    const status_text = switch (status_code) {
+        200 => "OK",
+        201 => "Created",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        409 => "Conflict",
+        412 => "Precondition Failed",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        else => "Bad Request",
+    };
     const header = try std.fmt.bufPrint(&header_buf, "HTTP/1.1 {d} {s}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ status_code, status_text, json_content.len });
-    _ = c.send(fd, header.ptr, header.len, 0);
-    _ = c.send(fd, json_content.ptr, json_content.len, 0);
+    try sendJsonBytes(fd, header);
+    try sendJsonBytes(fd, json_content);
+}
+
+fn sendJsonBytes(fd: c_int, bytes: []const u8) !void {
+    var remaining = bytes;
+    while (remaining.len != 0) {
+        const sent = c.send(fd, remaining.ptr, remaining.len, c.MSG_NOSIGNAL);
+        if (sent < 0 and std.c._errno().* == c.EINTR) continue;
+        if (sent <= 0) return error.SendFailed;
+        remaining = remaining[@intCast(sent)..];
+    }
 }
 
 pub fn sendNotFound(fd: c_int) !void {

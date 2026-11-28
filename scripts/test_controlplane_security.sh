@@ -366,6 +366,40 @@ for layer in futex http_util jobs routes webui; do
   fi
 done
 
+# 前端资源拆分：index.html 只保留结构，样式/脚本外置；回退会让单文件重新膨胀。
+ASSET_DIR="${WEBUI_DIR}/assets"
+for f in index.html styles.css js/app.js js/core.js js/i18n.js js/state.js js/chart.js \
+  js/endpoints.js js/nodes.js js/history.js js/ci.js js/runner.js; do
+  if [ -f "${ASSET_DIR}/${f}" ]; then
+    pass "前端资源存在：src/webui/assets/${f}"
+  else
+    fail "前端资源缺失：src/webui/assets/${f}（页面拆分被回退）"
+  fi
+done
+if [ -f "${ASSET_DIR}/index.html" ]; then
+  html_bytes=$(wc -c < "${ASSET_DIR}/index.html")
+  if [ "${html_bytes}" -le 40000 ]; then
+    pass "index.html 保持轻量 ${html_bytes} <= 40000 字节"
+  else
+    fail "index.html 膨胀到 ${html_bytes} 字节（内联资源回退？）"
+  fi
+  if grep -q '<style' "${ASSET_DIR}/index.html"; then
+    fail "index.html 重新内联了 <style> 块"
+  else
+    pass "index.html 未内联 <style>"
+  fi
+  if grep -qE '<script[^>]*>[[:space:]]*[^<[:space:]]' "${ASSET_DIR}/index.html"; then
+    fail "index.html 重新内联了脚本代码"
+  else
+    pass "index.html 未内联脚本代码"
+  fi
+  if grep -q 'href="styles.css"' "${ASSET_DIR}/index.html" && grep -q 'src="js/app.js"' "${ASSET_DIR}/index.html"; then
+    pass "index.html 使用相对资源路径（支持子路径/IDE 预览）"
+  else
+    fail "index.html 资源路径不是相对路径（子路径预览会 404）"
+  fi
+fi
+
 # 单文件行数上限：webui.zig 只该是 façade，层文件不许重新长成 1.8k 行巨兽
 max_lines_for() { case "$1" in webui) echo 400;; routes) echo 1100;; *) echo 900;; esac; }
 for layer in futex http_util jobs routes webui; do

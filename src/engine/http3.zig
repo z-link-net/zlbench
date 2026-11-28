@@ -113,10 +113,11 @@ pub const Http3Conn = struct {
     tls: quic_tls.QuicClientTls,
     crypto_prov: *cp.DefaultCryptoProvider,
 
-    max_streams: usize,
-    next_stream_id: i64 = 0,
     active_stream_count: usize = 0,
     stream_slots: []StreamSlot,
+    // 空闲槽和仍需写请求字节的流都置位，按槽索引顺序调度。
+    ready_slots: std.DynamicBitSetUnmanaged,
+    ready_count: usize,
     awaiting_rate: bool = false,
     // 复用的 msghdr/iovec 表：mmsghdr 的 hdr 字段（name/namelen/flags）只需
     // 初始化一次，避免每轮 fillStreams/driveSend/driveRead 都清零 16x64B
@@ -125,13 +126,6 @@ pub const Http3Conn = struct {
     send_msgs: [16]linux.mmsghdr = undefined,
     recv_iovs: [16]std.posix.iovec = undefined,
     recv_msgs: [16]linux.mmsghdr = undefined,
-    /// 流槽查找的环形起点：流完成顺序接近槽位顺序，命中通常只需 1 次比较
-    /// （全量线性扫描在 -s100 时每个入站包都要比较 100 次）。
-    slot_hint: usize = 0,
-    /// 已发出首包、但请求字节还没写完的槽位数；worker 用它决定是否继续
-    /// fillStreams —— 只看 active_stream_count 会让续传永远得不到调度。
-    resume_pending: usize = 0,
-
     qpack_req_buf: [2048]u8 = undefined,
     qpack_req_len: usize = 0,
     // 预组装的完整请求流字节：HEADERS 帧 + DATA 帧（含 body），全部流共享
@@ -179,6 +173,11 @@ pub const Http3Conn = struct {
 
         const prov = try sharedCryptoProvider();
 
+        const stream_slots = try allocator.alloc(StreamSlot, @max(1, max_streams));
+        errdefer allocator.free(stream_slots);
+        var ready_slots = try std.DynamicBitSetUnmanaged.initFull(allocator, stream_slots.len);
+        errdefer ready_slots.deinit(allocator);
+
         var conn = Http3Conn{
             .id = id,
             // address.zig 与 http3 分属不同 @cImport 块，C struct 类型不互通：按真实长度做字节级拷贝
@@ -192,17 +191,16 @@ pub const Http3Conn = struct {
             .bind_ip = bind_ip,
             .host = host,
             .path = path,
-            .max_streams = @max(1, max_streams),
-            .stream_slots = try allocator.alloc(StreamSlot, @max(1, max_streams)),
+            .stream_slots = stream_slots,
+            .ready_slots = ready_slots,
+            .ready_count = stream_slots.len,
             .tls = try quic_tls.QuicClientTls.init(),
             .crypto_prov = prov,
             .allocator = allocator,
             .data = data,
         };
 
-        for (conn.stream_slots) |*s| {
-            s.* = .{};
-        }
+        for (conn.stream_slots, 0..) |*slot, index| slot.* = .{ .index = index };
         conn.send_msgs = std.mem.zeroes([16]linux.mmsghdr);
         conn.recv_msgs = std.mem.zeroes([16]linux.mmsghdr);
 
@@ -282,6 +280,7 @@ pub const Http3Conn = struct {
         if (self.pending_packets) |p| self.allocator.destroy(p);
         if (self.req_stream.len > 0) self.allocator.free(self.req_stream);
         // crypto_prov 是进程内单例，不随连接销毁（见 sharedCryptoProvider）
+        self.ready_slots.deinit(self.allocator);
         self.allocator.free(self.stream_slots);
     }
 
@@ -436,12 +435,11 @@ pub const Http3Conn = struct {
         const pkt_bufs = self.pending_packets.?;
         var batch_count: usize = 0;
 
-        stream_loop: for (self.stream_slots) |*slot| {
-            const is_resume = slot.active and slot.offered < req_len;
-            if (slot.active and !is_resume) continue;
+        var ready = self.ready_slots.iterator(.{});
+        stream_loop: while (ready.next()) |index| {
+            const slot = &self.stream_slots[index];
             if (!slot.active) {
                 if (m.measurement_end_ns != 0 and time.nanoTimestamp() >= m.measurement_end_ns) break;
-                if (self.active_stream_count >= self.max_streams) break;
                 if (!m.tryAcquireRequest()) {
                     if (!self.awaiting_rate) {
                         self.awaiting_rate = true;
@@ -454,7 +452,7 @@ pub const Http3Conn = struct {
                     m.awaiting_rate_count -= 1;
                 }
                 var stream_id: i64 = -1;
-                const open_rv = c.ngtcp2_conn_open_bidi_stream(self.conn.?, &stream_id, null);
+                const open_rv = c.ngtcp2_conn_open_bidi_stream(self.conn.?, &stream_id, slot);
                 if (open_rv != 0) {
                     // 服务端流信用未授予 / 已达上限：这里必须退还令牌并留下证据，
                     // 否则表现为整轮 0 请求 0 错误，无法与链路故障区分。
@@ -463,14 +461,7 @@ pub const Http3Conn = struct {
                     break;
                 }
                 // 先置槽位以绑定 ngtcp2 回调；metric 提交延后到首包 sendmmsg 成功
-                slot.stream_id = stream_id;
-                slot.active = true;
-                slot.measured = false;
-                slot.start_ns = now;
-                slot.sched_ns = m.last_acquired_sched_ns;
-                slot.recv_offset = 0;
-                slot.offered = 0;
-                slot.response.reset(self.allocator);
+                prepareStreamSlot(slot, stream_id, now, m.last_acquired_sched_ns, false, self.allocator);
                 self.active_stream_count += 1;
             }
 
@@ -523,7 +514,11 @@ pub const Http3Conn = struct {
                 batch_count += 1;
 
                 if (!carries_data) break; // 控制包：该流数据暂不可发，等下一轮
-                if (slot.offered >= req_len) break; // FIN 已随末包发出
+                if (slot.offered >= req_len) {
+                    self.ready_slots.unset(index);
+                    self.ready_count -= 1;
+                    break; // FIN 已随末包发出
+                }
             }
         }
 
@@ -532,35 +527,23 @@ pub const Http3Conn = struct {
             self.flushPendingPackets(m);
         }
         _ = c.ngtcp2_conn_update_pkt_tx_time(self.conn.?, now);
-
-        // 续传待办计数：worker 只看 active_stream_count 会漏掉"槽位满但流没写完"
-        self.resume_pending = slots_mod.countPendingRequests(self.stream_slots, req_len);
     }
 
-    /// 按 stream_id 定位槽位。用环形起点而非全量扫描：流完成顺序接近槽位
-    /// 顺序，命中通常只需 1 次比较（全量扫描在 -s100 时每个入站包比 100 次）。
-    /// 跨文件调用：http3/callbacks.zig 的 recv_stream_data / stream_close 回调需要定位槽位。
-    pub fn findSlot(self: *Http3Conn, stream_id: i64) ?*StreamSlot {
-        const n = self.stream_slots.len;
-        if (n == 0) return null;
-        const start = self.slot_hint % n;
-        var k: usize = 0;
-        while (k < n) : (k += 1) {
-            const idx = if (start + k < n) start + k else start + k - n;
-            const slot = &self.stream_slots[idx];
-            if (slot.active and slot.stream_id == stream_id) {
-                self.slot_hint = idx;
-                return slot;
-            }
-        }
-        return null;
+    /// ngtcp2 为本地创建的双向流保存槽地址。槽可能在旧流关闭前被复用，
+    /// 因此回调仍需比较流 ID，忽略指向已复用槽的旧回调。
+    pub fn callbackSlot(stream_id: i64, stream_user_data: ?*anyopaque) ?*StreamSlot {
+        if ((stream_id & 0x03) != 0) return null;
+        const slot: *StreamSlot = @ptrCast(@alignCast(stream_user_data orelse return null));
+        return if (slot.active and slot.stream_id == stream_id) slot else null;
     }
 
-    pub fn isExpiryDue(self: *const Http3Conn, now: u64) bool {
-        if (self.conn) |cn| {
-            return c.ngtcp2_conn_get_expiry(cn) <= now;
-        }
-        return false;
+    pub fn getExpiry(self: *const Http3Conn) ?u64 {
+        const conn = self.conn orelse return null;
+        return c.ngtcp2_conn_get_expiry(conn);
+    }
+
+    pub fn needsFill(self: *const Http3Conn) bool {
+        return self.ready_count != 0;
     }
 
     pub fn driveSend(self: *Http3Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) anyerror!void {
@@ -753,11 +736,15 @@ pub const Http3Conn = struct {
         }
     }
 
-    pub fn completeStream(self: *Http3Conn, stream_id: i64, status: u16, m: *metrics.WorkerMetrics) void {
-        if ((stream_id & 0x03) != 0) return;
-        const slot = self.findSlot(stream_id) orelse return;
+    pub fn completeStream(self: *Http3Conn, slot: *StreamSlot, status: u16, m: *metrics.WorkerMetrics) void {
         const now = time.nanoTimestamp();
-        if (completeStreamSlot(slot, status, now, m, self.allocator)) self.active_stream_count -= 1;
+        if (completeStreamSlot(slot, status, now, m, self.allocator)) {
+            if (!self.ready_slots.isSet(slot.index)) {
+                self.ready_slots.set(slot.index);
+                self.ready_count += 1;
+            }
+            self.active_stream_count -= 1;
+        }
     }
 
     pub fn cleanup(self: *Http3Conn, epoll_fd: c_int) void {
@@ -785,11 +772,35 @@ pub const Http3Conn = struct {
         self.qpack_dyn_table.clear(self.allocator);
         self.hs_flight.clearRetainingCapacity();
         self.last_activity_ns = 0;
-        for (self.stream_slots) |*slot| {
-            retireStreamSlot(slot, self.allocator);
-        }
+        self.ready_slots.setRangeValue(.{ .start = 0, .end = self.stream_slots.len }, true);
+        self.ready_count = self.stream_slots.len;
+        for (self.stream_slots) |*slot| retireStreamSlot(slot, self.allocator);
     }
 };
+
+test "http3: completed slots become ready and ignore callbacks from old streams" {
+    const allocator = std.testing.allocator;
+    var conn = try Http3Conn.initDefault(allocator, 0, "127.0.0.1", 443, null, "/", "localhost", 1);
+    defer conn.deinit();
+
+    const slot = &conn.stream_slots[0];
+    prepareStreamSlot(slot, 0, 10, 0, false, allocator);
+    slot.offered = conn.req_stream_len;
+    conn.ready_slots.unset(0);
+    conn.ready_count = 0;
+    conn.active_stream_count = 1;
+
+    var m = metrics.WorkerMetrics{};
+    conn.completeStream(slot, 0, &m);
+    try std.testing.expect(conn.ready_slots.isSet(0));
+    try std.testing.expectEqual(@as(usize, 1), conn.ready_count);
+    try std.testing.expectEqual(@as(usize, 0), conn.active_stream_count);
+
+    prepareStreamSlot(slot, 4, 20, 0, false, allocator);
+    try std.testing.expect(Http3Conn.callbackSlot(0, slot) == null);
+    try std.testing.expect(Http3Conn.callbackSlot(4, slot) == slot);
+    retireStreamSlot(slot, allocator);
+}
 
 test "http3: pending UDP packets survive EAGAIN and partial submission" {
     const a = std.testing.allocator;

@@ -3,8 +3,8 @@ pub const static = @import("static.zig");
 pub const runner = @import("../scenarios/runner.zig");
 pub const cluster = @import("../orchestrator/cluster.zig");
 pub const report_mod = @import("../report/report.zig");
-pub const metrics_mod = @import("../stats/metrics.zig");
 pub const time = @import("../stats/time.zig");
+const signals = @import("../signals.zig");
 const http_request = @import("../proto/http_request.zig");
 
 const c = @cImport({
@@ -22,6 +22,8 @@ const c = @cImport({
 /// 比纯自旋锁在大规模并发下节能且吞吐稳定；临界区很短时首次仍走快速 cmpxchg 无争用路径。
 const http_util = @import("http_util.zig");
 const jobs = @import("jobs.zig");
+const preflight = @import("preflight.zig");
+const live_aggregate = @import("live_aggregate.zig");
 const swallowed = @import("../swallowed.zig");
 const BenchmarkJob = jobs.BenchmarkJob;
 const MAX_JOBS = jobs.MAX_JOBS;
@@ -34,29 +36,25 @@ const loadStaticAsset = http_util.loadStaticAsset;
 const nowSec = jobs.nowSec;
 const parseJobSpecFromHttp = jobs.parseJobSpecFromHttp;
 const persistJobLocked = jobs.persistJobLocked;
-const prepareConfigForUrl = jobs.prepareConfigForUrl;
 const putFixedField = jobs.putFixedField;
-const runAsyncJobWorker = jobs.runAsyncJobWorker;
 const sendHtmlResponse = http_util.sendHtmlResponse;
 const sendJsonResponse = http_util.sendJsonResponse;
 const sendNotFound = http_util.sendNotFound;
 const sendStaticFileResponse = http_util.sendStaticFileResponse;
 const targetRejection = jobs.targetRejection;
+const Endpoint = cluster.Endpoint;
 /// 线程入口：处理完客户端后递减并发计数器
 pub fn handleClientThread(allocator: std.mem.Allocator, fd: c_int) void {
-    defer _ = http_util.g_concurrent_requests.fetchSub(1, .release);
-    // fd 所有权默认在本线程；阻塞式 CI 路径会把 fd 交给更深层工作线程，
-    // 此时 handleClient 会把 fd_owned 置 false —— 否则这里一关，工作线程只能写出空响应。
-    var fd_owned = true;
     defer {
-        if (fd_owned) _ = c.close(fd);
+        _ = c.close(fd);
+        _ = http_util.g_concurrent_requests.fetchSub(1, .release);
     }
-    handleClient(allocator, fd, &fd_owned) catch |err| {
+    handleClient(allocator, fd) catch |err| {
         std.debug.print("WebUI API error: {any}\n", .{err});
     };
 }
 
-pub fn handleClient(allocator: std.mem.Allocator, fd: c_int, fd_owned: *bool) !void {
+pub fn handleClient(allocator: std.mem.Allocator, fd: c_int) !void {
     // 收齐 header + Content-Length body 再解析（评审 P1-5：旧实现单次 recv 当收齐，
     // 分片送达随机 400、>8KB 的 job 提交体不可用）；超限显式 413。
     var req_buf: [32768]u8 = undefined;
@@ -75,6 +73,7 @@ pub fn handleClient(allocator: std.mem.Allocator, fd: c_int, fd_owned: *bool) !v
     var it = std.mem.splitScalar(u8, first_line, ' ');
     const method = it.next() orelse return;
     const raw_path = it.next() orelse return;
+    const stop_query = "/api/stop?job_id=";
 
     // 路由分发
     if (std.mem.eql(u8, method, "GET") or std.mem.eql(u8, method, "HEAD")) {
@@ -85,7 +84,10 @@ pub fn handleClient(allocator: std.mem.Allocator, fd: c_int, fd_owned: *bool) !v
             defer if (html.ptr != static.INDEX_HTML.ptr) allocator.free(html);
             try sendHtmlResponse(fd, html, is_head);
             return;
-        } else if (std.mem.startsWith(u8, raw_path, "/assets/")) {
+        } else if (std.mem.startsWith(u8, raw_path, "/assets/") or
+            std.mem.startsWith(u8, raw_path, "/js/") or
+            std.mem.eql(u8, raw_path, "/styles.css"))
+        {
             // 静态资源文件服务（CSS/JS/图片等），支持热更新
             if (loadStaticAsset(allocator, raw_path)) |asset| {
                 defer allocator.free(asset);
@@ -97,6 +99,9 @@ pub fn handleClient(allocator: std.mem.Allocator, fd: c_int, fd_owned: *bool) !v
         } else if (std.mem.startsWith(u8, raw_path, "/api/status")) {
             try sendStatusJson(allocator, fd);
             return;
+        } else if (std.mem.eql(u8, raw_path, "/api/scenarios")) {
+            try sendScenarioPresets(allocator, fd);
+            return;
         } else if (std.mem.eql(u8, raw_path, "/api/cluster/nodes") or std.mem.eql(u8, raw_path, "/api/cluster")) {
             try sendClusterNodesJson(allocator, fd);
             return;
@@ -104,7 +109,9 @@ pub fn handleClient(allocator: std.mem.Allocator, fd: c_int, fd_owned: *bool) !v
             // 序列化失败（如 OOM）必须回显式 500，禁止静默回 0 字节。
             sendJobListJson(allocator, fd) catch |err| {
                 std.debug.print("WebUI job list error: {any}\n", .{err});
-                sendJsonResponse(fd, 500, "{\"status\":\"error\",\"message\":\"job list serialization failed\"}") catch { swallowed.note(.webui_send); };
+                sendJsonResponse(fd, 500, "{\"status\":\"error\",\"message\":\"job list serialization failed\"}") catch {
+                    swallowed.note(.webui_send);
+                };
                 return;
             };
             return;
@@ -125,30 +132,32 @@ pub fn handleClient(allocator: std.mem.Allocator, fd: c_int, fd_owned: *bool) !v
             try sendJsonResponse(fd, 401, "{\"status\":\"error\",\"message\":\"unauthorized\"}");
             return;
         }
-        if (std.mem.startsWith(u8, raw_path, "/api/v1/benchmark") or std.mem.startsWith(u8, raw_path, "/api/benchmark")) {
-            // CI/CD 核心：阻塞式同步测试出口 (SLA PASS=200, FAIL=412)
-            // 引擎在压测时长内保持运行 —— 必须移出 accept 线程，否则会阻塞所有其它请求。
-            const req_clone = try allocator.dupe(u8, req);
-            errdefer allocator.free(req_clone);
-            _ = std.Thread.spawn(.{}, runBlockingBenchmarkThread, .{ allocator, fd, req_clone }) catch {
-                allocator.free(req_clone);
-                try sendJsonResponse(fd, 500, "{\"status\":\"error\",\"message\":\"failed to spawn worker\"}");
-                return;
-            };
-            fd_owned.* = false; // fd 所有权移交给工作线程
+        if (std.mem.eql(u8, raw_path, "/api/cluster/preflight")) {
+            try sendClusterPreflight(allocator, fd, req);
             return;
-        } else if (std.mem.startsWith(u8, raw_path, "/api/v1/jobs") or std.mem.startsWith(u8, raw_path, "/api/jobs")) {
+        } else if (std.mem.startsWith(u8, raw_path, "/api/v1/benchmark") or std.mem.startsWith(u8, raw_path, "/api/benchmark")) {
+            try serveBlockingBenchmark(allocator, fd, req);
+            return;
+        } else if (raw_path.len > "/api/v1/jobs//rerun".len and
+            std.mem.startsWith(u8, raw_path, "/api/v1/jobs/") and std.mem.endsWith(u8, raw_path, "/rerun"))
+        {
+            const id = raw_path["/api/v1/jobs/".len .. raw_path.len - "/rerun".len];
+            try handleJobRerun(allocator, fd, id);
+            return;
+        } else if (std.mem.eql(u8, raw_path, "/api/v1/jobs") or std.mem.eql(u8, raw_path, "/api/jobs")) {
             // CI/CD 核心：异步 Job 提交出口
             try handleAsyncJobSubmit(allocator, fd, req);
             return;
         } else if (std.mem.startsWith(u8, raw_path, "/api/start")) {
             try handleAsyncJobSubmit(allocator, fd, req);
             return;
-        } else if (std.mem.startsWith(u8, raw_path, "/api/stop")) {
-            jobs.global_ui_state.lock.lock();
-            jobs.global_ui_state.stop_requested = true;
-            jobs.global_ui_state.lock.unlock();
-            try sendJsonResponse(fd, 200, "{\"status\":\"ok\",\"message\":\"Stop requested\"}");
+        } else if (std.mem.eql(u8, raw_path, "/api/stop") or std.mem.startsWith(u8, raw_path, stop_query)) {
+            const id = if (std.mem.startsWith(u8, raw_path, stop_query)) raw_path[stop_query.len..] else null;
+            const stopped = requestJobStop(id);
+            try sendJsonResponse(fd, if (stopped) 200 else 409, if (stopped)
+                "{\"status\":\"ok\",\"message\":\"Stop requested\"}"
+            else
+                "{\"status\":\"error\",\"message\":\"No matching job is running\"}");
             return;
         }
     }
@@ -156,22 +165,82 @@ pub fn handleClient(allocator: std.mem.Allocator, fd: c_int, fd_owned: *bool) !v
     try sendNotFound(fd);
 }
 
-/// 返回配置的集群节点列表 JSON，供前端渲染节点选择复选框
-pub fn sendClusterNodesJson(allocator: std.mem.Allocator, fd: c_int) !void {
-    const zl_cfg = http_util.g_zl_cfg orelse {
-        try sendJsonResponse(fd, 200, "{\"nodes\":[]}");
-        return;
-    };
-    const endpoints = try zl_cfg.cluster.getEndpoints(allocator);
+fn sendClusterPreflight(allocator: std.mem.Allocator, fd: c_int, req: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const spec = parseJobSpecFromHttp(scratch, req);
+    if (!spec.distributed or spec.nodes.len == 0) {
+        return sendJsonResponse(fd, 400, "{\"message\":\"Select at least one distributed endpoint\"}");
+    }
+    if (!try validateJob(scratch, fd, spec)) return;
+    const items = try checkSelectedEndpoints(scratch, spec);
+    const body = try std.json.Stringify.valueAlloc(scratch, items, .{});
+    try sendJsonResponse(fd, 200, body);
+}
+
+fn checkSelectedEndpoints(allocator: std.mem.Allocator, spec: jobs.ParsedJobSpec) ![]preflight.Item {
+    const cfg = http_util.g_zl_cfg orelse return error.NoClusterConfiguration;
+    const endpoints = try cfg.cluster.getEndpointsFiltered(allocator, if (spec.nodes.len > 0) spec.nodes else null);
     defer allocator.free(endpoints);
+    return preflight.check(allocator, &cfg.cluster, endpoints, spec.concurrency);
+}
+
+fn readyToSubmit(allocator: std.mem.Allocator, fd: c_int, spec: jobs.ParsedJobSpec) !bool {
+    if (!try validateJob(allocator, fd, spec)) return false;
+    if (!spec.distributed) return true;
+    const busy = blk: {
+        jobs.global_ui_state.lock.lock();
+        defer jobs.global_ui_state.lock.unlock();
+        break :blk jobs.global_ui_state.running or signals.requested();
+    };
+    if (busy) {
+        try sendJsonResponse(fd, 429, "{\"status\":\"error\",\"message\":\"Another benchmark is already running\"}");
+        return false;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const items = try checkSelectedEndpoints(scratch, spec);
+    for (items) |item| {
+        if (item.state != .failed) continue;
+        const body = try std.json.Stringify.valueAlloc(scratch, .{
+            .status = "error",
+            .message = "Distributed preflight failed",
+            .endpoints = items,
+        }, .{});
+        try sendJsonResponse(fd, 409, body);
+        return false;
+    }
+    return true;
+}
+
+pub fn sendClusterNodesJson(allocator: std.mem.Allocator, fd: c_int) !void {
+    const zl_cfg = http_util.g_zl_cfg orelse return sendJsonResponse(fd, 200, "{\"nodes\":[{\"id\":\"local\",\"ssh_host\":\"local\",\"bind_ip\":\"127.0.0.1\",\"local\":true}]}");
+    const remote = try zl_cfg.cluster.getEndpoints(allocator);
+    defer allocator.free(remote);
+    var endpoints: std.ArrayListUnmanaged(Endpoint) = .empty;
+    defer endpoints.deinit(allocator);
+    try endpoints.append(allocator, .{ .ssh_host = "local", .bind_ip = "127.0.0.1", .local = true });
+    for (remote) |ep| {
+        if (zl_cfg.cluster.generators.len == 0 and zl_cfg.cluster.hosts.len == 0 and std.mem.eql(u8, ep.ssh_host, "127.0.0.1")) continue;
+        try endpoints.append(allocator, ep);
+    }
 
     var list: std.ArrayListUnmanaged(u8) = .empty;
     defer list.deinit(allocator);
     try list.appendSlice(allocator, "{\"nodes\":[");
-    for (endpoints, 0..) |ep, idx| {
+    for (endpoints.items, 0..) |ep, idx| {
         if (idx > 0) try list.appendSlice(allocator, ",");
-        var item_buf: [256]u8 = undefined;
-        const item = try std.fmt.bufPrint(&item_buf, "{{\"ssh_host\":\"{s}\",\"bind_ip\":\"{s}\"}}", .{ ep.ssh_host, ep.bind_ip });
+        const host = try escapeJsonString(allocator, ep.ssh_host);
+        defer allocator.free(host);
+        const bind_ip = try escapeJsonString(allocator, ep.bind_ip);
+        defer allocator.free(bind_ip);
+        const item = if (ep.local)
+            try allocator.dupe(u8, "{\"id\":\"local\",\"ssh_host\":\"local\",\"bind_ip\":\"127.0.0.1\",\"local\":true}")
+        else
+            try std.fmt.allocPrint(allocator, "{{\"id\":\"endpoint:{s}@{s}\",\"ssh_host\":\"{s}\",\"bind_ip\":\"{s}\",\"local\":false}}", .{ host, bind_ip, host, bind_ip });
+        defer allocator.free(item);
         try list.appendSlice(allocator, item);
     }
     try list.appendSlice(allocator, "]}");
@@ -213,7 +282,7 @@ pub fn handleWsRealtime(allocator: std.mem.Allocator, fd: c_int, req: []const u8
     _ = c.send(fd, resp.ptr, resp.len, 0);
 
     // 循环推送状态帧，每 1 秒一次
-    while (true) {
+    while (!signals.requested()) {
         var json_buf: [1024]u8 = undefined;
         var json_str: []const u8 = "";
 
@@ -274,67 +343,55 @@ pub fn handleWsRealtime(allocator: std.mem.Allocator, fd: c_int, req: []const u8
 }
 
 pub fn sendStatusJson(allocator: std.mem.Allocator, fd: c_int) !void {
-    _ = allocator;
-    var json_buf: [1024]u8 = undefined;
-    var json_str: []const u8 = "";
+    const body = blk: {
+        const state = &jobs.global_ui_state;
+        state.lock.lock();
+        defer state.lock.unlock();
+        const job = state.latestJob() orelse &BenchmarkJob{};
+        const live = if (state.running) state.live_sample else null;
+        const now = time.nanoTimestamp();
+        const clock_blocked = state.running and state.live_clock_out_of_budget;
+        const aggregate = if (state.running and !clock_blocked) live_aggregate.summarize(state.live_endpoints.items, now) else null;
+        const finished = !state.running and job.sample_valid != null;
+        const error_rate_basis: ?[]const u8 = if (live != null or aggregate != null) "interval_terminal" else if (finished) "job_sent" else null;
+        break :blk try std.json.Stringify.valueAlloc(allocator, .{
+            .running = state.running,
+            .stopping = state.running and state.stop_requested.load(.acquire),
+            .phase = if (state.running) state.live_phase else null,
+            .live_endpoints = if (state.running) state.live_endpoints.items else &.{},
+            .clock_ns = now,
+            .live_clock_out_of_budget = clock_blocked,
+            .live_cluster = aggregate,
+            .job_id = if (state.running) job.id() else "",
+            .latest_job_id = job.id(),
+            .auth_required = http_util.g_api_token.len != 0,
+            .sample_valid = job.sample_valid,
+            .soak_verdict = job.soak_verdict,
+            .overall_sla_pass = job.overall_sla_pass,
+            .validity_reason = job.validityReason(),
+            .qps = if (live) |sample| @as(f64, @floatFromInt(sample.delta_requests)) / sample.interval_s else if (aggregate) |summary| summary.qps else if (finished) job.qps else @as(?f64, null),
+            .mb_s = if (live) |sample| @as(f64, @floatFromInt(sample.delta_bytes)) / sample.interval_s / (1024 * 1024) else if (aggregate) |summary| summary.mb_s else if (finished) job.mb_s else @as(?f64, null),
+            .p50_ms = if (live) |sample| sampleLatency(sample.p50_ns) else if (aggregate) |summary| summary.p50_ms else if (finished) job.p50_ms else @as(?f64, null),
+            .p99_ms = if (live) |sample| sampleLatency(sample.p99_ns) else if (aggregate) |summary| summary.p99_ms else if (finished) job.p99_ms else @as(?f64, null),
+            .concurrency = job.concurrency,
+            .knee_conns = job.knee_conns,
+            .errors = if (finished) job.errors else @as(?u64, null),
+            .transport_errors = if (live) |sample| sample.total_errors else @as(?u64, null),
+            .error_rate = if (live) |sample| sample.outcomes.errorRatePct() else if (aggregate) |summary| summary.error_rate_pct else if (finished) job.error_rate_pct else @as(?f64, null),
+            .error_rate_basis = error_rate_basis,
+            .interval_outcomes = if (live) |sample| sample.outcomes else if (aggregate) |summary| summary.outcomes else null,
+            .elapsed_s = if (live) |sample| sample.elapsed_s else if (finished) job.elapsed_s else @as(?f64, null),
+            .total_duration_s = job.duration_s,
+            .total_jobs = state.job_count,
+        }, .{});
+    };
+    defer allocator.free(body);
+    try sendJsonResponse(fd, 200, body);
+}
 
-    // 锁内只做共享状态读取 + JSON 格式化（纯 CPU，无阻塞）；
-    // 阻塞式 c.send 移到解锁之后，慢客户端不再占用全局锁。
-    {
-        jobs.global_ui_state.lock.lock();
-        defer jobs.global_ui_state.lock.unlock();
-
-        var active_qps: f64 = 0.0;
-        var active_p50: f64 = 0.0;
-        var active_p99: f64 = 0.0;
-        var active_conns: usize = 0;
-        var active_errors: u64 = 0;
-        var active_dur: f64 = 0.0;
-        var active_elapsed: f64 = 0.0;
-
-        if (jobs.global_ui_state.latestJob()) |last_job| {
-            active_qps = last_job.qps;
-            active_p50 = last_job.p50_ms;
-            active_p99 = last_job.p99_ms;
-            active_conns = last_job.concurrency;
-            active_errors = last_job.errors;
-            active_dur = last_job.duration_s;
-            active_elapsed = last_job.elapsed_s;
-        }
-
-        const running = jobs.global_ui_state.running;
-        const total_jobs = jobs.global_ui_state.job_count;
-
-        json_str = try std.fmt.bufPrint(&json_buf,
-            \\{{
-            \\  "running": {any},
-            \\  "qps": {d:.2},
-            \\  "mb_s": 0.0,
-            \\  "p50_ms": {d:.2},
-            \\  "p99_ms": {d:.2},
-            \\  "concurrency": {d},
-            \\  "knee_conns": {d},
-            \\  "errors": {d},
-            \\  "error_rate": 0.0,
-            \\  "elapsed_s": {d:.1},
-            \\  "total_duration_s": {d:.1},
-            \\  "total_jobs": {d}
-            \\}}
-        , .{
-            running,
-            active_qps,
-            active_p50,
-            active_p99,
-            active_conns,
-            active_conns,
-            active_errors,
-            active_elapsed,
-            active_dur,
-            total_jobs,
-        });
-    }
-
-    try sendJsonResponse(fd, 200, json_str);
+fn sampleLatency(ns: u64) ?f64 {
+    if (ns == 0) return null;
+    return @as(f64, @floatFromInt(ns)) / 1_000_000.0;
 }
 
 pub fn sendJobListJson(allocator: std.mem.Allocator, fd: c_int) !void {
@@ -344,6 +401,9 @@ pub fn sendJobListJson(allocator: std.mem.Allocator, fd: c_int) !void {
 
     // 锁内仅拷贝紧凑的 BenchmarkJob 快照，大幅降低全局 UI 状态锁的持有时间
     var jobs_snapshot: [jobs.MAX_JOBS]jobs.BenchmarkJob = undefined;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
     var count: usize = 0;
     var start_slot: usize = 0;
     {
@@ -353,6 +413,14 @@ pub fn sendJobListJson(allocator: std.mem.Allocator, fd: c_int) !void {
         count = jobs.global_ui_state.job_count;
         if (count > 0) {
             @memcpy(jobs_snapshot[0..count], jobs.global_ui_state.jobs[0..count]);
+            for (jobs_snapshot[0..count]) |*snapshot| {
+                if (snapshot.run_config_json) |config| {
+                    snapshot.run_config_json = try scratch.dupe(u8, config);
+                    snapshot.endpoint_json = null;
+                } else if (snapshot.endpoint_json) |detail| {
+                    snapshot.endpoint_json = try scratch.dupe(u8, detail);
+                }
+            }
             start_slot = if (count == jobs.MAX_JOBS) jobs.global_ui_state.next_slot else 0;
         }
     }
@@ -370,19 +438,33 @@ pub fn sendJobListJson(allocator: std.mem.Allocator, fd: c_int) !void {
         defer allocator.free(escaped_url);
         const escaped_scenario = try escapeJsonString(allocator, j.scenario());
         defer allocator.free(escaped_scenario);
+        const escaped_protocol = try escapeJsonString(allocator, j.protocol());
+        defer allocator.free(escaped_protocol);
+        const escaped_reason = try escapeJsonString(allocator, j.validityReason());
+        defer allocator.free(escaped_reason);
+        const legacy_endpoints = if (j.endpoint_json) |detail| try legacyEndpointIds(scratch, detail) else "[]";
         const item_str = try std.fmt.allocPrint(allocator,
             \\  {{
             \\    "job_id": "{s}",
             \\    "project": "{s}",
             \\    "target_url": "{s}",
             \\    "scenario": "{s}",
+            \\    "protocol": "{s}",
             \\    "concurrency": {d},
             \\    "duration_s": {d:.1},
+            \\    "created_at_s": {d},
             \\    "status": "{s}",
             \\    "sla_pass": {any},
+            \\    "soak_verdict": {s},
+            \\    "overall_sla_pass": {s},
+            \\    "sample_valid": {s},
+            \\    "validity_reason": "{s}",
             \\    "qps": {d:.1},
             \\    "p50_ms": {d:.2},
             \\    "p99_ms": {d:.2},
+            \\    "error_rate_pct": {d:.2},
+            \\    "run_config": {s},
+            \\    "legacy_endpoint_ids": {s},
             \\    "errors": {d}
             \\  }}{s}
             \\
@@ -391,13 +473,22 @@ pub fn sendJobListJson(allocator: std.mem.Allocator, fd: c_int) !void {
             escaped_project,
             escaped_url,
             escaped_scenario,
+            escaped_protocol,
             j.concurrency,
             j.duration_s,
+            j.created_at_s,
             j.status.asString(),
             j.sla_pass,
+            soakVerdictJson(j.soak_verdict),
+            sampleValidity(j.overall_sla_pass),
+            if (j.sample_valid) |valid| (if (valid) "true" else "false") else "null",
+            escaped_reason,
             j.qps,
             j.p50_ms,
             j.p99_ms,
+            j.error_rate_pct,
+            j.run_config_json orelse "null",
+            legacy_endpoints,
             j.errors,
             if (i + 1 < count) "," else "",
         });
@@ -407,6 +498,21 @@ pub fn sendJobListJson(allocator: std.mem.Allocator, fd: c_int) !void {
     try list.appendSlice(allocator, "]\n");
 
     try sendJsonResponse(fd, 200, list.items);
+}
+
+fn legacyEndpointIds(allocator: std.mem.Allocator, detail: []const u8) ![]const u8 {
+    const Node = struct { host: []const u8, bind_ip: []const u8 };
+    const nodes = std.json.parseFromSliceLeaky([]const Node, allocator, detail, .{
+        .ignore_unknown_fields = true,
+    }) catch return "[]";
+    const ids = try allocator.alloc([]const u8, nodes.len);
+    for (nodes, ids) |node, *id| {
+        id.* = if (std.mem.eql(u8, node.host, "local"))
+            "local"
+        else
+            try std.fmt.allocPrint(allocator, "endpoint:{s}@{s}", .{ node.host, node.bind_ip });
+    }
+    return std.json.Stringify.valueAlloc(allocator, ids, .{});
 }
 
 pub fn handleJobDetailRoute(allocator: std.mem.Allocator, fd: c_int, path: []const u8) !void {
@@ -434,13 +540,34 @@ pub fn handleJobDetailRoute(allocator: std.mem.Allocator, fd: c_int, path: []con
         is_metrics = true;
     }
 
+    if (std.mem.endsWith(u8, sub, "/endpoints")) {
+        const id = sub[0 .. sub.len - "/endpoints".len];
+        return sendJobEndpoints(allocator, fd, id);
+    }
+    if (std.mem.endsWith(u8, sub, "/soak")) {
+        const id = sub[0 .. sub.len - "/soak".len];
+        const report = (try copyJobJson(allocator, id, .soak)) orelse return sendNotFound(fd);
+        defer allocator.free(report);
+        return sendJsonResponse(fd, 200, report);
+    }
     const req_id = sub[0..id_end];
 
     jobs.global_ui_state.lock.lock();
     var maybe_job: ?BenchmarkJob = null;
+    var soak_source: ?[]u8 = null;
+    defer if (soak_source) |source| allocator.free(source);
     for (0..jobs.global_ui_state.job_count) |i| {
         if (std.mem.eql(u8, jobs.global_ui_state.jobs[i].id(), req_id)) {
-            maybe_job = jobs.global_ui_state.jobs[i];
+            const current = &jobs.global_ui_state.jobs[i];
+            maybe_job = current.*;
+            if (is_md or is_html) {
+                if (current.soak_json) |source| {
+                    soak_source = allocator.dupe(u8, source) catch |err| {
+                        jobs.global_ui_state.lock.unlock();
+                        return err;
+                    };
+                }
+            }
             break;
         }
     }
@@ -448,17 +575,22 @@ pub fn handleJobDetailRoute(allocator: std.mem.Allocator, fd: c_int, path: []con
 
     const job = maybe_job orelse return sendNotFound(fd);
 
+    var evidence_arena = std.heap.ArenaAllocator.init(allocator);
+    defer evidence_arena.deinit();
+    const stability = if (is_md or is_html) try exportStability(evidence_arena.allocator(), job, soak_source) else null;
+
     if (is_md) {
         var bw = report_mod.BufferWriter{ .allocator = allocator };
         defer bw.deinit();
-        var agg = job.last_agg orelse metrics_mod.AggregatedMetrics{};
+        var agg = job.reportMetrics();
         const meta = report_mod.ReportMetadata{
             .title = job.project(),
             .target_url = job.targetUrl(),
-            .proto = "HTTP/1.1",
+            .proto = job.protocol(),
             .concurrency = job.concurrency,
             .duration_s = job.duration_s,
             .sla_pass = job.sla_pass,
+            .stability = stability,
         };
         try report_mod.markdown.writeRunMarkdown(&bw, meta, &agg);
         var header_buf: [256]u8 = undefined;
@@ -469,14 +601,15 @@ pub fn handleJobDetailRoute(allocator: std.mem.Allocator, fd: c_int, path: []con
     } else if (is_html) {
         var bw = report_mod.BufferWriter{ .allocator = allocator };
         defer bw.deinit();
-        var agg = job.last_agg orelse metrics_mod.AggregatedMetrics{};
+        var agg = job.reportMetrics();
         const meta = report_mod.ReportMetadata{
             .title = job.project(),
             .target_url = job.targetUrl(),
-            .proto = "HTTP/1.1",
+            .proto = job.protocol(),
             .concurrency = job.concurrency,
             .duration_s = job.duration_s,
             .sla_pass = job.sla_pass,
+            .stability = stability,
         };
         try report_mod.html.writeRunHtml(&bw, meta, &agg);
         try sendHtmlResponse(fd, bw.list.items, false);
@@ -484,11 +617,11 @@ pub fn handleJobDetailRoute(allocator: std.mem.Allocator, fd: c_int, path: []con
     } else if (is_metrics) {
         var bw = report_mod.BufferWriter{ .allocator = allocator };
         defer bw.deinit();
-        var agg = job.last_agg orelse metrics_mod.AggregatedMetrics{};
+        var agg = job.reportMetrics();
         const meta = report_mod.ReportMetadata{
             .title = job.project(),
             .target_url = job.targetUrl(),
-            .proto = "HTTP/1.1",
+            .proto = job.protocol(),
             .concurrency = job.concurrency,
             .duration_s = job.duration_s,
             .sla_pass = job.sla_pass,
@@ -501,7 +634,7 @@ pub fn handleJobDetailRoute(allocator: std.mem.Allocator, fd: c_int, path: []con
         return;
     }
 
-    var json_buf: [2048]u8 = undefined;
+    var json_buf: [4096]u8 = undefined;
     // P1-5: 转义用户输入字段防 JSON 注入
     const escaped_jid = try escapeJsonString(allocator, job.id());
     defer allocator.free(escaped_jid);
@@ -511,16 +644,25 @@ pub fn handleJobDetailRoute(allocator: std.mem.Allocator, fd: c_int, path: []con
     defer allocator.free(escaped_jurl);
     const escaped_jscenario = try escapeJsonString(allocator, job.scenario());
     defer allocator.free(escaped_jscenario);
+    const reason = try escapeJsonString(allocator, job.validityReason());
+    defer allocator.free(reason);
+    const protocol = try escapeJsonString(allocator, job.protocol());
+    defer allocator.free(protocol);
     const json_str = try std.fmt.bufPrint(&json_buf,
         \\{{
         \\  "job_id": "{s}",
         \\  "project": "{s}",
         \\  "target_url": "{s}",
         \\  "scenario": "{s}",
+        \\  "protocol": "{s}",
         \\  "concurrency": {d},
         \\  "duration_s": {d:.1},
         \\  "status": "{s}",
         \\  "sla_pass": {any},
+        \\  "soak_verdict": {s},
+        \\  "overall_sla_pass": {s},
+        \\  "sample_valid": {s},
+        \\  "validity_reason": "{s}",
         \\  "sla_verdict": "{s}",
         \\  "metrics": {{
         \\    "qps": {d:.2},
@@ -543,10 +685,15 @@ pub fn handleJobDetailRoute(allocator: std.mem.Allocator, fd: c_int, path: []con
         escaped_jproject,
         escaped_jurl,
         escaped_jscenario,
+        protocol,
         job.concurrency,
         job.duration_s,
         job.status.asString(),
         job.sla_pass,
+        soakVerdictJson(job.soak_verdict),
+        sampleValidity(job.overall_sla_pass),
+        sampleValidity(job.sample_valid),
+        reason,
         if (job.sla_pass) "PASS" else "FAIL",
         job.qps,
         job.p50_ms,
@@ -564,116 +711,248 @@ pub fn handleJobDetailRoute(allocator: std.mem.Allocator, fd: c_int, path: []con
     try sendJsonResponse(fd, 200, json_str);
 }
 
-/// CI/CD 核心出口：阻塞式同步测试 (SLA PASS -> HTTP 200, SLA FAIL -> HTTP 412)
-/// 线程入口：完整持有 fd，负责执行阻塞式压测、写回响应并关闭连接
-/// CI/CD 核心出口：阻塞式同步测试 (SLA PASS -> HTTP 200, SLA FAIL -> HTTP 412)
-/// 线程入口：完整持有 fd，负责执行阻塞式压测、写回响应并关闭连接
-pub fn runBlockingBenchmarkThread(allocator: std.mem.Allocator, fd: c_int, req: []const u8) void {
-    defer allocator.free(req);
-    defer _ = c.close(fd);
-    serveBlockingBenchmark(allocator, fd, req) catch |err| {
-        std.debug.print("WebUI blocking api error: {any}\n", .{err});
+fn sendJobEndpoints(allocator: std.mem.Allocator, fd: c_int, id: []const u8) !void {
+    const body = (try copyJobJson(allocator, id, .endpoints)) orelse return sendNotFound(fd);
+    defer allocator.free(body);
+    try sendJsonResponse(fd, 200, body);
+}
+
+fn exportStability(allocator: std.mem.Allocator, job: BenchmarkJob, source: ?[]const u8) !?report_mod.Stability {
+    const verdict = job.soak_verdict orelse return null;
+    var stability: report_mod.Stability = .{
+        .verdict = @tagName(verdict),
+        .overall_sla_pass = job.overall_sla_pass orelse false,
+        .evidence_incomplete = verdict == .INCOMPLETE,
+    };
+    if (source) |json| {
+        const Evidence = struct {
+            incomplete: bool = false,
+            cluster_first_failure: ?report_mod.Stability.Breach = null,
+            endpoints: []const report_mod.Stability.Endpoint = &.{},
+        };
+        const evidence = try std.json.parseFromSliceLeaky(Evidence, allocator, json, .{ .ignore_unknown_fields = true });
+        stability.evidence_incomplete = evidence.incomplete;
+        stability.cluster_first_failure = evidence.cluster_first_failure;
+        stability.endpoints = evidence.endpoints;
+    }
+    return stability;
+}
+
+fn copyJobJson(allocator: std.mem.Allocator, id: []const u8, field: enum { endpoints, run_config, soak }) !?[]u8 {
+    const state = &jobs.global_ui_state;
+    state.lock.lock();
+    defer state.lock.unlock();
+    for (state.jobs[0..state.job_count]) |*job| {
+        if (!std.mem.eql(u8, job.id(), id)) continue;
+        const value = switch (field) {
+            .endpoints => job.endpoint_json,
+            .run_config => job.run_config_json,
+            .soak => blk: {
+                if (job.status == .RUNNING) {
+                    if (state.soak) |*tracker| return try tracker.toJson(allocator);
+                }
+                break :blk job.soak_json;
+            },
+        };
+        return try allocator.dupe(u8, value orelse "null");
+    }
+    return null;
+}
+
+fn requestJobStop(id: ?[]const u8) bool {
+    jobs.global_ui_state.lock.lock();
+    defer jobs.global_ui_state.lock.unlock();
+    if (!jobs.global_ui_state.running) return false;
+    const job = jobs.global_ui_state.latestJob() orelse return false;
+    if (id) |requested|
+        if (!std.mem.eql(u8, requested, job.id())) return false;
+    jobs.global_ui_state.stop_requested.store(true, .release);
+    return true;
+}
+
+fn sampleValidity(valid: ?bool) []const u8 {
+    return if (valid) |value| (if (value) "true" else "false") else "null";
+}
+
+fn soakVerdictJson(verdict: @FieldType(BenchmarkJob, "soak_verdict")) []const u8 {
+    return switch (verdict orelse return "null") {
+        .PASS => "\"PASS\"",
+        .FAIL => "\"FAIL\"",
+        .INCOMPLETE => "\"INCOMPLETE\"",
     };
 }
 
-/// P3-6: 落库前先校验字段不超过 BenchmarkJob 定长缓冲容量，
-/// 避免 target_url/project/scenario 被静默截断致报表与实际压测目标不一致（fail-closed）。
-/// 写入定长槽：超长返回 false，调用方必须拒绝该 job 而不是静默截断
-/// （评审 P3-14）——被截断的 job_id / target_url 会让 GET /api/jobs/<id> 与审计记录对不上号。
+fn validateJob(allocator: std.mem.Allocator, fd: c_int, spec: jobs.ParsedJobSpec) !bool {
+    const threads = spec.thread_count orelse 1;
+    const valid_soak = if (spec.soak_settings) |settings|
+        std.math.isFinite(settings.interval_s) and settings.interval_s >= 1 and
+            std.math.isFinite(settings.endpoint_min_qps) and settings.endpoint_min_qps >= 0 and
+            std.math.isFinite(settings.max_rss_growth_pct) and settings.max_rss_growth_pct >= 0
+    else
+        true;
+    const issue: ?[]const u8 = if (spec.target_url.len == 0)
+        "target_url (or url) is required"
+    else if (jobSpecTooLong(spec) != null)
+        "job field exceeds storage limit"
+    else if (!std.mem.eql(u8, spec.scenario, "blast") and !std.mem.eql(u8, spec.scenario, "soak"))
+        "unsupported scenario for the WebUI benchmark API"
+    else if (spec.invalid_options)
+        "invalid transport options or cluster node selection"
+    else if (spec.protocol == null or spec.dns_resolver == null)
+        "unsupported protocol or DNS resolver"
+    else if (spec.verify_tls and spec.protocol == .h3)
+        "verify_tls is unavailable for HTTP/3"
+    else if (!valid_soak or spec.concurrency == 0 or threads == 0 or threads > spec.concurrency or
+        !std.math.isFinite(spec.duration_s) or spec.duration_s <= 0 or
+        spec.duration_s >= @as(f64, @floatFromInt(@as(u64, 1) << 63)) / 1e9 or
+        !std.math.isFinite(spec.max_p99_ms) or spec.max_p99_ms < 0 or
+        !std.math.isFinite(spec.min_qps) or spec.min_qps < 0 or
+        !std.math.isFinite(spec.max_error_rate) or spec.max_error_rate < 0 or spec.max_error_rate > 100)
+        "invalid concurrency, duration or SLA thresholds"
+    else
+        targetRejection(spec.target_url);
+    if (issue) |message| {
+        const escaped = try escapeJsonString(allocator, message);
+        defer allocator.free(escaped);
+        const body = try std.fmt.allocPrint(allocator, "{{\"status\":\"error\",\"message\":\"{s}\"}}", .{escaped});
+        defer allocator.free(body);
+        try sendJsonResponse(fd, 400, body);
+        return false;
+    }
+    if (spec.distributed) {
+        const cfg = http_util.g_zl_cfg orelse {
+            try sendJsonResponse(fd, 400, "{\"status\":\"error\",\"message\":\"No cluster configuration\"}");
+            return false;
+        };
+        const endpoints = try cfg.cluster.getEndpointsFiltered(allocator, if (spec.nodes.len > 0) spec.nodes else null);
+        defer allocator.free(endpoints);
+        if (endpoints.len == 0) {
+            try sendJsonResponse(fd, 400, "{\"status\":\"error\",\"message\":\"No matching cluster endpoints\"}");
+            return false;
+        }
+        if (spec.concurrency < endpoints.len) {
+            try sendJsonResponse(fd, 400, "{\"status\":\"error\",\"message\":\"Connections must cover all selected endpoints\"}");
+            return false;
+        }
+        for (spec.nodes) |node| {
+            for (endpoints) |endpoint| {
+                if (endpoint.matchesSelection(node)) break;
+            } else {
+                try sendJsonResponse(fd, 400, "{\"status\":\"error\",\"message\":\"Unknown cluster node selected\"}");
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn sendScenarioPresets(allocator: std.mem.Allocator, fd: c_int) !void {
+    const defaults: http_util.config_mod.ZlbenchConfig = .{ .allocator = allocator };
+    const cfg = http_util.g_zl_cfg orelse &defaults;
+    const body = try std.json.Stringify.valueAlloc(allocator, .{
+        .soak = .{
+            .duration_s = cfg.soak.duration_s,
+            .concurrency = cfg.soak.concurrency,
+            .min_qps = cfg.sla.min_qps,
+            .max_p99_ms = cfg.sla.max_p99_ms,
+            .max_error_rate = cfg.sla.max_error_rate,
+        },
+    }, .{});
+    defer allocator.free(body);
+    try sendJsonResponse(fd, 200, body);
+}
+
+fn savedRun(allocator: std.mem.Allocator, spec: jobs.ParsedJobSpec) !jobs.SavedRun {
+    var result: jobs.SavedRun = .{ .spec = spec, .transport = .local };
+    result.spec.thread_count = spec.threadCount();
+    result.spec.nodes = &.{};
+    if (!spec.distributed) return result;
+    const cfg = http_util.g_zl_cfg orelse return error.NoClusterConfiguration;
+    const cluster_cfg = &cfg.cluster;
+    const endpoints = try cluster_cfg.getEndpointsFiltered(allocator, if (spec.nodes.len > 0) spec.nodes else null);
+    const ids = try allocator.alloc([]const u8, endpoints.len);
+    for (endpoints, ids) |endpoint, *id| {
+        id.* = if (endpoint.local)
+            "local"
+        else
+            try std.fmt.allocPrint(allocator, "endpoint:{s}@{s}", .{ endpoint.ssh_host, endpoint.bind_ip });
+    }
+    result.spec.nodes = ids;
+    result.transport = if (cluster_cfg.use_agent_mode) .agent else .ssh;
+    if (cluster_cfg.use_agent_mode) result.agent_port = cluster_cfg.agent_port else result.ssh_bind_ip = cluster_cfg.bind_ip;
+    return result;
+}
+
+fn admitJob(config: jobs.SavedRun) !struct { slot: usize, number: usize } {
+    const spec = config.spec;
+    const history_allocator = std.heap.page_allocator;
+    const config_json = try std.json.Stringify.valueAlloc(history_allocator, config, .{});
+    errdefer history_allocator.free(config_json);
+    jobs.global_ui_state.lock.lock();
+    defer jobs.global_ui_state.lock.unlock();
+    if (jobs.global_ui_state.running or signals.requested()) return error.Busy;
+    const allocated = jobs.global_ui_state.allocateJobSlot();
+    const job = allocated.job;
+    if (job.endpoint_json) |detail| std.heap.page_allocator.free(detail);
+    if (job.run_config_json) |old| history_allocator.free(old);
+    if (job.soak_json) |old| history_allocator.free(old);
+    jobs.global_ui_state.live_sample = null;
+    jobs.global_ui_state.live_phase = null;
+    jobs.global_ui_state.live_endpoints.clearRetainingCapacity();
+    jobs.global_ui_state.live_clock_out_of_budget = false;
+    if (jobs.global_ui_state.soak) |*previous| previous.deinit(history_allocator);
+    jobs.global_ui_state.soak = if (spec.soak_settings) |settings| .{
+        .settings = settings,
+        .expected_endpoints = if (spec.distributed) spec.nodes.len else 1,
+    } else null;
+    job.* = .{
+        .concurrency = spec.concurrency,
+        .duration_s = spec.duration_s,
+        .max_p99_ms = spec.max_p99_ms,
+        .min_qps = spec.min_qps,
+        .max_error_rate = spec.max_error_rate,
+        .status = .RUNNING,
+        .created_at_s = nowSec(),
+        .run_config_json = config_json,
+    };
+    const id = std.fmt.bufPrint(&job.job_id_buf, "job-{d}", .{allocated.job_num}) catch unreachable; // unreachable-proof: usize in decimal plus job- fits 32 bytes
+    job.job_id_len = id.len;
+    _ = putFixedField(&job.project_buf, &job.project_len, spec.project);
+    _ = putFixedField(&job.target_url_buf, &job.target_url_len, spec.target_url);
+    _ = putFixedField(&job.scenario_buf, &job.scenario_len, spec.scenario);
+    jobs.global_ui_state.stop_requested.store(false, .release);
+    jobs.global_ui_state.running = true;
+    persistJobLocked(job);
+    return .{ .slot = allocated.slot, .number = allocated.job_num };
+}
+
 pub fn serveBlockingBenchmark(allocator: std.mem.Allocator, fd: c_int, req: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const job_spec = parseJobSpecFromHttp(arena.allocator(), req);
-    if (job_spec.target_url.len == 0) {
-        try sendJsonResponse(fd, 400, "{\"status\":\"error\",\"message\":\"target_url (or url) is required\"}");
-        return;
-    }
-    if (jobSpecTooLong(job_spec)) |field| {
-        var ebuf: [160]u8 = undefined;
-        const emsg = std.fmt.bufPrint(&ebuf, "{{\"status\":\"error\",\"message\":\"field exceeds storage limit: {s}\"}}", .{field}) catch
-            "{{\"status\":\"error\",\"message\":\"field exceeds storage limit\"}}";
-        try sendJsonResponse(fd, 400, emsg);
-        return;
-    }
-    if (targetRejection(job_spec.target_url)) |reason| {
-        var ebuf: [256]u8 = undefined;
-        const emsg = std.fmt.bufPrint(&ebuf, "{{\"status\":\"error\",\"message\":\"target rejected: {s}\"}}", .{reason}) catch
-            "{{\"status\":\"error\",\"message\":\"target rejected\"}}";
-        try sendJsonResponse(fd, 400, emsg);
-        return;
-    }
-
-    var raw_cfg = prepareConfigForUrl(allocator, job_spec.target_url, job_spec.concurrency, job_spec.duration_s) catch {
-        try sendJsonResponse(fd, 400, "{\"status\":\"error\",\"message\":\"Invalid target_url\"}");
+    const spec = parseJobSpecFromHttp(arena.allocator(), req);
+    if (!try readyToSubmit(allocator, fd, spec)) return;
+    const config = try savedRun(arena.allocator(), spec);
+    const admission = admitJob(config) catch |err| {
+        if (err != error.Busy) return err;
+        try sendJsonResponse(fd, 429, "{\"status\":\"error\",\"message\":\"Another benchmark is already running\"}");
         return;
     };
-    defer raw_cfg.deinit(allocator);
-
-    const agg = runner.runEngine(allocator, raw_cfg, true) catch {
-        try sendJsonResponse(fd, 500, "{\"status\":\"error\",\"message\":\"Engine execution failed\"}");
-        return;
-    };
-
-    const p50_ms = if (agg.requests_completed > 0) @as(f64, @floatFromInt(agg.latency.percentile(50.0))) / 1_000_000.0 else 0.0;
-    const p90_ms = if (agg.requests_completed > 0) @as(f64, @floatFromInt(agg.latency.percentile(90.0))) / 1_000_000.0 else 0.0;
-    const p99_ms = if (agg.requests_completed > 0) @as(f64, @floatFromInt(agg.latency.percentile(99.0))) / 1_000_000.0 else 0.0;
-    const err_count = agg.requests_failed + agg.errors_connect + agg.errors_timeout;
-    const total_reqs = agg.requests_completed + err_count;
-    const error_rate_pct = if (total_reqs > 0) (@as(f64, @floatFromInt(err_count)) * 100.0) / @as(f64, @floatFromInt(total_reqs)) else 0.0;
-
-    // SLA 判定
-    const sla_pass = (agg.requests_completed > 0) and
-        (agg.qps >= job_spec.min_qps) and
-        (p99_ms <= job_spec.max_p99_ms) and
-        (error_rate_pct <= job_spec.max_error_rate);
-
-    // 记录到全局历史队列
-    jobs.global_ui_state.lock.lock();
-    const allocated = jobs.global_ui_state.allocateJobSlot();
-    const job_num = allocated.job_num;
-    _ = allocated.slot;
-    var j = allocated.job;
-
-    var id_buf: [32]u8 = undefined;
-    const id_str = std.fmt.bufPrint(&id_buf, "job-{d}", .{job_num}) catch "job-0";
-    if (!putFixedField(&j.job_id_buf, &j.job_id_len, id_str) or
-        !putFixedField(&j.project_buf, &j.project_len, job_spec.project) or
-        !putFixedField(&j.target_url_buf, &j.target_url_len, job_spec.target_url) or
-        !putFixedField(&j.scenario_buf, &j.scenario_len, job_spec.scenario))
-    {
-        jobs.global_ui_state.lock.unlock();
-        try sendJsonResponse(fd, 500, "{{\"status\":\"error\",\"message\":\"job field exceeds fixed storage (refused, not truncated)\"}}");
-        return;
-    }
-
-    j.concurrency = job_spec.concurrency;
-    j.duration_s = job_spec.duration_s;
-    j.max_p99_ms = job_spec.max_p99_ms;
-    j.min_qps = job_spec.min_qps;
-    j.max_error_rate = job_spec.max_error_rate;
-    j.status = .COMPLETED;
-    j.sla_pass = sla_pass;
-    j.qps = agg.qps;
-    j.mb_s = agg.throughput_mb_s;
-    j.p50_ms = p50_ms;
-    j.p90_ms = p90_ms;
-    j.p99_ms = p99_ms;
-    j.errors = err_count;
-    j.error_rate_pct = error_rate_pct;
-    j.total_requests = total_reqs;
-    j.last_agg = agg;
-    j.created_at_s = nowSec();
-    persistJobLocked(j);
-    jobs.global_ui_state.lock.unlock();
-
-    var json_buf: [2048]u8 = undefined;
+    const job = jobs.executeJob(allocator, admission.slot, config.spec);
+    const project = try escapeJsonString(arena.allocator(), job.project());
+    const target_url = try escapeJsonString(arena.allocator(), job.targetUrl());
+    const reason = try escapeJsonString(arena.allocator(), job.validityReason());
+    var json_buf: [4096]u8 = undefined;
     const json_str = try std.fmt.bufPrint(&json_buf,
         \\{{
-        \\  "status": "COMPLETED",
+        \\  "status": "{s}",
         \\  "job_id": "{s}",
         \\  "project": "{s}",
         \\  "target_url": "{s}",
         \\  "sla_pass": {any},
+        \\  "soak_verdict": {s},
+        \\  "overall_sla_pass": {s},
+        \\  "sample_valid": {s},
+        \\  "validity_reason": "{s}",
         \\  "sla_verdict": "{s}",
         \\  "exit_code": {d},
         \\  "metrics": {{
@@ -693,175 +972,121 @@ pub fn serveBlockingBenchmark(allocator: std.mem.Allocator, fd: c_int, req: []co
         \\  }}
         \\}}
     , .{
-        id_str,
-        job_spec.project,
-        job_spec.target_url,
-        sla_pass,
-        if (sla_pass) "PASS" else "FAIL",
-        if (sla_pass) @as(i32, 0) else @as(i32, 2),
-        agg.qps,
-        p50_ms,
-        p90_ms,
-        p99_ms,
-        err_count,
-        error_rate_pct,
-        agg.throughput_mb_s,
-        total_reqs,
-        id_str,
-        id_str,
-        id_str,
+        job.status.asString(),
+        job.id(),
+        project,
+        target_url,
+        job.sla_pass,
+        soakVerdictJson(job.soak_verdict),
+        sampleValidity(job.overall_sla_pass),
+        sampleValidity(job.sample_valid),
+        reason,
+        if (job.sla_pass) "PASS" else "FAIL",
+        if (job.sla_pass) @as(i32, 0) else @as(i32, 2),
+        job.qps,
+        job.p50_ms,
+        job.p90_ms,
+        job.p99_ms,
+        job.errors,
+        job.error_rate_pct,
+        job.mb_s,
+        job.total_requests,
+        job.id(),
+        job.id(),
+        job.id(),
     });
 
-    const http_status: u16 = if (sla_pass) 200 else 412;
+    const http_status: u16 = if (job.status == .FAILED) 500 else if (job.sla_pass) 200 else 412;
     try sendJsonResponse(fd, http_status, json_str);
 }
 
 pub fn handleAsyncJobSubmit(allocator: std.mem.Allocator, fd: c_int, req: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const job_spec = parseJobSpecFromHttp(arena.allocator(), req);
-    if (job_spec.target_url.len == 0) {
-        try sendJsonResponse(fd, 400, "{\"status\":\"error\",\"message\":\"target_url (or url) is required\"}");
-        return;
-    }
-    if (jobSpecTooLong(job_spec)) |field| {
-        var ebuf: [160]u8 = undefined;
-        const emsg = std.fmt.bufPrint(&ebuf, "{{\"status\":\"error\",\"message\":\"field exceeds storage limit: {s}\"}}", .{field}) catch
-            "{{\"status\":\"error\",\"message\":\"field exceeds storage limit\"}}";
-        try sendJsonResponse(fd, 400, emsg);
-        return;
-    }
-    if (targetRejection(job_spec.target_url)) |reason| {
-        var ebuf: [256]u8 = undefined;
-        const emsg = std.fmt.bufPrint(&ebuf, "{{\"status\":\"error\",\"message\":\"target rejected: {s}\"}}", .{reason}) catch
-            "{{\"status\":\"error\",\"message\":\"target rejected\"}}";
-        try sendJsonResponse(fd, 400, emsg);
-        return;
-    }
+    const spec = parseJobSpecFromHttp(arena.allocator(), req);
+    if (!try readyToSubmit(allocator, fd, spec)) return;
+    const config = try savedRun(arena.allocator(), spec);
+    try startAsyncJob(allocator, fd, &arena, config);
+}
 
-    jobs.global_ui_state.lock.lock();
-    if (jobs.global_ui_state.running) {
-        jobs.global_ui_state.lock.unlock();
+fn handleJobRerun(allocator: std.mem.Allocator, fd: c_int, id: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const source = (try copyJobJson(scratch, id, .run_config)) orelse return sendNotFound(fd);
+    const config = std.json.parseFromSliceLeaky(jobs.SavedRun, scratch, source, .{}) catch {
+        return sendJsonResponse(fd, 409, "{\"message\":\"Replay configuration is unavailable for this job\"}");
+    };
+    if (config.version != 1) {
+        return sendJsonResponse(fd, 409, "{\"message\":\"Unsupported replay configuration version\"}");
+    }
+    const current = savedRun(scratch, config.spec) catch |err| {
+        if (err != error.NoClusterConfiguration) return err;
+        return sendJsonResponse(fd, 409, "{\"message\":\"Cluster configuration has changed\"}");
+    };
+    if (current.transport != config.transport or current.agent_port != config.agent_port or
+        !std.mem.eql(u8, current.ssh_bind_ip orelse "", config.ssh_bind_ip orelse "") or
+        !sameEndpointOrder(current.spec.nodes, config.spec.nodes))
+    {
+        return sendJsonResponse(fd, 409, "{\"message\":\"Cluster transport or selected endpoints have changed\"}");
+    }
+    if (!try readyToSubmit(allocator, fd, config.spec)) return;
+    try startAsyncJob(allocator, fd, &arena, current);
+}
+
+fn sameEndpointOrder(a: []const []const u8, b: []const []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |left, right| {
+        if (!std.mem.eql(u8, left, right)) return false;
+    }
+    return true;
+}
+
+fn startAsyncJob(allocator: std.mem.Allocator, fd: c_int, arena: *std.heap.ArenaAllocator, config: jobs.SavedRun) !void {
+    const spec = config.spec;
+    const project = try escapeJsonString(allocator, spec.project);
+    defer allocator.free(project);
+    const admission = admitJob(config) catch |err| {
+        if (err != error.Busy) return err;
         try sendJsonResponse(fd, 429, "{\"status\":\"error\",\"message\":\"Another benchmark is already running\"}");
         return;
-    }
-
-    const allocated = jobs.global_ui_state.allocateJobSlot();
-    const job_num = allocated.job_num;
-    const slot = allocated.slot;
-    var j = allocated.job;
-
-    var id_buf: [32]u8 = undefined;
-    const id_str = std.fmt.bufPrint(&id_buf, "job-{d}", .{job_num}) catch "job-0";
-    if (!putFixedField(&j.job_id_buf, &j.job_id_len, id_str) or
-        !putFixedField(&j.project_buf, &j.project_len, job_spec.project) or
-        !putFixedField(&j.target_url_buf, &j.target_url_len, job_spec.target_url) or
-        !putFixedField(&j.scenario_buf, &j.scenario_len, job_spec.scenario))
-    {
-        jobs.global_ui_state.lock.unlock();
-        try sendJsonResponse(fd, 500, "{{\"status\":\"error\",\"message\":\"job field exceeds fixed storage (refused, not truncated)\"}}");
-        return;
-    }
-
-    j.concurrency = job_spec.concurrency;
-    j.duration_s = job_spec.duration_s;
-    j.max_p99_ms = job_spec.max_p99_ms;
-    j.min_qps = job_spec.min_qps;
-    j.max_error_rate = job_spec.max_error_rate;
-    j.status = .RUNNING;
-    j.sla_pass = false;
-    j.created_at_s = nowSec();
-    j.elapsed_s = 0;
-    j.last_agg = null;
-    // 先落盘再 spawn：进程在子任务起来之前就被杀，历史里也得有这条 RUNNING
-    // 记录（重启后会被诚实地标成 FAILED），否则任务凭空消失无从排查。
-    persistJobLocked(j);
-
-    jobs.global_ui_state.running = true;
-    jobs.global_ui_state.stop_requested = false;
-    jobs.global_ui_state.lock.unlock();
-
-    // 关键修复：job_spec.target_url 指向本帧 arena/req_buf，线程稍后读取即悬垂。
-    // 必须在 spawn 前把 url 复制到长生命周期堆，由工作线程负责释放。
-    const url_owned = allocator.dupe(u8, job_spec.target_url) catch {
-        jobs.global_ui_state.lock.lock();
-        jobs.global_ui_state.running = false;
-        jobs.global_ui_state.jobs[slot].status = .FAILED;
-        persistJobLocked(&jobs.global_ui_state.jobs[slot]);
-        jobs.global_ui_state.lock.unlock();
-        return error.OutOfMemory;
     };
-
-    // 将 nodes 数组也复制到长生命周期堆（线程需要异步读取）
-    var nodes_owned: ?[][]const u8 = null;
-    if (job_spec.distributed and job_spec.nodes.len > 0) {
-        nodes_owned = allocator.alloc([]const u8, job_spec.nodes.len) catch null;
-        if (nodes_owned) |owned| {
-            var dup_ok = true;
-            for (job_spec.nodes, 0..) |n, idx| {
-                owned[idx] = allocator.dupe(u8, n) catch {
-                    // 释放已 dup 的
-                    for (0..idx) |k| allocator.free(owned[k]);
-                    dup_ok = false;
-                    break;
-                };
-            }
-            if (!dup_ok) {
-                allocator.free(owned);
-                nodes_owned = null;
-            }
-        }
-    }
-
-    _ = std.Thread.spawn(.{}, runAsyncJobWorker, .{ allocator, slot, url_owned, job_spec.concurrency, job_spec.duration_s, job_spec.max_p99_ms, job_spec.min_qps, job_spec.max_error_rate, job_spec.distributed, nodes_owned }) catch {
-        allocator.free(url_owned);
-        if (nodes_owned) |owned| {
-            for (owned) |n| allocator.free(n);
-            allocator.free(owned);
-        }
+    const thread = std.Thread.spawn(.{}, jobs.runAsyncJobWorker, .{ allocator, arena.*, admission.slot, spec }) catch {
         jobs.global_ui_state.lock.lock();
+        const job = &jobs.global_ui_state.jobs[admission.slot];
+        job.status = .FAILED;
+        job.sample_valid = false;
+        _ = putFixedField(&job.reason_buf, &job.reason_len, "worker_start_failed");
+        persistJobLocked(job);
         jobs.global_ui_state.running = false;
-        jobs.global_ui_state.jobs[slot].status = .FAILED;
-        persistJobLocked(&jobs.global_ui_state.jobs[slot]);
         jobs.global_ui_state.lock.unlock();
         try sendJsonResponse(fd, 500, "{\"status\":\"error\",\"message\":\"Failed to spawn worker\"}");
         return;
     };
+    arena.* = std.heap.ArenaAllocator.init(allocator);
+    thread.detach();
 
-    var resp_buf: [512]u8 = undefined;
-    const resp_json = try std.fmt.bufPrint(&resp_buf,
-        \\{{
-        \\  "status": "ok",
-        \\  "job_id": "{s}",
-        \\  "project": "{s}",
-        \\  "state": "RUNNING",
-        \\  "poll_url": "/api/v1/jobs/{s}"
-        \\}}
-    , .{ id_str, job_spec.project, id_str });
-
+    var id_buf: [32]u8 = undefined;
+    const id = try std.fmt.bufPrint(&id_buf, "job-{d}", .{admission.number});
+    var resp_buf: [1024]u8 = undefined;
+    const resp_json = try std.fmt.bufPrint(&resp_buf, "{{\"status\":\"ok\",\"job_id\":\"{s}\",\"project\":\"{s}\",\"state\":\"RUNNING\",\"poll_url\":\"/api/v1/jobs/{s}\"}}", .{ id, project, id });
     try sendJsonResponse(fd, 201, resp_json);
 }
 
 pub fn sendExportResponse(allocator: std.mem.Allocator, fd: c_int, path: []const u8) !void {
     jobs.global_ui_state.lock.lock();
-    var maybe_agg: ?metrics_mod.AggregatedMetrics = null;
-    var target_url: []const u8 = "http://192.168.2.148:8080/";
-    var project_name: []const u8 = "ZLBench WebUI Live Report";
-    if (jobs.global_ui_state.latestJob()) |last| {
-        maybe_agg = last.last_agg;
-        target_url = last.targetUrl();
-        project_name = last.project();
-    }
+    const job = if (jobs.global_ui_state.latestJob()) |last| last.* else null;
     jobs.global_ui_state.lock.unlock();
 
-    var agg = maybe_agg orelse metrics_mod.AggregatedMetrics{};
+    const snapshot = job orelse BenchmarkJob{};
+    var agg = snapshot.reportMetrics();
     const meta = report_mod.ReportMetadata{
-        .title = project_name,
-        .target_url = target_url,
-        .proto = "HTTP/1.1",
-        .concurrency = agg.concurrency,
+        .title = if (job != null) snapshot.project() else "ZLBench WebUI Live Report",
+        .target_url = snapshot.targetUrl(),
+        .proto = snapshot.protocol(),
+        .concurrency = snapshot.concurrency,
         .duration_s = agg.duration_s,
-        .sla_pass = agg.requests_failed == 0,
+        .sla_pass = snapshot.sla_pass,
     };
 
     if (std.mem.indexOf(u8, path, "prom") != null or std.mem.indexOf(u8, path, "metrics") != null) {

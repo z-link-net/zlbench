@@ -11,8 +11,22 @@ const c = @cImport({
 
 pub const Error = error{ Closed, TooLarge };
 
-fn contentLength(header: []const u8) ?usize {
-    var it = std.mem.splitScalar(u8, header, '\n');
+pub fn header(req: []const u8, name: []const u8) ?[]const u8 {
+    const header_end = std.mem.indexOf(u8, req, "\r\n\r\n") orelse req.len;
+    var it = std.mem.splitScalar(u8, req[0..header_end], '\n');
+    _ = it.next(); // 跳过 request line
+    while (it.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, "\r");
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const key = std.mem.trim(u8, line[0..colon], " ");
+        const val = std.mem.trim(u8, line[colon + 1 ..], " ");
+        if (std.ascii.eqlIgnoreCase(key, name)) return val;
+    }
+    return null;
+}
+
+fn contentLength(headers: []const u8) ?usize {
+    var it = std.mem.splitScalar(u8, headers, '\n');
     while (it.next()) |line| {
         const t = std.mem.trimEnd(u8, line, "\r");
         if (t.len >= 15 and std.ascii.eqlIgnoreCase(t[0..15], "content-length:")) {

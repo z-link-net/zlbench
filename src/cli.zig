@@ -178,6 +178,7 @@ pub const ParsedUrl = struct {
 };
 
 pub const Config = struct {
+    cancel_requested: ?*const std.atomic.Value(bool) = null,
     subcommand: Subcommand = .run,
     config_file: ?[]const u8 = null,
     url: ParsedUrl = .{},
@@ -264,6 +265,9 @@ pub const Config = struct {
     /// 区间时序导出（P3-2）：`.jsonl` 走 JSONL，其余按 CSV。
     /// 按秒记录 qps/requests/errors/p50/p99/rss/fds/cpu，用于定位拐点。
     timeseries_output: ?[]const u8 = null,
+    timeseries_histogram: bool = false,
+    timeseries_spool_bytes: ?usize = null,
+    live_stderr: bool = false,
     grafana_dashboard: bool = false,
     report_input_json: ?[]const u8 = null,
 
@@ -621,6 +625,17 @@ pub const Config = struct {
                 i += 1;
                 if (i >= args.len) return error.MissingArgumentValue;
                 config.timeseries_output = args[i];
+                config.timeseries_spool_bytes = null;
+            } else if (std.mem.eql(u8, arg, "--timeseries-spool")) {
+                if (args.len - i < 3) return error.MissingArgumentValue;
+                config.timeseries_output = args[i + 1];
+                config.timeseries_spool_bytes = try std.fmt.parseInt(usize, args[i + 2], 10);
+                config.timeseries_histogram = true;
+                i += 2;
+            } else if (std.mem.eql(u8, arg, "--timeseries-histogram")) {
+                config.timeseries_histogram = true;
+            } else if (std.mem.eql(u8, arg, "--live-stderr")) {
+                config.live_stderr = true;
             } else if (std.mem.eql(u8, arg, "--seed")) {
                 i += 1;
                 if (i >= args.len) return error.MissingArgumentValue;
@@ -879,7 +894,7 @@ pub const Config = struct {
             \\
             \\Common Options:
             \\  -D, --distributed          Orchestrate load run across all cluster nodes & VIPs
-            \\      --nodes <ip1,ip2,...>  Filter cluster nodes by ssh_host IP (comma-separated)
+            \\      --nodes <id1,id2,...>  Select local, a host, or endpoint:<host>@<source-ip>
             \\  -C, --config <file>        Load TOML configuration file (default: zlbench.toml)
             \\  -c, --connections <int>    Total concurrent connections (default: 100)
             \\  -s, --streams <int>        Concurrent streams per connection (H2 & H3, default: 1)
