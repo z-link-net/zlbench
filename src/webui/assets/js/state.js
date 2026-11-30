@@ -20,5 +20,6 @@ export const state = {
   historyJobs: [],
   historyLoading: false,
   historyFailed: false,
+  historyResponse: null,
   historyReportId: '',
 };

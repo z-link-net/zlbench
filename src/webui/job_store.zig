@@ -14,6 +14,7 @@
 const std = @import("std");
 const time = @import("../stats/time.zig");
 const soak_report = @import("soak_report.zig");
+const metrics = @import("../stats/metrics.zig");
 const c = @cImport({
     @cInclude("fcntl.h");
     @cInclude("unistd.h");
@@ -28,6 +29,7 @@ pub const DEFAULT_PATH = "zlbench_jobs.jsonl";
 pub const MAX_RESTORE: usize = 32;
 /// 压缩后保留的行数上限，以及触发压缩的字节上限
 pub const KEEP_LINES: usize = 512;
+pub const max_baselines: usize = 32;
 pub const ROTATE_BYTES: u64 = 1 << 20;
 
 pub const Status = enum {
@@ -66,6 +68,7 @@ pub const Record = struct {
     p99_ms: f64 = 0,
     mb_s: f64 = 0,
     error_rate_pct: f64 = 0,
+    report: ?metrics.AggregatedMetrics = null,
     endpoint_json: ?[]const u8 = null,
     run_config_json: ?[]const u8 = null,
     soak_json: ?[]const u8 = null,
@@ -158,28 +161,30 @@ pub fn compactToTail(path: []const u8, keep: usize) void {
         out.append(alloc, '\n') catch return;
     }
 
-    replaceFile(alloc, path, out.items, writeAll);
+    _ = replaceFile(alloc, path, out.items, writeAll);
 }
 
-fn replaceFile(allocator: std.mem.Allocator, path: []const u8, content: []const u8, comptime write: fn (c_int, []const u8) bool) void {
-    const dest = allocator.dupeZ(u8, path) catch return;
+fn replaceFile(allocator: std.mem.Allocator, path: []const u8, content: []const u8, comptime write: fn (c_int, []const u8) bool) bool {
+    const dest = allocator.dupeZ(u8, path) catch return false;
     defer allocator.free(dest);
-    const parent = allocator.dupeZ(u8, std.fs.path.dirname(path) orelse ".") catch return;
+    const parent = allocator.dupeZ(u8, std.fs.path.dirname(path) orelse ".") catch return false;
     defer allocator.free(parent);
     const dir = c.open(parent.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_CLOEXEC);
-    if (dir < 0) return;
+    if (dir < 0) return false;
     defer _ = c.close(dir);
-    const temporary = std.fmt.allocPrintSentinel(allocator, "{s}.rotate.XXXXXX", .{path}, 0) catch return;
+    const temporary = std.fmt.allocPrintSentinel(allocator, "{s}.rotate.XXXXXX", .{path}, 0) catch return false;
     defer allocator.free(temporary);
     const fd = c.mkstemp(temporary.ptr);
-    if (fd < 0) return;
+    if (fd < 0) return false;
     defer _ = c.unlink(temporary.ptr);
     var info: c.struct_stat = undefined;
-    const prepared = c.stat(dest.ptr, &info) == 0 and c.fchmod(fd, info.st_mode & 0o777) == 0 and
+    const has_mode = c.stat(dest.ptr, &info) == 0;
+    const prepared = (if (has_mode) c.fchmod(fd, info.st_mode & 0o777) == 0 else std.c._errno().* == c.ENOENT) and
         write(fd, content) and c.fsync(fd) == 0;
     const closed = c.close(fd);
-    if (!prepared or closed != 0 or c.rename(temporary.ptr, dest.ptr) != 0) return;
+    if (!prepared or closed != 0 or c.rename(temporary.ptr, dest.ptr) != 0) return false;
     if (c.fsync(dir) != 0) std.debug.print("WARN: job store: 无法同步历史目录 {s}\n", .{parent});
+    return true;
 }
 
 fn writeAll(fd: c_int, content: []const u8) bool {
@@ -197,7 +202,7 @@ fn readFile(allocator: std.mem.Allocator, path: []const u8, out: *std.ArrayListU
     const p_z = try std.fmt.allocPrintSentinel(allocator, "{s}", .{path}, 0);
     defer allocator.free(p_z);
     const fd = c.open(p_z.ptr, c.O_RDONLY, @as(c_uint, 0o644));
-    if (fd < 0) return error.NotFound;
+    if (fd < 0) return if (std.c._errno().* == c.ENOENT) error.NotFound else error.ReadFailed;
     defer _ = c.close(fd);
     var chunk: [8192]u8 = undefined;
     while (true) {
@@ -221,9 +226,20 @@ pub fn freeRecord(allocator: std.mem.Allocator, rec: *Record) void {
     rec.* = .{};
 }
 
-fn copyRecord(allocator: std.mem.Allocator, source: Record) !Record {
+pub fn copyRecord(allocator: std.mem.Allocator, source: Record) !Record {
     const strings = .{ "job_id", "project", "target_url", "scenario", "protocol", "validity_reason" };
     var rec = source;
+    if (rec.report) |*report| {
+        report.per_node = null;
+        report.worker_cpu_ids = null;
+        report.validity_reason = "restored";
+        report.client_saturation = if (std.mem.eql(u8, report.client_saturation, "critical"))
+            "critical"
+        else if (std.mem.eql(u8, report.client_saturation, "warning"))
+            "warning"
+        else
+            "none";
+    }
     inline for (strings) |field| @field(rec, field) = "";
     const details = .{ "endpoint_json", "run_config_json", "soak_json" };
     inline for (details) |field| @field(rec, field) = null;
@@ -283,6 +299,32 @@ pub fn loadTail(allocator: std.mem.Allocator, path: []const u8, max: usize) ![]R
         out.appendAssumeCapacity(ring[src]);
     }
     return out.toOwnedSlice(allocator);
+}
+
+pub fn loadBaselines(allocator: std.mem.Allocator, path: []const u8) ![]Record {
+    var text: std.ArrayListUnmanaged(u8) = .empty;
+    defer text.deinit(allocator);
+    readFile(allocator, path, &text) catch |err| switch (err) {
+        error.NotFound => return allocator.alloc(Record, 0),
+        else => return err,
+    };
+    const parsed = try std.json.parseFromSlice([]const Record, allocator, text.items, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    if (parsed.value.len > max_baselines) return error.BaselineLimit;
+    var records: std.ArrayListUnmanaged(Record) = .empty;
+    errdefer {
+        for (records.items) |*record| freeRecord(allocator, record);
+        records.deinit(allocator);
+    }
+    try records.ensureTotalCapacity(allocator, parsed.value.len);
+    for (parsed.value) |record| records.appendAssumeCapacity(try copyRecord(allocator, record));
+    return records.toOwnedSlice(allocator);
+}
+
+pub fn writeBaselines(allocator: std.mem.Allocator, path: []const u8, records: []const Record) !void {
+    const json = try std.json.Stringify.valueAlloc(allocator, records, .{});
+    defer allocator.free(json);
+    if (!replaceFile(allocator, path, json, writeAll)) return error.BaselineWriteFailed;
 }
 
 /// 从 job_id（"job-1001"）取序号，供重启后 next_id 续接，避免 id 撞车。
@@ -450,7 +492,7 @@ test "job_store: a partial rotation write leaves the original history readable" 
     const path = tmpStorePath(&pb, "partial-rotate");
     defer unlinkPath(path);
     append(path, .{ .job_id = "job-4010" });
-    replaceFile(allocator, path, "{\"job_id\":\"job-4011\"}\n", Fault.writePartial);
+    _ = replaceFile(allocator, path, "{\"job_id\":\"job-4011\"}\n", Fault.writePartial);
     const records = try loadTail(allocator, path, MAX_RESTORE);
     defer freeRecords(allocator, records);
     try std.testing.expectEqual(@as(usize, 1), records.len);

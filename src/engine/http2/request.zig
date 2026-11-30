@@ -55,7 +55,7 @@ pub fn fillStreams(self: *Http2Conn, m: *metrics.WorkerMetrics) void {
             self.next_stream_id += 2; // 客户端只分配奇数流
 
             self.active_stream_count += 1;
-            if (slot.measured) m.requests_sent += 1;
+            if (slot.measured) m.recordRequestSent(dispatch_ns, sched_ns);
             slot.win = self.srv_initial_window_size;
             slot.data_sent = 0;
 

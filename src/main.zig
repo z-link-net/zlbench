@@ -91,7 +91,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     defer allocator.free(args);
 
     var config = cli.Config.parseArgs(allocator, args) catch |err| {
-        if (err == error.MissingUrl or err == error.InvalidArgument or err == error.InvalidProtocol) {
+        if (err == error.MissingUrl or err == error.InvalidArgument or err == error.InvalidProtocol or err == error.InvalidGlobalRate) {
             std.process.exit(1);
         }
         return err;
@@ -375,6 +375,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 std.debug.print("warning: TLS certificate verification is DISABLED (SSL_VERIFY_NONE). " ++ "pass --verify-tls to enforce chain + hostname checks.\n", .{});
             }
             var effective_config = config;
+            effective_config.collect_worker_affinity = config.json_output;
             effective_config.threads = @min(config.threads, config.connections);
             if (effective_config.threads == 0) effective_config.threads = 1;
 
@@ -419,7 +420,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             var telemetry = if (config.live_stderr and !config.distributed) timeseries.Sink.stderrTelemetry() else null;
 
             // P2-3: 客户端饱和监控——先撞墙的常常是发压机本身
-            var sat_monitor = saturation.Monitor.init();
+            var sat_monitor = saturation.Monitor.init(effective_config.proto != .h3);
             var recorder = runner.SampleRecorder{
                 .allocator = allocator,
                 .sink = if (ts_sink != null) &ts_sink.? else null,
@@ -438,6 +439,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     // 已经打印了带修复建议的 Error 行，再甩一段 Zig 栈回溯只会让人以为
                     // 工具自己崩了，把真正的原因淹没在噪声里。其余错误仍照常上抛。
                     error.RemoteBuildMismatch => std.process.exit(1),
+                    error.GlobalRateBelowEndpointCount => {
+                        std.debug.print("Error: --global-rate must be at least the number of selected endpoints\n", .{});
+                        std.process.exit(1);
+                    },
                     else => return err,
                 }
             else
@@ -445,30 +450,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
             // 分布式采集路径（collect_per_node=true）把每 endpoint 明细挂在 agg.per_node 上，
             // host/bind_ip 借用 zl_cfg、error_msg 是独立 dupe；打印完成后必须显式释放堆。
-            // 单机路径 per_node==null，freePerNode 为空操作。
-            defer agg.freePerNode(allocator);
+            defer agg.freeReportDetails(allocator);
 
             // 把客户端侧结论并入聚合结果：critical 直接推翻样例有效性，
             // 因为这些数字测的是发压机的天花板，不是被测系统的能力。
-            if (!config.distributed) {
-                agg.client_samples = sat_monitor.samples;
-                agg.client_saturation = saturation.levelName(sat_monitor.level());
-                agg.client_cpu_pct_peak = sat_monitor.cpu_pct_peak;
-                agg.client_softnet_drops = if (sat_monitor.last_drops > (sat_monitor.first_drops orelse 0))
-                    sat_monitor.last_drops - (sat_monitor.first_drops orelse 0)
-                else
-                    0;
-                agg.client_retrans_segs = if (sat_monitor.last_retrans > (sat_monitor.first_retrans orelse 0))
-                    sat_monitor.last_retrans - (sat_monitor.first_retrans orelse 0)
-                else
-                    0;
-                agg.client_rss_kb_peak = sat_monitor.rss_kb_peak;
-                agg.client_fds_peak = sat_monitor.fds_peak;
-                if (sat_monitor.level() == .critical and agg.valid) {
-                    agg.valid = false;
-                    agg.validity_reason = saturation.reasonToken(.critical, sat_monitor.why());
-                }
-            }
+            if (!config.distributed) sat_monitor.applyTo(&agg);
 
             if (ts_sink) |*s| {
                 if (!config.json_output) {

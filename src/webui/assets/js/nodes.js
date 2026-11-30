@@ -94,15 +94,23 @@ export function updateEndpointPreview() {
   document.getElementById('preflight-result').textContent = '';
   preview.textContent = '';
   if (!selected.length || !Number.isSafeInteger(connections)) return;
-  if (connections < selected.length) {
+  const totalRate = document.getElementById('global-rate').valueAsNumber;
+  const endpointRate = document.getElementById('rate').valueAsNumber;
+  if (connections < selected.length || (Number.isFinite(totalRate) &&
+      (!Number.isSafeInteger(totalRate) || totalRate < selected.length || Number.isFinite(endpointRate)))) {
     preview.textContent = t('invalid_form');
     return;
   }
   const base = Math.floor(connections / selected.length);
   const remainder = connections % selected.length;
   preview.textContent = selected.map((node, index) =>
-    `${node.ssh_host}${node.local || !node.bind_ip ? '' : ' · ' + node.bind_ip}: ${base + (index < remainder ? 1 : 0)}`
-  ).join('  /  ');
+    {
+      const rate = Number.isFinite(totalRate)
+        ? Math.floor(totalRate / selected.length) + Number(index < totalRate % selected.length)
+        : endpointRate;
+      const suffix = Number.isFinite(rate) && rate > 0 ? ` · ${rate} QPS` : '';
+      return `${node.ssh_host}${node.local || !node.bind_ip ? '' : ' · ' + node.bind_ip}: ${base + (index < remainder ? 1 : 0)}${suffix}`;
+    }).join('  /  ');
 }
 
 export function updateHostSelections() {
@@ -150,7 +158,9 @@ export function getSelectedNodes() {
 
 export function initNodes() {
   document.getElementById('target-url').addEventListener('input', updateEndpointPreview);
-  document.getElementById('concurrency').addEventListener('input', updateEndpointPreview);
+  for (const id of ['concurrency', 'rate', 'global-rate']) {
+    document.getElementById(id).addEventListener('input', updateEndpointPreview);
+  }
   document.getElementById('distributed').addEventListener('change', onDistributedToggle);
   document.getElementById('btn-select-all').addEventListener('click', () => selectAllNodes(true));
   document.getElementById('btn-deselect-all').addEventListener('click', () => selectAllNodes(false));

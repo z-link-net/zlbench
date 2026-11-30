@@ -113,10 +113,13 @@ def main():
             check(agg.get("requests_success", 0) >= 1, "at least one 2xx success")
             check(agg.get("qps", 0) > 0, "qps > 0")
             sent = agg["requests_sent"]
-            conserved = agg["requests_completed"] + agg["requests_failed"] + \
-                agg["requests_aborted_at_stop"] + agg["requests_inflight"]
+            conserved = sum(agg[field] for field in (
+                "requests_completed", "requests_failed", "requests_drained_completed",
+                "requests_drained_failed", "requests_aborted_at_stop",
+            ))
             check(sent == conserved,
-                  f"count conservation sent({sent})==completed+failed+aborted+inflight({conserved})")
+                  f"count conservation sent({sent})==window+drain+aborted({conserved})")
+            check(agg["requests_inflight"] == 0, "no in-flight requests after drain")
             check(agg["status_2xx"] == agg["requests_success"], "status_2xx == requests_success")
 
         # ---- Case 2: HTTP 500 -> gating fail-closed exit 2 ----

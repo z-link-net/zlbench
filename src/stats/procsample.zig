@@ -1,4 +1,5 @@
 const std = @import("std");
+const affinity = @import("affinity.zig");
 
 const c = @cImport({
     @cInclude("dirent.h");
@@ -150,11 +151,15 @@ fn clockTicks() f64 {
 /// 采样器：CPU% 是差分量，必须记住上一次的 CPU tick 累计值。
 pub const Sampler = struct {
     prev_ticks: u64 = 0,
-    /// 在线逻辑核数（cpu_pct 换算成"占满几核"时除以它）
+    /// 进程 affinity 允许使用的逻辑核数。
     cores: f64 = 1,
 
     pub fn init() Sampler {
         var self = Sampler{};
+        if (affinity.availableCount()) |n| {
+            self.cores = @floatFromInt(n);
+            return self;
+        }
         const n = c.sysconf(c._SC_NPROCESSORS_ONLN);
         if (n > 0) self.cores = @floatFromInt(n);
         return self;

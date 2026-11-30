@@ -213,7 +213,7 @@ pub fn runSoak(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli_cfg
     }
     defer if (ts_sink) |*s| s.close();
 
-    var sat_monitor = saturation.Monitor.init();
+    var sat_monitor = saturation.Monitor.init(base_cli_cfg.proto != .h3);
     var sampler = Sampler{
         .allocator = allocator,
         .min_qps = zl_cfg.sla.min_qps,
@@ -292,6 +292,9 @@ pub fn runSoak(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli_cfg
     if (max_rss_growth_pct > 0.0 and rss_growth_pct > max_rss_growth_pct) all_passed = false;
 
     // P2-3: 发压机自身饱和时，长稳的 QPS/p99 曲线反映的是客户端天花板
+    if (!base_cli_cfg.distributed) {
+        sat_monitor.observeWorkerWindow(agg.generator.worker_cpu_max_pct, agg.generator.busiest_worker_window_s);
+    }
     const sat_level = sat_monitor.level();
     var client_buf: [192]u8 = undefined;
     const client_txt = if (sat_monitor.samples == 0) "n/a" else sat_monitor.summary(&client_buf);

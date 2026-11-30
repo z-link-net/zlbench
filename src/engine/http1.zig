@@ -298,7 +298,11 @@ pub const Http1Conn = struct {
             switch (self.state) {
                 .sending_request => {
                     while (self.in_flight < self.pipeline) {
-                        if (m.measurement_end_ns != 0 and time.nanoTimestamp() >= m.measurement_end_ns) return;
+                        if (m.measurement_end_ns != 0 and time.nanoTimestamp() >= m.measurement_end_ns) {
+                            if (self.in_flight == 0) return;
+                            self.state = .reading_response;
+                            continue :drive;
+                        }
                         if (!session.beginPendingRequest(self, m)) {
                             if (!self.awaiting_rate) {
                                 self.awaiting_rate = true;
@@ -526,6 +530,24 @@ pub const Http1Conn = struct {
         self.last_activity_ns = 0;
     }
 };
+
+test "http1: cutoff drains all buffered pipeline responses without new requests" {
+    var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 80, null, false, null, "/", "127.0.0.1", 3);
+    defer conn.deinit();
+    const response_bytes = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok" ** 3;
+    @memcpy(conn.recv_buf[0..response_bytes.len], response_bytes);
+    conn.recv_len = response_bytes.len;
+    conn.state = .sending_request;
+    conn.in_flight = 3;
+    conn.sample_count = 3;
+    for (conn.request_samples) |*sample| sample.* = .{ .start_ns = 1, .measured = true };
+    var m = metrics.WorkerMetrics{ .measurement_active = true, .measurement_end_ns = 1, .requests_sent = 3 };
+    try conn.driveLoop(-1, &m);
+    try std.testing.expectEqual(@as(u64, 3), m.requests_sent);
+    try std.testing.expectEqual(@as(u64, 3), m.requests_drained_completed);
+    try std.testing.expectEqual(@as(usize, 0), conn.in_flight);
+    try std.testing.expectEqual(@as(usize, 0), conn.recv_len);
+}
 
 test "http1: H1 startConnect applies backoff gate on closed state" {
     var conn = try Http1Conn.initDefault(std.testing.allocator, 0, "127.0.0.1", 9, null, false, null, "/", "127.0.0.1", 1);

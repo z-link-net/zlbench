@@ -55,6 +55,8 @@
       <div class="form-group">
         <label data-i18n="label_target_url">Target Service URL</label>
         <input type="text" class="form-control" id="target-url" placeholder="http://127.0.0.1:8080/">
+        <label for="sut-id" data-i18n="label_sut_id">Target build ID (optional)</label>
+        <input type="text" class="form-control" id="sut-id" maxlength="128" placeholder="sha256:…">
       </div>
 
       <div class="form-row">
@@ -81,6 +83,18 @@
             id="max-error-rate" class="form-control" min="0" max="100" value="0.5"></div>
         <div class="form-group"><label data-i18n="label_min_qps">Minimum QPS</label><input type="number" id="min-qps"
             class="form-control" min="0" value="100"></div>
+      </div>
+      <div class="form-row">
+        <div class="form-group"><label for="warmup" data-i18n="label_warmup">Warmup (s)</label><input type="number" id="warmup" class="form-control" min="0" step="any" value=""></div>
+        <div class="form-group"><label for="streams" data-i18n="label_streams">Streams per connection</label><input type="number" id="streams" class="form-control" min="1" step="1" value="1"></div>
+      </div>
+      <div class="form-row">
+        <div class="form-group"><label for="threads" data-i18n="history_threads">Threads</label><input type="number" id="threads" class="form-control" min="1" step="1" value=""></div>
+        <div class="form-group"><label for="cpu-offset" data-i18n="label_cpu_offset">CPU offset</label><input type="number" id="cpu-offset" class="form-control" min="0" step="1" value="0"></div>
+      </div>
+      <div class="form-row">
+        <div class="form-group"><label for="rate" data-i18n="label_rate">QPS per endpoint</label><input type="number" id="rate" class="form-control" min="0" step="1" value=""></div>
+        <div class="form-group"><label for="global-rate" data-i18n="label_global_rate">Total QPS</label><input type="number" id="global-rate" class="form-control" min="1" step="1" value=""></div>
       </div>
       <div class="form-row">
         <div class="form-group">
@@ -160,7 +174,7 @@
       <div class="sample-verdict" id="sample-verdict" role="status" aria-live="polite" data-i18n="sample_pending">Sample
         validity: waiting for completed run</div>
 
-      <pre id="endpoint-results" aria-live="polite" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+      <pre id="endpoint-results" role="status" aria-live="polite" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
       <div id="endpoint-table" style="overflow-x:auto"></div>
       <div class="chart-container">
         <canvas id="perfCanvas"></canvas>
@@ -262,9 +276,24 @@
           <select id="history-baseline" class="form-control"></select></label>
         <label><span data-i18n="history_candidate">Comparison</span>
           <select id="history-candidate" class="form-control"></select></label>
+        <label><span data-i18n="compare_mode">Comparison mode</span>
+          <select id="history-compare-mode" class="form-control">
+            <option value="repeat" data-i18n="compare_repeat">Same build</option>
+            <option value="generator" data-i18n="compare_generator">Generator versions</option>
+            <option value="sut" data-i18n="compare_sut">Target versions</option>
+          </select></label>
+        <button type="button" class="btn" id="history-pair-add" data-i18n="compare_add_pair">Add pair</button>
+        <button type="button" class="btn" id="history-pair-clear" data-i18n="compare_clear_pairs">Clear pairs</button>
+        <label><input type="checkbox" id="history-pinned"> <span data-i18n="history_pinned_only">Pinned only</span></label>
       </div>
     <p id="history-feedback" role="status"></p>
     <section id="history-comparison" aria-live="polite" hidden></section>
+    <section id="history-pairs" aria-live="polite" hidden></section>
+    <div class="row-actions">
+      <button type="button" class="btn" id="history-prev" data-i18n="history_prev">Previous</button>
+      <span id="history-page" role="status"></span>
+      <button type="button" class="btn" id="history-next" data-i18n="history_next">Next</button>
+    </div>
     <section id="history-soak" hidden>
       <h3 data-i18n="soak_report">Stability report</h3>
       <p id="history-soak-feedback" role="status"></p>
@@ -272,6 +301,7 @@
     </section>
     <section id="history-endpoints" hidden>
       <p id="history-endpoint-status" role="status"></p>
+      <p id="history-job-evidence"></p>
       <div id="history-endpoint-table"></div>
     </section>
     <dialog id="history-rerun" aria-labelledby="history-rerun-title">

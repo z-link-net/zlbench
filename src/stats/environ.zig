@@ -66,9 +66,26 @@ pub const Str = struct {
 
 const c = @cImport({
     @cInclude("fcntl.h");
+    @cInclude("errno.h");
     @cInclude("unistd.h");
     @cInclude("stdlib.h");
 });
+
+pub fn executableSha256() ?[64]u8 {
+    const fd = c.open("/proc/self/exe", c.O_RDONLY | c.O_CLOEXEC);
+    if (fd < 0) return null;
+    defer _ = c.close(fd);
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    var buf: [16384]u8 = undefined;
+    while (true) {
+        const n = c.read(fd, &buf, buf.len);
+        if (n < 0 and std.c._errno().* == c.EINTR) continue;
+        if (n < 0) return null;
+        if (n == 0) break;
+        hash.update(buf[0..@intCast(n)]);
+    }
+    return std.fmt.bytesToHex(hash.finalResult(), .lower);
+}
 
 fn readFileInto(path: []const u8, out: []u8) []const u8 {
     var path_buf: [256]u8 = undefined;

@@ -274,7 +274,7 @@ pub fn streamCloseCallback(
     if (user_data) |ud| {
         const self: *Http3Conn = @ptrCast(@alignCast(ud));
         const slot = Http3Conn.callbackSlot(stream_id, stream_user_data) orelse return 0;
-        if (self.metrics) |m| self.completeStream(slot, 0, m);
+        if (self.metrics) |m| self.closeStream(slot, m);
     }
     return 0;
 }

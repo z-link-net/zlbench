@@ -70,6 +70,10 @@ pub fn writeRunMarkdown(writer: anytype, meta: report_mod.ReportMetadata, agg: *
         agg.duration_s,
     });
 
+    if (meta.evidence_json) |evidence| {
+        try writer.print("\n### Benchmark evidence (JSON)\n\n    {s}\n\n", .{evidence});
+    }
+
     if (meta.stability) |stability| {
         try writer.print("\n### Stability report\n\n- Long-run verdict: **{s}**\n- Whole-run SLA: **{s}**\n- Sample coverage: {s}\n", .{
             stability.verdict,                                               if (stability.overall_sla_pass) "PASS" else "FAIL",

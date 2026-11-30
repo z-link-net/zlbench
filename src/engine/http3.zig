@@ -119,6 +119,8 @@ pub const Http3Conn = struct {
     ready_slots: std.DynamicBitSetUnmanaged,
     ready_count: usize,
     awaiting_rate: bool = false,
+    // The worker owns the connection. Mutating ngtcp2 invalidates its deadline.
+    expiry_ns: ?u64 = null,
     // 复用的 msghdr/iovec 表：mmsghdr 的 hdr 字段（name/namelen/flags）只需
     // 初始化一次，避免每轮 fillStreams/driveSend/driveRead 都清零 16x64B
     // （perf 实测 compiler_rt.memset 占压测进程 4.3% CPU）。
@@ -145,6 +147,7 @@ pub const Http3Conn = struct {
     hs_done: bool = false,
     pending_packets: ?*[16]PendingPacket = null,
     pending_count: usize = 0,
+    pending_send_retry: bool = false,
     control_streams_opened: bool = false,
     control_stream_ids: [3]i64 = .{ -1, -1, -1 },
     control_stream_offsets: [3]usize = .{ 0, 0, 0 },
@@ -288,16 +291,12 @@ pub const Http3Conn = struct {
         self.metrics = m;
         // 重连退避门
         if (conn_fsm.gateReconnect(self, time.nanoTimestamp())) return;
-        if (self.awaiting_rate) {
-            self.awaiting_rate = false;
-            m.awaiting_rate_count -= 1;
-        }
         self.cleanup(epoll_fd);
 
         const sock = c.socket(self.target_addr.ss_family, c.SOCK_DGRAM | c.SOCK_NONBLOCK, 0);
         if (sock < 0) {
             m.recordConnectErrorAt(time.nanoTimestamp());
-            self.scheduleReconnect(epoll_fd);
+            self.scheduleReconnect(epoll_fd, .connection_closed);
             return;
         }
         self.fd = sock;
@@ -324,7 +323,7 @@ pub const Http3Conn = struct {
         // UDP connect 绑定对端，提升收发包内核性能并统一通过 write/read 或 send/recv
         if (c.connect(self.fd, @ptrCast(&self.target_addr), self.target_addr_len) < 0) {
             m.recordConnectErrorAt(time.nanoTimestamp());
-            self.scheduleReconnect(epoll_fd);
+            self.scheduleReconnect(epoll_fd, .connection_closed);
             return;
         }
 
@@ -341,7 +340,7 @@ pub const Http3Conn = struct {
         };
         if (c.epoll_ctl(epoll_fd, c.EPOLL_CTL_ADD, self.fd, &ev) < 0) {
             m.recordConnectErrorAt(time.nanoTimestamp());
-            self.scheduleReconnect(epoll_fd);
+            self.scheduleReconnect(epoll_fd, .connection_closed);
             return;
         }
 
@@ -381,31 +380,50 @@ pub const Http3Conn = struct {
             self.send_msgs[i].len = 0;
         }
         const result = send(self.fd, &self.send_msgs, @intCast(self.pending_count));
-        if (linux.errno(result) != .SUCCESS) {
-            if (linux.errno(result) != .AGAIN and linux.errno(result) != .INTR) m.recordReadWriteErrorAt(time.nanoTimestamp());
+        const err = linux.errno(result);
+        const now = time.nanoTimestamp();
+        const counted = m.isMeasurementOpenAt(now);
+        if (counted) {
+            const batches = &m.generator.h3_udp_batches;
+            batches.send_calls += 1;
+            batches.send_attempted_datagrams += self.pending_count;
+            batches.send_batch_sizes[self.pending_count - 1] += 1;
+            batches.send_retry_calls += @intFromBool(self.pending_send_retry);
+            switch (err) {
+                .AGAIN => batches.send_eagain_calls += 1,
+                .INTR => batches.send_eintr_calls += 1,
+                .SUCCESS => batches.send_partial_calls += @intFromBool(result < self.pending_count),
+                else => batches.send_error_calls += 1,
+            }
+        }
+        if (err != .SUCCESS) {
+            self.pending_send_retry = true;
+            if (err != .AGAIN and err != .INTR) m.recordReadWriteErrorAt(now);
             return;
         }
         const sent: usize = @min(result, self.pending_count);
-        const now = time.nanoTimestamp();
-        const counted = m.isMeasurementOpenAt(now);
+        if (counted) m.generator.h3_udp_datagrams_sent += sent;
         for (0..sent) |i| {
             if (packets[i].first_slot) |slot| {
                 if (slot.active and slot.stream_id == packets[i].stream_id) {
                     slot.start_ns = now;
                     slot.measured = counted;
-                    if (counted) m.requests_sent += 1;
+                    slot.first_packet_sent = true;
+                    if (counted) m.recordRequestSent(now, slot.sched_ns);
                 }
             }
             if (counted) m.bytes_sent += self.send_msgs[i].len;
         }
         std.mem.copyForwards(PendingPacket, packets[0 .. self.pending_count - sent], packets[sent..self.pending_count]);
         self.pending_count -= sent;
+        self.pending_send_retry = self.pending_count != 0;
     }
 
     /// 发射 HTTP/3 请求流，填充在途并发槽位。
     ///
-    /// ngtcp2 writev_stream 的三态语义必须严格区分：
-    ///   nwrite < 0  -> 错误；
+    /// ngtcp2 writev_stream 返回值按以下规则处理：
+    ///   STREAM_DATA_BLOCKED -> 等待该流的流控信用，其他流可继续发送；
+    ///   其他 nwrite < 0 -> 错误；
     ///   nwrite == 0 -> 连接级出不了包（cwnd 满 / 拥塞），此时只能原地等下一轮；
     ///   nwrite > 0  -> 有包要发。pdatalen 可能为 0（ACK-only / PTO probe /
     ///                  PATH_CHALLENGE 等非流数据包），这类包必须照发，否则
@@ -426,6 +444,7 @@ pub const Http3Conn = struct {
         };
         self.flushPendingPackets(m);
         if (self.pending_count != 0) return;
+        self.expiry_ns = null;
         openControlStreams(self, m);
         if (!self.control_streams_opened or self.pending_count != 0) return;
 
@@ -434,18 +453,26 @@ pub const Http3Conn = struct {
         const BATCH_SIZE = 16;
         const pkt_bufs = self.pending_packets.?;
         var batch_count: usize = 0;
+        var allow_new_streams = true;
 
         var ready = self.ready_slots.iterator(.{});
         stream_loop: while (ready.next()) |index| {
             const slot = &self.stream_slots[index];
             if (!slot.active) {
-                if (m.measurement_end_ns != 0 and time.nanoTimestamp() >= m.measurement_end_ns) break;
-                if (!m.tryAcquireRequest()) {
+                if (!allow_new_streams) continue;
+                const at_cutoff = m.measurement_end_ns != 0 and time.nanoTimestamp() >= m.measurement_end_ns;
+                if (at_cutoff) {
+                    allow_new_streams = false;
+                } else if (!m.tryAcquireRequest()) {
                     if (!self.awaiting_rate) {
                         self.awaiting_rate = true;
                         m.awaiting_rate_count += 1;
                     }
-                    break;
+                    allow_new_streams = false;
+                }
+                if (!allow_new_streams) {
+                    if (!self.hasIncompleteRequests()) break;
+                    continue;
                 }
                 if (self.awaiting_rate) {
                     self.awaiting_rate = false;
@@ -494,6 +521,7 @@ pub const Http3Conn = struct {
                     now,
                 );
 
+                if (nwrite == c.NGTCP2_ERR_STREAM_DATA_BLOCKED) break;
                 if (nwrite < 0) {
                     // 协议/内部错误：交给 maintain() 的超时检测重建连接
                     m.recordReadWriteErrorAt(time.nanoTimestamp());
@@ -537,13 +565,21 @@ pub const Http3Conn = struct {
         return if (slot.active and slot.stream_id == stream_id) slot else null;
     }
 
-    pub fn getExpiry(self: *const Http3Conn) ?u64 {
+    pub fn getExpiry(self: *Http3Conn) ?u64 {
         const conn = self.conn orelse return null;
-        return c.ngtcp2_conn_get_expiry(conn);
+        if (self.expiry_ns) |expiry| return expiry;
+        const expiry = c.ngtcp2_conn_get_expiry(conn);
+        self.expiry_ns = expiry;
+        return expiry;
     }
 
     pub fn needsFill(self: *const Http3Conn) bool {
         return self.ready_count != 0;
+    }
+
+    pub fn hasIncompleteRequests(self: *const Http3Conn) bool {
+        // Each free slot is ready. The remaining ready slots hold a request with bytes still to offer.
+        return self.ready_count > self.stream_slots.len - self.active_stream_count;
     }
 
     pub fn driveSend(self: *Http3Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) anyerror!void {
@@ -554,7 +590,8 @@ pub const Http3Conn = struct {
         if (self.pending_count != 0) return;
 
         // 处理 ngtcp2 定时器到期（PTO/loss detection 等）
-        const expiry = c.ngtcp2_conn_get_expiry(self.conn.?);
+        const expiry = self.getExpiry() orelse return;
+        self.expiry_ns = null;
         var now = time.nanoTimestamp();
         if (expiry <= now) {
             _ = c.ngtcp2_conn_handle_expiry(self.conn.?, now);
@@ -610,6 +647,21 @@ pub const Http3Conn = struct {
         while (true) {
             const nrecvd = linux.recvmmsg(self.fd, &self.recv_msgs, BATCH_SIZE, linux.MSG.DONTWAIT, null);
             const err = linux.errno(nrecvd);
+            // Use the same receive-burst timestamp as the existing byte accounting.
+            if (!have_now) now = time.nanoTimestamp();
+            const counted = m.isMeasurementOpenAt(now);
+            if (counted) {
+                const batches = &m.generator.h3_udp_batches;
+                batches.recv_calls += 1;
+                switch (err) {
+                    .SUCCESS => {
+                        batches.recv_datagrams += nrecvd;
+                        if (nrecvd != 0) batches.recv_batch_sizes[nrecvd - 1] += 1;
+                    },
+                    .AGAIN => batches.recv_eagain_calls += 1,
+                    else => batches.recv_error_calls += 1,
+                }
+            }
             if (err != .SUCCESS) {
                 if (err == .AGAIN) break;
                 m.recordReadWriteErrorAt(time.nanoTimestamp());
@@ -619,10 +671,9 @@ pub const Http3Conn = struct {
             }
 
             if (!have_now) {
-                now = time.nanoTimestamp();
                 have_now = true;
+                self.expiry_ns = null;
             }
-            const counted = m.isMeasurementOpenAt(now);
             for (0..nrecvd) |i| {
                 const r = self.recv_msgs[i].len;
                 if (r > 0) {
@@ -637,7 +688,9 @@ pub const Http3Conn = struct {
                     );
                     if (rv < 0) {
                         if (rv == c.NGTCP2_ERR_DRAINING or rv == c.NGTCP2_ERR_CLOSING) {
-                            self.state = .closed;
+                            // Retire requests at the observed connection close instead of
+                            // leaving them in flight until the worker's hard stop.
+                            self.cleanup(epoll_fd);
                             return;
                         }
                         std.debug.print("DEBUG H3 READ_PKT FAILED: rv={d} ({s}) len={d}\n", .{ rv, std.mem.span(c.ngtcp2_strerror(rv)), r });
@@ -647,7 +700,7 @@ pub const Http3Conn = struct {
                         } else {
                             m.recordReadWriteErrorAt(time.nanoTimestamp());
                         }
-                        self.cleanup(epoll_fd);
+                        self.cleanupWithReason(epoll_fd, .quic_protocol);
                         try self.startConnect(epoll_fd, m);
                         return;
                     }
@@ -675,16 +728,8 @@ pub const Http3Conn = struct {
         }
     }
 
-    /// 空闲时由 Worker 调用，retry 因限速挂起的流填充
-    pub fn tick(self: *Http3Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) void {
-        if (self.awaiting_rate and self.state == .active and self.conn != null) {
-            self.fillStreams(m);
-            self.driveSend(epoll_fd, m) catch { swallowed.note(.http_drive); };
-        }
-    }
-
-    fn scheduleReconnect(self: *Http3Conn, epoll_fd: c_int) void {
-        self.cleanup(epoll_fd);
+    fn scheduleReconnect(self: *Http3Conn, epoll_fd: c_int, reason: metrics.H3FailureReason) void {
+        self.cleanupWithReason(epoll_fd, reason);
         conn_fsm.armBackoff(self, time.nanoTimestamp());
     }
 
@@ -704,7 +749,7 @@ pub const Http3Conn = struct {
                     timeout_ns;
                 if (expecting and conn_fsm.isIdleTimeout(self, now, effective_timeout)) {
                     m.recordTimeoutErrorAt(time.nanoTimestamp());
-                    self.scheduleReconnect(epoll_fd);
+                    self.scheduleReconnect(epoll_fd, .timeout);
                 }
             },
             else => {},
@@ -737,8 +782,16 @@ pub const Http3Conn = struct {
     }
 
     pub fn completeStream(self: *Http3Conn, slot: *StreamSlot, status: u16, m: *metrics.WorkerMetrics) void {
+        self.completeStreamWithReason(slot, status, m, .response_protocol);
+    }
+
+    pub fn closeStream(self: *Http3Conn, slot: *StreamSlot, m: *metrics.WorkerMetrics) void {
+        self.completeStreamWithReason(slot, 0, m, .stream_closed);
+    }
+
+    fn completeStreamWithReason(self: *Http3Conn, slot: *StreamSlot, status: u16, m: *metrics.WorkerMetrics, reason: metrics.H3FailureReason) void {
         const now = time.nanoTimestamp();
-        if (completeStreamSlot(slot, status, now, m, self.allocator)) {
+        if (completeStreamSlot(slot, status, now, m, self.allocator, reason)) {
             if (!self.ready_slots.isSet(slot.index)) {
                 self.ready_slots.set(slot.index);
                 self.ready_count += 1;
@@ -748,10 +801,19 @@ pub const Http3Conn = struct {
     }
 
     pub fn cleanup(self: *Http3Conn, epoll_fd: c_int) void {
+        self.cleanupWithReason(epoll_fd, .connection_closed);
+    }
+
+    fn cleanupWithReason(self: *Http3Conn, epoll_fd: c_int, reason: metrics.H3FailureReason) void {
+        self.expiry_ns = null;
         if (self.metrics) |m| {
+            if (self.awaiting_rate) m.awaiting_rate_count -= 1;
             const now = time.nanoTimestamp();
             for (self.stream_slots) |*slot| {
-                if (slot.active and slot.measured) m.recordFailureAt(now - slot.start_ns, now);
+                if (slot.active and slot.measured) {
+                    m.recordH3FailureAt(now -| slot.start_ns, now, reason, slot.recv_offset != 0);
+                    slot.measured = false;
+                }
             }
         }
         if (self.fd >= 0) {
@@ -764,8 +826,10 @@ pub const Http3Conn = struct {
             self.conn = null;
         }
         self.state = .closed;
+        self.awaiting_rate = false;
         self.active_stream_count = 0;
         self.pending_count = 0;
+        self.pending_send_retry = false;
         self.control_streams_opened = false;
         self.control_stream_ids = .{ -1, -1, -1 };
         self.control_stream_offsets = .{ 0, 0, 0 };
@@ -777,6 +841,26 @@ pub const Http3Conn = struct {
         for (self.stream_slots) |*slot| retireStreamSlot(slot, self.allocator);
     }
 };
+
+test "http3: ready slot accounting distinguishes new requests from continuations" {
+    const allocator = std.testing.allocator;
+    var conn = try Http3Conn.initDefault(allocator, 0, "127.0.0.1", 443, null, "/", "localhost", 2);
+    defer conn.deinit();
+    var m = metrics.WorkerMetrics{ .awaiting_rate_count = 1 };
+    conn.metrics = &m;
+    conn.awaiting_rate = true;
+    try std.testing.expect(!conn.hasIncompleteRequests());
+    conn.stream_slots[1].active = true;
+    conn.active_stream_count = 1;
+    try std.testing.expect(conn.hasIncompleteRequests());
+    conn.ready_slots.unset(1);
+    conn.ready_count -= 1;
+    try std.testing.expect(!conn.hasIncompleteRequests());
+    conn.cleanup(-1);
+    try std.testing.expect(!conn.awaiting_rate);
+    try std.testing.expectEqual(@as(u64, 0), m.awaiting_rate_count);
+    try std.testing.expect(!conn.hasIncompleteRequests());
+}
 
 test "http3: completed slots become ready and ignore callbacks from old streams" {
     const allocator = std.testing.allocator;
@@ -823,6 +907,7 @@ test "http3: pending UDP packets survive EAGAIN and partial submission" {
     }.send);
     try std.testing.expectEqual(@as(usize, 2), conn.pending_count);
     try std.testing.expectEqual(@as(u64, 0), m.requests_sent);
+    try std.testing.expectEqual(@as(u64, 0), m.generator.h3_udp_datagrams_sent);
     conn.flushPendingPacketsWith(&m, struct {
         fn send(_: c_int, msgs: *[16]linux.mmsghdr, _: u32) usize {
             msgs[0].len = 1;
@@ -832,6 +917,7 @@ test "http3: pending UDP packets survive EAGAIN and partial submission" {
     try std.testing.expectEqual(@as(usize, 1), conn.pending_count);
     try std.testing.expectEqual(@as(u8, 43), q[0].bytes[0]);
     try std.testing.expectEqual(@as(u64, 1), m.requests_sent);
+    try std.testing.expectEqual(@as(u64, 1), m.generator.h3_udp_datagrams_sent);
     try std.testing.expect(first.measured);
     try std.testing.expect(!second.measured);
     conn.flushPendingPacketsWith(&m, struct {
@@ -842,5 +928,34 @@ test "http3: pending UDP packets survive EAGAIN and partial submission" {
     }.send);
     try std.testing.expectEqual(@as(usize, 0), conn.pending_count);
     try std.testing.expectEqual(@as(u64, 2), m.requests_sent);
+    try std.testing.expectEqual(@as(u64, 2), m.generator.h3_udp_datagrams_sent);
     try std.testing.expect(second.measured);
+    const batches = m.generator.h3_udp_batches;
+    try std.testing.expectEqual(@as(u64, 3), batches.send_calls);
+    try std.testing.expectEqual(@as(u64, 5), batches.send_attempted_datagrams);
+    try std.testing.expectEqual(@as(u64, 1), batches.send_eagain_calls);
+    try std.testing.expectEqual(@as(u64, 1), batches.send_partial_calls);
+    try std.testing.expectEqual(@as(u64, 2), batches.send_retry_calls);
+    try std.testing.expectEqual(@as(u64, 1), batches.send_batch_sizes[0]);
+    try std.testing.expectEqual(@as(u64, 2), batches.send_batch_sizes[1]);
+    try std.testing.expect(!conn.pending_send_retry);
+}
+
+test "http3: drain cleanup counts each measured request once by reason and response phase" {
+    const a = std.testing.allocator;
+    var conn = try Http3Conn.initDefault(a, 0, "127.0.0.1", 443, null, "/", "localhost", 3);
+    defer conn.deinit();
+    var m = metrics.WorkerMetrics{ .measurement_active = true, .measurement_end_ns = 1 };
+    conn.metrics = &m;
+    prepareStreamSlot(&conn.stream_slots[0], 0, 0, 0, true, a);
+    prepareStreamSlot(&conn.stream_slots[1], 4, 0, 0, true, a);
+    prepareStreamSlot(&conn.stream_slots[2], 8, 0, 0, false, a);
+    conn.stream_slots[1].recv_offset = 1;
+    conn.cleanupWithReason(-1, .timeout);
+    conn.cleanup(-1);
+    try std.testing.expectEqual(@as(u64, 2), m.requests_drained_failed);
+    try std.testing.expectEqual(@as(u64, 2), m.generator.h3_drain_failures.timeout);
+    try std.testing.expectEqual(@as(u64, 1), m.generator.h3_drain_failures.awaiting_response);
+    try std.testing.expectEqual(@as(u64, 1), m.generator.h3_drain_failures.response_started);
+    try std.testing.expectEqual(@as(u64, 0), m.generator.h3_drain_failures.connection_closed);
 }

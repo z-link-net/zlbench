@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import socket
@@ -151,7 +152,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Target) as peer:
                 spec = {"project": "replay", "target_url": f"http://127.0.0.1:{peer.server_port}/",
                         "scenario": "soak", "protocol": "h1", "dns_resolver": "posix", "verify_tls": True,
                         "prefer_ipv6": True, "distributed": True, "nodes": [agent_ip], "concurrency": 2,
-                        "duration_s": 1.6, "max_p99_ms": 888.5, "min_qps": 0.0, "max_error_rate": 5.5}
+                        "duration_s": 1.6, "max_p99_ms": 888.5, "min_qps": 0.0, "max_error_rate": 5.5,
+                        "warmup_s": 0, "streams": 3, "rate_limit": 45, "cpu_offset": 1, "thread_count": 1,
+                        "sut_id": "fixture-backend-a"}
                 # H1 cleartext lets the node selection test preserve the TLS flag without generating certificates.
                 code, original = api(control_url, "/api/v1/jobs", spec)
                 assert code == 201, original
@@ -161,6 +164,30 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Target) as peer:
                 expected = {**spec, "nodes": [f"endpoint:{agent_ip}@{agent_ip}", f"endpoint:{agent_ip}@{vip}"]}
                 assert {k: original_config["spec"][k] for k in expected} == expected, original_config
                 assert original_config["agent_port"] == agent_port and original_config["transport"] == "agent"
+                digest = hashlib.sha256(Path(binary).read_bytes()).hexdigest()
+                assert original_config["controller_sha256"] == digest
+                code, legacy_evidence = api(control_url, "/api/v1/jobs/job-1000/evidence")
+                assert code == 200 and legacy_evidence["evidence"]["report"] is None
+                code, saved_evidence = api(control_url, original["poll_url"] + "/evidence")
+                assert code == 200
+                report = saved_evidence["evidence"]["report"]
+                nodes = saved_evidence["nodes"]
+                assert report["target_rate_qps"] == 90 and report["requests_sent"] > 0, saved_evidence
+                assert all(node["target_rate_qps"] == 45 and node["generator"]["binary_sha256"] == digest
+                           and node["worker_cpu_ids"] for node in nodes), nodes
+                formats = ("/summary.md", "/report.html", "/metrics")
+                saved_exports = {suffix: export(original["poll_url"] + suffix) for suffix in formats}
+                assert all(digest in saved_exports[suffix] for suffix in formats[:2]), saved_exports.keys()
+                pin_path = original["poll_url"] + "/pin"
+                assert api(control_url, pin_path, {}, auth=False)[0] == 401
+                assert api(control_url, "/api/v1/jobs/pin", {})[0] == 404
+                assert api(control_url, "/api/v1/jobs/job-1000/pin", {})[0] == 409
+                assert api(control_url, pin_path, {}) == (200, {"pinned": True})
+                assert api(control_url, pin_path, {}) == (200, {"pinned": True})
+                assert list_jobs()[original["job_id"]]["baseline_pinned"] is True
+                for invalid in ({"streams": 0}, {"warmup_s": -1}, {"cpu_offset": 1.5},
+                                {"scenario": "blast", "global_rate_limit": 90}):
+                    assert api(control_url, "/api/v1/jobs", {**spec, **invalid})[0] == 400
                 assert set(hits) == {agent_ip, vip}, hits
                 if "--soak-report" in argv:
                     code, distributed = api(control_url, original["poll_url"] + "/soak")
@@ -185,6 +212,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Target) as peer:
 
             with service(ui_args, control_url, "/api/status", "ui-restarted.log"):
                 assert list_jobs()[original["job_id"]]["run_config"] == original_config
+                assert api(control_url, original["poll_url"] + "/evidence") == (200, saved_evidence)
+                assert all(export(original["poll_url"] + suffix) == saved_exports[suffix] for suffix in formats)
                 if "--soak-report" in argv:
                     assert api(control_url, original["poll_url"] + "/soak") == (200, distributed)
                 path = original["poll_url"] + "/rerun"
@@ -197,13 +226,23 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Target) as peer:
                 assert set(hits) == {agent_ip, vip}, hits
                 (out / "rerun.json").write_text(json.dumps({"before": before, "after": after, "config": original_config,
                                                          "source_requests": dict(hits)}, indent=2) + "\n")
+                code, paced = api(control_url, "/api/v1/jobs", {
+                    **spec, "scenario": "blast", "duration_s": 2, "rate_limit": None, "global_rate_limit": 91,
+                })
+                assert code == 201, paced
+                assert wait(lambda: finish(paced["poll_url"]))["sample_valid"]
+                code, paced_evidence = api(control_url, paced["poll_url"] + "/evidence")
+                assert code == 200
+                assert [node["target_rate_qps"] for node in paced_evidence["nodes"]] == [46, 45], paced_evidence
+                (out / "paced-evidence.json").write_text(json.dumps(paced_evidence, indent=2) + "\n")
+
 
             cfg.write_text(ensure_mode + f'[[cluster.generators]]\nip = "{agent_ip}"\n' + preset)
             with service(ui_args, control_url, "/api/status", "ui-drift.log"):
                 total = hits.total()
                 code, changed = api(control_url, original["poll_url"] + "/rerun", {})
                 assert code == 409 and "endpoints have changed" in changed["message"], changed
-                assert hits.total() == total and len(list_jobs()) == 3
+                assert hits.total() == total and len(list_jobs()) == 4
                 (out / "topology-drift.json").write_text(json.dumps(changed, indent=2) + "\n")
                 if "--steady-smoke" in argv:
                     code, sustained = api(control_url, "/api/v1/jobs", {
@@ -252,6 +291,25 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Target) as peer:
                         body = export(sustained["poll_url"] + extension)
                         assert "first breach: interval_qps" in body and "Long-run verdict" in body
                     (out / "soak-incomplete.json").write_text(json.dumps(result, indent=2) + "\n")
+        # Remove the normal history from the service's view while preserving the fixture.
+        store.replace(out / "jobs-before-archive-only.jsonl")
+        with service(ui_args, control_url, "/api/status", "ui-archive-only.log"):
+            rows = list_jobs()
+            archived = rows[original["job_id"]]
+            assert len(rows) == 1 and archived["archived_only"] and archived["baseline_pinned"], rows
+            assert api(control_url, original["poll_url"] + "/evidence") == (200, saved_evidence)
+            assert all(export(original["poll_url"] + suffix) == saved_exports[suffix] for suffix in formats)
+            code, new_job = api(control_url, "/api/v1/jobs", {
+                **spec, "scenario": "blast", "distributed": False, "nodes": [], "duration_s": .5,
+            })
+            assert code == 201 and new_job["job_id"] != original["job_id"], new_job
+            wait(lambda: finish(new_job["poll_url"]))
+            assert api(control_url, original["poll_url"] + "/unpin", {}) == (200, {"pinned": False})
+            assert api(control_url, original["poll_url"] + "/evidence")[0] == 404
+            assert original["job_id"] not in list_jobs()
+            (out / "archive-only.json").write_text(json.dumps(archived, indent=2) + "\n")
+        # Restore the regular history for optional soak recovery scenarios.
+        (out / "jobs-before-archive-only.jsonl").replace(store)
         agent_url = f"http://{agent_ip}:{agent_port}"
         if "--soak-report" in argv:
             with service(["agent", "--host", agent_ip, "--port", str(agent_port)], agent_url,

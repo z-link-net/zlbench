@@ -62,7 +62,7 @@ pub fn commitPendingRequest(self: *Http1Conn, m: *metrics.WorkerMetrics) void {
     self.sample_count += 1;
     self.in_flight += 1;
     self.last_activity_ns = now;
-    if (measured) m.requests_sent += 1;
+    if (measured) m.recordRequestSent(now, self.pending_sched_ns);
     self.pending_request = false;
     self.pending_measured = false;
     self.pending_start_ns = 0;

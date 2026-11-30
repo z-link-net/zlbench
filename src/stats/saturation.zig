@@ -64,6 +64,7 @@ pub const Why = enum { none, cpu, drops, retrans, fds };
 /// 写成服务端容量上限。
 pub const Monitor = struct {
     limits: Limits = .{},
+    include_tcp_retrans: bool = true,
     cores: f64 = 1,
     fd_limit: u64 = 0,
 
@@ -74,6 +75,8 @@ pub const Monitor = struct {
     cpu_pct_peak: f64 = 0,
     cpu_hi_streak: u32 = 0,
     cpu_hi_max_streak: u32 = 0,
+    worker_cpu_pct: f64 = 0,
+    worker_cpu_window_s: f64 = 0,
     rss_kb_peak: u64 = 0,
     fds_peak: u64 = 0,
 
@@ -86,8 +89,8 @@ pub const Monitor = struct {
     drop_rate_hz: f64 = 0,
     retrans_pct: f64 = 0,
 
-    pub fn init() Monitor {
-        var m = Monitor{};
+    pub fn init(include_tcp_retrans: bool) Monitor {
+        var m = Monitor{ .include_tcp_retrans = include_tcp_retrans };
         const sampler = procsample.Sampler.init();
         m.cores = sampler.cores;
         m.fd_limit = procsample.fdLimit();
@@ -133,20 +136,48 @@ pub const Monitor = struct {
         return @as(f64, @floatFromInt(self.fds_peak)) / @as(f64, @floatFromInt(self.fd_limit));
     }
 
+    pub fn observeWorkerWindow(self: *Monitor, cpu_pct: f64, duration_s: f64) void {
+        self.worker_cpu_pct = cpu_pct;
+        self.worker_cpu_window_s = duration_s;
+    }
+
+    pub fn applyTo(self: *Monitor, agg: *@import("metrics.zig").AggregatedMetrics) void {
+        self.observeWorkerWindow(agg.generator.worker_cpu_max_pct, agg.generator.busiest_worker_window_s);
+        agg.client_samples = self.samples;
+        const severity = self.level();
+        agg.client_saturation = levelName(severity);
+        agg.client_cpu_pct_peak = self.cpu_pct_peak;
+        agg.client_softnet_drops = self.last_drops -| (self.first_drops orelse 0);
+        agg.client_retrans_segs = self.last_retrans -| (self.first_retrans orelse 0);
+        agg.client_rss_kb_peak = self.rss_kb_peak;
+        agg.client_fds_peak = self.fds_peak;
+        if (severity == .critical and agg.valid) {
+            agg.valid = false;
+            agg.validity_reason = reasonToken(severity, self.why());
+        }
+    }
+
+    fn workerCpuCritical(self: *const Monitor) bool {
+        // A full-window reading must cover at least the usual consecutive one-second samples.
+        return self.worker_cpu_window_s >= @as(f64, @floatFromInt(self.limits.cpu_streak)) and
+            self.worker_cpu_pct >= 100.0 * self.limits.cpu_ratio_crit;
+    }
+
     pub fn level(self: *const Monitor) Level {
-        if (self.samples == 0) return .none;
-        const cpu_crit = self.cpu_hi_max_streak >= self.limits.cpu_streak;
+        if (self.samples == 0 and self.worker_cpu_window_s <= 0) return .none;
+        const cpu_crit = self.cpu_hi_max_streak >= self.limits.cpu_streak or self.workerCpuCritical();
         if (cpu_crit or
             self.drop_rate_hz >= self.limits.drop_rate_crit or
-            self.retrans_pct >= self.limits.retrans_pct_crit or
+            (self.include_tcp_retrans and self.retrans_pct >= self.limits.retrans_pct_crit) or
             self.fdRatio() >= self.limits.fd_ratio_crit)
         {
             return .critical;
         }
-        const cpu_warn = self.cpu_pct_peak >= self.cores * 100.0 * self.limits.cpu_ratio_warn;
+        const cpu_warn = self.cpu_pct_peak >= self.cores * 100.0 * self.limits.cpu_ratio_warn or
+            self.worker_cpu_pct >= 100.0 * self.limits.cpu_ratio_warn;
         if (cpu_warn or
             self.drop_rate_hz >= self.limits.drop_rate_warn or
-            self.retrans_pct >= self.limits.retrans_pct_warn or
+            (self.include_tcp_retrans and self.retrans_pct >= self.limits.retrans_pct_warn) or
             self.fdRatio() >= self.limits.fd_ratio_warn)
         {
             return .warning;
@@ -164,6 +195,10 @@ pub const Monitor = struct {
             best = .cpu;
             best_score = self.cpu_pct_peak / cpu_crit;
         }
+        if (self.workerCpuCritical()) {
+            best = .cpu;
+            best_score = @max(best_score, self.worker_cpu_pct / (100.0 * self.limits.cpu_ratio_crit));
+        }
         if (self.limits.drop_rate_crit > 0) {
             const score = self.drop_rate_hz / self.limits.drop_rate_crit;
             if (score > best_score) {
@@ -171,7 +206,7 @@ pub const Monitor = struct {
                 best_score = score;
             }
         }
-        if (self.limits.retrans_pct_crit > 0) {
+        if (self.include_tcp_retrans and self.limits.retrans_pct_crit > 0) {
             const score = self.retrans_pct / self.limits.retrans_pct_crit;
             if (score > best_score) {
                 best = .retrans;
@@ -190,10 +225,11 @@ pub const Monitor = struct {
     /// 一行人类可读摘要（报告/控制台用）。
     pub fn summary(self: *const Monitor, buf: []u8) []const u8 {
         const fd_limit_txt: u64 = self.fd_limit;
-        return std.fmt.bufPrint(buf, "{s}: cpu {d:.0}%/{d:.0}c, drops {d:.0}/s, retrans {d:.3}%, rss {d} MB, fds {d}/{d}", .{
+        return std.fmt.bufPrint(buf, "{s}: cpu {d:.0}%/{d:.0}%, busiest worker {d:.0}%, drops {d:.0}/s, retrans {d:.3}%, rss {d} MB, fds {d}/{d}", .{
             levelName(self.level()),
             self.cpu_pct_peak,
             self.cores * 100.0,
+            self.worker_cpu_pct,
             self.drop_rate_hz,
             self.retrans_pct,
             self.rss_kb_peak / 1024,
@@ -214,6 +250,16 @@ test "saturation: cpu ceiling needs consecutive critical intervals" {
     try std.testing.expectEqual(Level.critical, m.level());
     try std.testing.expectEqual(Why.cpu, m.why());
     try std.testing.expectEqualStrings("client_cpu_saturated", reasonToken(m.level(), m.why()));
+}
+
+test "saturation: a sustained busy worker is visible below the process CPU ceiling" {
+    var m = Monitor{ .cores = 8 };
+    m.observe(.{ .interval_s = 1, .cpu_pct = 105, .delta_requests = 100 });
+    m.observeWorkerWindow(99, 1);
+    try std.testing.expectEqual(Level.warning, m.level());
+    m.observeWorkerWindow(99, 3);
+    try std.testing.expectEqual(Level.critical, m.level());
+    try std.testing.expectEqual(Why.cpu, m.why());
 }
 
 test "saturation: idle client is not saturated" {
@@ -244,6 +290,18 @@ test "saturation: retransmission ratio is computed against completed requests" {
     try std.testing.expectEqual(Why.retrans, m.why());
 }
 
+test "saturation: H3 keeps TCP retransmission evidence without using it as a gate" {
+    var m = Monitor{ .include_tcp_retrans = false };
+    m.observe(.{ .interval_s = 1, .delta_requests = 17, .retrans_segs = 100 });
+    m.observe(.{ .interval_s = 1, .delta_requests = 17, .retrans_segs = 200 });
+    try std.testing.expectEqual(@as(u64, 100), m.last_retrans - m.first_retrans.?);
+    try std.testing.expectEqual(Level.none, m.level());
+    try std.testing.expectEqual(Why.none, m.why());
+    m.observe(.{ .interval_s = 1, .delta_requests = 17, .retrans_segs = 200, .softnet_drops = 5000 });
+    try std.testing.expectEqual(Level.critical, m.level());
+    try std.testing.expectEqual(Why.drops, m.why());
+}
+
 test "saturation: fd exhaustion is judged against the rlimit" {
     var m = Monitor{ .cores = 16, .fd_limit = 1000 };
     m.observe(.{ .interval_s = 1, .cpu_pct = 10, .delta_requests = 10, .fds = 960 });
@@ -255,5 +313,5 @@ test "saturation: no samples means no verdict" {
     const m = Monitor{ .cores = 8 };
     try std.testing.expectEqual(Level.none, m.level());
     var buf: [192]u8 = undefined;
-    try std.testing.expectEqualStrings("none: cpu 0%/800c, drops 0/s, retrans 0.000%, rss 0 MB, fds 0/0", m.summary(&buf));
+    try std.testing.expectEqualStrings("none: cpu 0%/800%, busiest worker 0%, drops 0/s, retrans 0.000%, rss 0 MB, fds 0/0", m.summary(&buf));
 }

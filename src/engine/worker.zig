@@ -6,6 +6,7 @@ pub const http1 = @import("http1.zig");
 pub const http2 = @import("http2.zig");
 pub const http3 = @import("http3.zig");
 const swallowed = @import("../swallowed.zig");
+const affinity = @import("../stats/affinity.zig");
 
 pub const c = http1.c;
 
@@ -14,8 +15,34 @@ fn noteExpiry(nearest: *?u64, expiry: ?u64) void {
     nearest.* = if (nearest.*) |prior| @min(prior, at) else at;
 }
 
+fn ratePollTimeout(now: u64, token_ns: u64, quic_ns: ?u64, cutoff_ns: u64) c_int {
+    var deadline = token_ns;
+    if (quic_ns) |expiry| deadline = @min(deadline, expiry);
+    if (cutoff_ns != 0) deadline = @min(deadline, cutoff_ns);
+    const wait_ns = @min(deadline -| now, 100 * std.time.ns_per_ms);
+    return @intCast(@max(1, (wait_ns + std.time.ns_per_ms - 1) / std.time.ns_per_ms));
+}
+
+const CpuReading = struct {
+    wall_ns: u64,
+    cpu_ns: u64,
+
+    fn finish(self: CpuReading, out: *metrics.GeneratorMetrics, now: u64, worker_id: usize) void {
+        const cpu_ns = time.threadCpuNs();
+        if (self.cpu_ns == 0 or self.wall_ns == 0 or cpu_ns < self.cpu_ns or now <= self.wall_ns) return;
+        const delta = cpu_ns - self.cpu_ns;
+        const wall_ns: f64 = @floatFromInt(now - self.wall_ns);
+        out.cpu_sampled_workers = 1;
+        out.worker_cpu_sum_ns = delta;
+        out.worker_cpu_max_pct = 100.0 * @as(f64, @floatFromInt(delta)) / wall_ns;
+        out.busiest_worker_id = worker_id;
+        out.busiest_worker_window_s = wall_ns / std.time.ns_per_s;
+    }
+};
+
 pub const Worker = struct {
     worker_id: usize,
+    pinned_cpu: ?u16 = null,
     epoll_fd: c_int,
     config: cli.Config,
     metrics: metrics.WorkerMetrics = .{},
@@ -89,6 +116,11 @@ pub const Worker = struct {
         if (config.rate_limit > 0) {
             const per_worker = @as(f64, @floatFromInt(config.rate_limit)) / @as(f64, @floatFromInt(config.threads));
             w.metrics.rate_limit_per_worker = per_worker;
+            if (config.proto == .h3 and per_worker <= 100) {
+                // Carry two milliseconds of timer rounding and wakeup delay.
+                // The bucket still holds at most one whole request.
+                w.metrics.rate_refill_slack = per_worker * 0.002;
+            }
             // Fractional phase credit staggers first dispatches across workers.
             // It is always below one request, so it cannot send at time zero.
             w.metrics.rate_tokens = @as(f64, @floatFromInt(config.threads - worker_id - 1)) /
@@ -230,19 +262,14 @@ pub const Worker = struct {
     }
 
     pub fn bindCpuCore(self: *Worker) void {
-        const cpu_count = std.Thread.getCpuCount() catch 1;
-        if (cpu_count <= 1) return;
-        const target_cpu = (self.worker_id + self.config.cpu_offset) % cpu_count;
-
-        var cpuset: std.os.linux.cpu_set_t = std.mem.zeroes(std.os.linux.cpu_set_t);
-        const bits_per_word = @sizeOf(usize) * 8;
-        const word_idx = (target_cpu % 1024) / bits_per_word;
-        const bit_idx = (target_cpu % 1024) % bits_per_word;
-        cpuset[word_idx] |= (@as(usize, 1) << @truncate(bit_idx));
-
-        _ = std.os.linux.sched_setaffinity(0, &cpuset) catch {
+        const allowed = affinity.current() orelse return;
+        const cpu = affinity.selectCpu(&allowed, self.worker_id, self.config.cpu_offset) orelse return;
+        const target = affinity.singleCpuMask(cpu);
+        if (!std.mem.eql(usize, &allowed, &target)) std.os.linux.sched_setaffinity(0, &target) catch {
             swallowed.note(.sched_setaffinity);
+            return;
         };
+        self.pinned_cpu = cpu;
     }
 
     pub fn run(
@@ -255,6 +282,7 @@ pub const Worker = struct {
         self.bindCpuCore();
 
         var h3_deadline: ?u64 = null;
+        var h3_retry_pending = false;
         if (self.http3_conns) |conns| {
             for (conns) |*conn| {
                 if (stop.load(.acquire)) return;
@@ -281,30 +309,37 @@ pub const Worker = struct {
 
         var events: [256]c.epoll_event = undefined;
         var idle_streak: u32 = 0;
+        var cpu_reading: ?CpuReading = null;
 
         while (!stop.load(.acquire)) {
             if (measurement_active.load(.acquire)) {
                 const cutoff_ns = measurement_end_ns.load(.acquire);
                 if (!self.metrics.measurement_active) {
                     self.metrics.beginMeasurement(measurement_start_ns.load(.acquire), cutoff_ns);
+                    cpu_reading = .{ .wall_ns = time.nanoTimestamp(), .cpu_ns = time.threadCpuNs() };
                 } else {
                     self.metrics.measurement_end_ns = cutoff_ns;
                 }
             } else {
                 self.metrics.measurement_active = false;
             }
-            if (self.metrics.measurement_active and self.metrics.measurement_end_ns != 0 and time.nanoTimestamp() >= self.metrics.measurement_end_ns) {
+            const loop_now = time.nanoTimestamp();
+            const is_draining = self.metrics.measurement_active and self.metrics.measurement_end_ns != 0 and loop_now >= self.metrics.measurement_end_ns;
+            if (is_draining) {
+                self.captureCutoff(&cpu_reading, loop_now);
                 const drain_deadline = self.metrics.measurement_end_ns +| @min(self.timeout_ns, 5_000_000_000);
-                if (time.nanoTimestamp() >= drain_deadline or self.measuredInflight() == 0) break;
+                if (loop_now >= drain_deadline or self.measuredInflight() == 0) break;
             }
             const rate_limited = self.metrics.rate_limit_per_worker > 0;
             const any_awaiting = self.metrics.awaiting_rate_count > 0;
-            const is_draining = self.metrics.measurement_end_ns != 0 and time.nanoTimestamp() >= self.metrics.measurement_end_ns;
             const timeout: c_int = blk: {
-                if (rate_limited and any_awaiting) break :blk 1;
                 if (is_draining and self.measuredInflight() > 0) break :blk 1;
+                if (rate_limited and any_awaiting) {
+                    if (self.http3_conns == null or h3_retry_pending) break :blk 1;
+                    break :blk ratePollTimeout(loop_now, self.metrics.nextRateTokenNs(loop_now), h3_deadline, self.metrics.measurement_end_ns);
+                }
                 if (h3_deadline) |deadline| {
-                    const until_ms = (deadline -| time.nanoTimestamp()) / std.time.ns_per_ms;
+                    const until_ms = (deadline -| loop_now) / std.time.ns_per_ms;
                     break :blk @intCast(std.math.clamp(until_ms, 1, 100));
                 }
                 if (idle_streak > 5) break :blk 50;
@@ -314,6 +349,12 @@ pub const Worker = struct {
             const n = c.epoll_wait(self.epoll_fd, &events, events.len, timeout);
             if (self.metrics.measurement_active) {
                 self.metrics.measurement_end_ns = measurement_end_ns.load(.acquire);
+                if (cpu_reading != null) {
+                    const now = time.nanoTimestamp();
+                    if (self.metrics.measurement_end_ns != 0 and now >= self.metrics.measurement_end_ns) {
+                        self.captureCutoff(&cpu_reading, now);
+                    }
+                }
             }
             if (n < 0) {
                 const err = std.c._errno().*;
@@ -353,34 +394,55 @@ pub const Worker = struct {
             }
 
             // 空闲且存在限速挂起连接：主动 retry（ET epoll 不会重复投递，需 Worker 自驱动）
-            if (n == 0 and any_awaiting) {
+            if (n == 0 and any_awaiting and self.http3_conns == null) {
                 self.tickAwaitingConns();
             }
 
-            // ET 模式下主动按连接顺序补流，并在同一轮记录发送后的最近定时器。
-            // epoll 前直接读取该值，省去一次完整连接扫描。
+            // ET 模式下合并令牌重试、补流和发送，记录推进后的最近定时器。
             if (self.http3_conns) |conns| {
                 const now_h3 = time.nanoTimestamp();
+                const in_window = self.metrics.isMeasurementOpenAt(now_h3);
+                const allow_new_streams = self.metrics.measurement_end_ns == 0 or now_h3 < self.metrics.measurement_end_ns;
+                if (rate_limited and allow_new_streams) {
+                    self.metrics.refillRateTokensAt(now_h3);
+                }
+                var driven: u64 = 0;
+                var productive: u64 = 0;
                 h3_deadline = null;
+                h3_retry_pending = false;
                 for (conns) |*conn| {
-                    var expiry = conn.getExpiry();
+                    const sent_before = self.metrics.generator.h3_udp_datagrams_sent;
+                    var drive = conn.state == .handshaking;
                     if (conn.state == .active) {
-                        const needs_fill = conn.needsFill();
-                        const timer_expired = if (expiry) |at| at <= now_h3 else false;
+                        const may_open = allow_new_streams and (!conn.awaiting_rate or self.metrics.rate_tokens >= 1.0);
+                        const needs_fill = conn.needsFill() and (may_open or !conn.control_streams_opened or conn.hasIncompleteRequests());
                         if (needs_fill) conn.fillStreams(&self.metrics);
-                        if (needs_fill or timer_expired or conn.pending_count > 0 or (is_draining and conn.active_stream_count > 0)) {
-                            conn.driveSend(self.epoll_fd, &self.metrics) catch {
-                                swallowed.note(.worker_drive);
-                            };
-                            expiry = conn.getExpiry();
-                        }
-                    } else if (conn.state == .handshaking) {
+                        drive = needs_fill or conn.pending_count > 0 or (is_draining and conn.active_stream_count > 0);
+                    }
+                    // driveSend checks expiry itself. Read it here only for connections
+                    // that otherwise have no work, then again after any send.
+                    var expiry = if (drive) null else conn.getExpiry();
+                    if (conn.state == .active and !drive) {
+                        if (expiry) |at| drive = at <= now_h3;
+                    }
+                    if (drive) {
                         conn.driveSend(self.epoll_fd, &self.metrics) catch {
                             swallowed.note(.worker_drive);
                         };
                         expiry = conn.getExpiry();
+                        if (in_window) {
+                            driven += 1;
+                            productive += @intFromBool(self.metrics.generator.h3_udp_datagrams_sent != sent_before);
+                        }
                     }
+                    h3_retry_pending = h3_retry_pending or conn.pending_count != 0 or conn.hasIncompleteRequests();
                     noteExpiry(&h3_deadline, expiry);
+                }
+                if (in_window) {
+                    self.metrics.generator.h3_connections_scanned += conns.len;
+                    self.metrics.generator.h3_connections_driven += driven;
+                    self.metrics.generator.h3_scan_productive += productive;
+                    self.metrics.generator.h3_scan_no_udp += driven - productive;
                 }
             }
 
@@ -396,10 +458,46 @@ pub const Worker = struct {
             measurement_start_ns.load(.acquire),
             measurement_end_ns.load(.acquire),
         );
+        if (self.metrics.measurement_active) {
+            const now = time.nanoTimestamp();
+            if (cpu_reading) |reading| reading.finish(&self.metrics.generator, now, self.worker_id);
+            self.metrics.generator.h3_at_stop = self.sampleH3Pending(now);
+        }
         self.abortMeasuredRequestsAtStop();
         self.publishProgress();
         // 收尾必须补发一次快照，否则监控循环最后一次差值会漏掉尾段请求
         self.publishSnapshot(0);
+    }
+
+    fn captureCutoff(self: *Worker, cpu_reading: *?CpuReading, now: u64) void {
+        const reading = cpu_reading.* orelse return;
+        reading.finish(&self.metrics.generator, now, self.worker_id);
+        cpu_reading.* = null;
+        self.metrics.generator.h3_at_cutoff = self.sampleH3Pending(now);
+    }
+
+    fn sampleH3Pending(self: *const Worker, now: u64) metrics.H3Pending {
+        const conns = self.http3_conns orelse return .{};
+        var result = metrics.H3Pending{ .sampled_workers = 1 };
+        for (conns) |*conn| {
+            result.udp_pending_packets += conn.pending_count;
+            for (conn.stream_slots) |*slot| {
+                if (!slot.active) continue;
+                if (slot.measured) {
+                    if (slot.recv_offset == 0) {
+                        result.awaiting_response += 1;
+                    } else {
+                        result.response_started += 1;
+                    }
+                } else if (!slot.first_packet_sent and slot.start_ns >= self.metrics.measurement_start_ns and slot.start_ns < self.metrics.measurement_end_ns) {
+                    result.first_packet_unsent += 1;
+                } else {
+                    continue;
+                }
+                result.oldest_request_age_ns = @max(result.oldest_request_age_ns, now -| slot.start_ns);
+            }
+        }
+        return result;
     }
 
     fn publishProgress(self: *Worker) void {
@@ -472,9 +570,7 @@ pub const Worker = struct {
     }
 
     fn tickAwaitingConns(self: *Worker) void {
-        if (self.http3_conns) |conns| {
-            for (conns) |*conn| conn.tick(self.epoll_fd, &self.metrics);
-        } else if (self.http2_conns) |conns| {
+        if (self.http2_conns) |conns| {
             for (conns) |*conn| conn.tick(self.epoll_fd, &self.metrics);
         } else if (self.http1_conns) |conns| {
             for (conns) |*conn| conn.tick(self.epoll_fd, &self.metrics);
@@ -501,15 +597,59 @@ test "worker: unexpected epoll exit is reported as a measured generator error" {
     var w = Worker{
         .worker_id = 0,
         .epoll_fd = -1,
-        .config = undefined,
+        .config = .{},
         .allocator = std.testing.allocator,
     };
     var stop = std.atomic.Value(bool).init(false);
     var measurement_active = std.atomic.Value(bool).init(true);
     var start_ns = std.atomic.Value(u64).init(1);
     var end_ns = std.atomic.Value(u64).init(0);
-    w.run(&stop, &measurement_active, &start_ns, &end_ns);
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{ &w, &stop, &measurement_active, &start_ns, &end_ns });
+    thread.join();
     try std.testing.expectEqual(@as(u64, 1), w.metrics.errors_read_write);
+}
+
+test "worker: rate wait is bounded by QUIC expiry and the measurement cutoff" {
+    const ms = std.time.ns_per_ms;
+    try std.testing.expectEqual(@as(c_int, 3), ratePollTimeout(ms, 3 * ms + 1, null, 0));
+    try std.testing.expectEqual(@as(c_int, 2), ratePollTimeout(ms, 8 * ms, 3 * ms, 0));
+    try std.testing.expectEqual(@as(c_int, 1), ratePollTimeout(ms, 8 * ms, 3 * ms, 2 * ms));
+    try std.testing.expectEqual(@as(c_int, 1), ratePollTimeout(3 * ms, 8 * ms, 2 * ms, 0));
+    try std.testing.expectEqual(@as(c_int, 100), ratePollTimeout(ms, 1000 * ms, null, 0));
+}
+
+test "worker: H3 cutoff separates unsubmitted and measured streams from warmup" {
+    const allocator = std.testing.allocator;
+    const w = try Worker.init(allocator, 0, 1, .{
+        .proto = .h3,
+        .target_ip = "127.0.0.1",
+        .url = try cli.ParsedUrl.parse("https://127.0.0.1/"),
+        .streams = 4,
+    });
+    defer w.deinit();
+    const conn = &w.http3_conns.?[0];
+    conn.stream_slots[0].active = true;
+    conn.stream_slots[0].start_ns = 10;
+    conn.stream_slots[1].active = true;
+    conn.stream_slots[1].start_ns = 20;
+    conn.stream_slots[1].first_packet_sent = true;
+    conn.stream_slots[1].measured = true;
+    conn.stream_slots[2].active = true;
+    conn.stream_slots[2].start_ns = 30;
+    conn.stream_slots[2].first_packet_sent = true;
+    conn.stream_slots[2].measured = true;
+    conn.stream_slots[2].recv_offset = 100;
+    conn.stream_slots[3].active = true;
+    conn.stream_slots[3].start_ns = 5;
+    conn.stream_slots[3].first_packet_sent = true;
+
+    w.metrics.beginMeasurement(10, 100);
+    const pending = w.sampleH3Pending(105);
+    try std.testing.expectEqual(@as(u64, 1), pending.sampled_workers);
+    try std.testing.expectEqual(@as(u64, 1), pending.first_packet_unsent);
+    try std.testing.expectEqual(@as(u64, 1), pending.awaiting_response);
+    try std.testing.expectEqual(@as(u64, 1), pending.response_started);
+    try std.testing.expectEqual(@as(u64, 95), pending.oldest_request_age_ns);
 }
 
 fn testWorkerInitialization(allocator: std.mem.Allocator, proto: cli.Protocol) !void {

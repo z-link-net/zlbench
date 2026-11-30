@@ -13,6 +13,7 @@ const remote_exec = @import("remote_exec.zig");
 const timeseries = @import("../report/timeseries.zig");
 const signals = @import("../signals.zig");
 const runner = @import("../scenarios/runner.zig");
+const saturation = @import("../stats/saturation.zig");
 
 /// 生成 P3-1 报告用的发压节点描述：单机返回 "local"，分布式返回去重后的
 /// 逗号分隔 ssh_host 列表（同一主机的多个 VIP 只记一次）。
@@ -77,6 +78,8 @@ test "cluster: hasAddress compares binary addresses, not substrings" {
 }
 
 pub const NodeResult = struct {
+    generator: ?metrics.GeneratorMetrics = null,
+    worker_cpu_ids: ?[]?u16 = null,
     endpoint: Endpoint,
     conns: usize,
     success: bool,
@@ -99,10 +102,12 @@ pub const NodeResult = struct {
     latency_min_ns: u64 = 0,
     latency_max_ns: u64 = 0,
     latency_buckets: ?[]const u8 = null,
+    failure_latency: ?metrics.LatencyHistogram = .{},
     /// 远端自报的 valid；聚合阶段与本地守恒检查取 AND
     remote_valid: bool = false,
     /// 远端进程客户端资源采样。CPU 百分比为进程占用，100 表示占满一核。
     client_samples: u64 = 0,
+    client_softnet_drops: ?u64 = null,
     client_cpu_pct_peak: f64 = 0.0,
     client_saturation: []const u8 = "unknown",
     status_2xx: u64 = 0,
@@ -940,6 +945,7 @@ const WorkerCtx = struct {
     clock_probe_count: usize = 0,
     live_state: @FieldType(LiveEndpoint, "state") = .queued,
     sample_loss: ?timeseries.SampleLoss = null,
+    local_monitor: ?saturation.Monitor = null,
 
     fn publish(self: *WorkerCtx, state: @FieldType(LiveEndpoint, "state"), sample: ?LiveInterval) void {
         self.live_state = state;
@@ -990,6 +996,7 @@ const WorkerCtx = struct {
     fn onLocalSample(ctx: *anyopaque, sample: runner.ProgressSample) void {
         const self: *WorkerCtx = @ptrCast(@alignCast(ctx));
         if (sample.interval_s <= 0) return;
+        if (self.local_monitor) |*monitor| monitor.observe(sample.saturationSample());
         self.publish(.measuring, .{
             .t_s = sample.elapsed_s,
             .interval_s = sample.interval_s,
@@ -1074,16 +1081,22 @@ const WorkerCtx = struct {
                 .{ .ctx = self, .interval_s = 1, .on_sample = onLocalSample, .include_histogram = true, .on_phase = onLocalPhase }
             else
                 null;
-            const agg = runner.runEngineWithHook(self.allocator, config, true, hook) catch |err| {
+            self.local_monitor = saturation.Monitor.init(config.proto != .h3);
+            var agg = runner.runEngineWithHook(self.allocator, config, true, hook) catch |err| {
                 self.result.error_msg = @errorName(err);
                 return;
             };
+            self.local_monitor.?.applyTo(&agg);
             self.result.success = agg.valid and !agg.aborted;
+            self.result.client_samples = agg.client_samples;
+            self.result.client_softnet_drops = if (agg.client_samples > 0) agg.client_softnet_drops else null;
+            self.result.client_cpu_pct_peak = agg.client_cpu_pct_peak;
+            self.result.client_saturation = agg.client_saturation;
             self.result.remote_valid = self.result.success;
             self.result.qps = agg.qps;
             self.result.mb_s = agg.throughput_mb_s;
             self.result.p99_ms = @as(f64, @floatFromInt(agg.latency.percentile(99))) / 1_000_000;
-            if (!self.result.success) self.result.error_msg = agg.validity_reason;
+            if (!self.result.success and self.result.error_msg == null) self.result.error_msg = agg.validity_reason;
             self.result.requests_sent = agg.requests_sent;
             self.result.requests_completed = agg.requests_completed;
             self.result.requests_failed = agg.requests_failed;
@@ -1103,6 +1116,9 @@ const WorkerCtx = struct {
             self.result.errors_read_write = agg.errors_read_write;
             self.result.duration_s = agg.duration_s;
             self.result.drain_duration_s = agg.drain_duration_s;
+            self.result.generator = agg.generator;
+            self.result.worker_cpu_ids = agg.worker_cpu_ids;
+            self.result.failure_latency = agg.failure_latency;
             self.result.latency_count = agg.latency.count;
             self.result.latency_min_ns = agg.latency.min_ns;
             self.result.latency_max_ns = agg.latency.max_ns;
@@ -1199,10 +1215,29 @@ const WorkerCtx = struct {
     /// 共用同一份解析，避免两条分发路径的字段集合各自演化后漂移。
     fn applyReport(self: *WorkerCtx, root: std.json.Value) void {
         if (root != .object) return;
+        if (root.object.get("worker_cpu_ids")) |value| {
+            if (self.base_cli_cfg.collect_worker_affinity) {
+                const threads = @max(1, @min(self.base_cli_cfg.threads, self.assigned_conns));
+                if (readWorkerCpuIds(self.allocator, value, threads)) |ids| {
+                    if (self.result.worker_cpu_ids) |old| self.allocator.free(old);
+                    self.result.worker_cpu_ids = ids;
+                }
+            }
+        }
         self.result.qps = readRemoteNumber(root.object, "qps") orelse 0;
         self.result.mb_s = readRemoteNumber(root.object, "throughput_mb_s") orelse 0;
         self.result.duration_s = readRemoteNumber(root.object, "duration_s") orelse 0;
         self.result.drain_duration_s = readRemoteNumber(root.object, "drain_duration_s") orelse 0;
+        if (root.object.get("client_softnet_drops")) |value| {
+            if (value == .integer and value.integer >= 0) self.result.client_softnet_drops = @intCast(value.integer);
+        }
+        if (root.object.get("generator")) |value| {
+            const parsed = std.json.parseFromValue(metrics.GeneratorMetrics, self.allocator, value, .{ .ignore_unknown_fields = true }) catch null;
+            if (parsed) |diagnostics| {
+                defer diagnostics.deinit();
+                self.result.generator = diagnostics.value;
+            }
+        }
 
         var malformed_counter = false;
         inline for (.{
@@ -1220,6 +1255,12 @@ const WorkerCtx = struct {
                 }
             }
         }
+        const failure_stats = root.object.get("failed_latency_stats");
+        const failure_buckets = root.object.get("failed_latency_buckets");
+        self.result.failure_latency = if (failure_stats == null and failure_buckets == null)
+            metrics.LatencyHistogram{}
+        else
+            readFailureHistogram(self.allocator, failure_stats, failure_buckets);
 
         // 直方图原始分布：必须 dupe（parsed 随后 deinit），缺失时聚合阶段 fail-closed
         if (root.object.get("latency_buckets")) |v| {
@@ -1473,6 +1514,46 @@ fn readLiveHistogram(allocator: std.mem.Allocator, encoded: ?std.json.Value) ?me
     return if (total == wire.count) histogram else null;
 }
 
+fn readWorkerCpuIds(allocator: std.mem.Allocator, value: std.json.Value, threads: usize) ?[]?u16 {
+    if (value != .array or value.array.items.len != threads) return null;
+    const parsed = std.json.parseFromValue([]?u16, allocator, value, .{}) catch return null;
+    defer parsed.deinit();
+    return allocator.dupe(?u16, parsed.value) catch null;
+}
+
+fn readFailureHistogram(allocator: std.mem.Allocator, stats: ?std.json.Value, buckets: ?std.json.Value) ?metrics.LatencyHistogram {
+    const stats_value = stats orelse return null;
+    const buckets_value = buckets orelse return null;
+    if (buckets_value != .string) return null;
+    const Wire = struct { count: u64, sum_ns: u128, min_ns: u64, max_ns: u64 };
+    const parsed = std.json.parseFromValue(Wire, allocator, stats_value, .{}) catch return null;
+    defer parsed.deinit();
+    const wire = parsed.value;
+    if (wire.min_ns > wire.max_ns or
+        wire.sum_ns < @as(u128, wire.min_ns) * wire.count or
+        wire.sum_ns > @as(u128, wire.max_ns) * wire.count)
+    {
+        return null;
+    }
+    var histogram = metrics.LatencyHistogram{
+        .count = wire.count,
+        .min_ns = wire.min_ns,
+        .max_ns = wire.max_ns,
+        .sum_ns = wire.sum_ns,
+    };
+    histogram.loadSparseBuckets(buckets_value.string) catch return null;
+    var total: u128 = 0;
+    for (histogram.buckets) |count| total += count;
+    return if (total == wire.count) histogram else null;
+}
+
+fn mergeFailureHistogram(dest: *metrics.LatencyHistogram, node: *const NodeResult) bool {
+    const histogram = if (node.failure_latency) |*value| value else return false;
+    if (histogram.count != node.requests_failed) return false;
+    dest.merge(histogram);
+    return true;
+}
+
 const agent_socket = @cImport({
     @cInclude("sys/socket.h");
     @cInclude("netdb.h");
@@ -1679,6 +1760,7 @@ fn applyRemoteClientMetrics(result: *NodeResult, root: std.json.Value) void {
 
 fn addRemoteClientMetrics(agg: *metrics.AggregatedMetrics, result: *const NodeResult) void {
     agg.client_samples +|= result.client_samples;
+    agg.client_softnet_drops +|= result.client_softnet_drops orelse 0;
     agg.client_cpu_pct_peak = @max(agg.client_cpu_pct_peak, result.client_cpu_pct_peak);
     if (std.mem.eql(u8, result.client_saturation, "critical")) {
         agg.client_saturation = "critical";
@@ -1757,11 +1839,27 @@ pub fn runDistributed(
     zl_cfg: ZlbenchConfig,
     base_cli_cfg: cli.Config,
     quiet: bool,
-    /// true 时把每 endpoint 明细挂到 agg.per_node（堆），**调用方必须 freePerNode**；
+    /// true 时把每 endpoint 明细挂到 agg.per_node（堆），调用方必须 freeReportDetails；
     /// 默认 false：ladder/soak/adaptive/capacity 的子聚合不需要节点级明细，避免泄漏面。
     collect_per_node: bool,
 ) !metrics.AggregatedMetrics {
     return runDistributedObserved(allocator, zl_cfg, base_cli_cfg, quiet, collect_per_node, null);
+}
+
+fn endpointRate(total: u32, count: usize, index: usize) !u32 {
+    if (total < count) return error.GlobalRateBelowEndpointCount;
+    return @intCast(total / count + @intFromBool(index < total % count));
+}
+
+test "cluster: global rate is conserved across selected endpoints" {
+    var allocated: u32 = 0;
+    for (0..6) |i| {
+        const rate = try endpointRate(61, 6, i);
+        try std.testing.expectEqual(@as(u32, if (i == 0) 11 else 10), rate);
+        allocated += rate;
+    }
+    try std.testing.expectEqual(@as(u32, 61), allocated);
+    try std.testing.expectError(error.GlobalRateBelowEndpointCount, endpointRate(5, 6, 0));
 }
 
 pub fn runDistributedObserved(
@@ -1788,6 +1886,9 @@ pub fn runDistributedObserved(
         }
     }
     if (base_cli_cfg.connections < endpoints.len) return error.InsufficientConnections;
+    if (base_cli_cfg.global_rate_limit) |rate| {
+        _ = try endpointRate(rate, endpoints.len, 0);
+    }
     if (jobCanceled(base_cli_cfg)) return error.Canceled;
 
     if (!quiet and !base_cli_cfg.json_output) {
@@ -1826,6 +1927,7 @@ pub fn runDistributedObserved(
     var started: usize = 0;
     defer for (contexts[0..started]) |*ctx| {
         if (ctx.result.latency_buckets) |b| allocator.free(b);
+        if (ctx.result.worker_cpu_ids) |ids| allocator.free(ids);
         if (ctx.diag_buf) |d| allocator.free(d);
     };
     if (jobCanceled(base_cli_cfg)) return error.Canceled;
@@ -1833,11 +1935,17 @@ pub fn runDistributedObserved(
     for (endpoints, 0..) |ep, idx| {
         const assigned = conns_per_ep + if (remainder > 0) @as(usize, 1) else @as(usize, 0);
         if (remainder > 0) remainder -= 1;
+        var endpoint_config = base_cli_cfg;
+        endpoint_config.collect_worker_affinity = collect_per_node;
+        if (base_cli_cfg.global_rate_limit) |rate| {
+            endpoint_config.rate_limit = try endpointRate(rate, endpoints.len, idx);
+            endpoint_config.global_rate_limit = null;
+        }
 
         contexts[idx] = WorkerCtx{
             .allocator = allocator,
             .zl_cfg = zl_cfg,
-            .base_cli_cfg = base_cli_cfg,
+            .base_cli_cfg = endpoint_config,
             .endpoint = ep,
             .assigned_conns = assigned,
             .start_at_ns = barrier_ns,
@@ -1885,10 +1993,12 @@ pub fn runDistributedObserved(
         .concurrency = base_cli_cfg.connections,
         .streams_per_conn = base_cli_cfg.streams,
         .duration_s = base_cli_cfg.duration_s,
+        .target_rate_qps = if (base_cli_cfg.global_rate_limit) |rate| rate else @as(u64, base_cli_cfg.rate_limit) * endpoints.len,
     };
 
     var any_node_failed = false;
     var histogram_complete = true;
+    var failure_histogram_complete = true;
     var observed_duration_s: f64 = 0;
 
     for (contexts) |*ctx| {
@@ -1897,6 +2007,10 @@ pub fn runDistributedObserved(
         observed_duration_s = @max(observed_duration_s, r.duration_s);
 
         addRemoteClientMetrics(&agg, r);
+        if (r.generator) |generator| {
+            agg.generator.merge(generator);
+            if (endpoints.len == 1) agg.generator.available_cpu_count = generator.available_cpu_count;
+        }
 
         agg.requests_sent += r.requests_sent;
         agg.drain_duration_s = @max(agg.drain_duration_s, r.drain_duration_s);
@@ -1917,6 +2031,7 @@ pub fn runDistributedObserved(
         agg.bytes_sent += r.bytes_sent;
         agg.bytes_received += r.bytes_received;
 
+        if (!mergeFailureHistogram(&agg.failure_latency, r)) failure_histogram_complete = false;
         if (r.latency_count == 0) continue;
         const buckets = r.latency_buckets orelse {
             histogram_complete = false;
@@ -1940,6 +2055,7 @@ pub fn runDistributedObserved(
     }
 
     if (agg.latency.min_ns == std.math.maxInt(u64)) agg.latency.min_ns = 0;
+    if (endpoints.len != 1) agg.generator.busiest_worker_id = null;
 
     // 用合并后的计数器重跑守恒式与门禁，而不是硬编码 valid = true。
     const canceled = cancel.load(.acquire);
@@ -1952,6 +2068,9 @@ pub fn runDistributedObserved(
     } else if (!histogram_complete or !agg.latency.isSelfConsistent()) {
         agg.valid = false;
         agg.validity_reason = "remote_latency_histogram_missing";
+    } else if (!failure_histogram_complete) {
+        agg.valid = false;
+        agg.validity_reason = "remote_failure_latency_histogram_missing_or_invalid";
     } else if (any_node_failed) {
         agg.valid = false;
         agg.validity_reason = "remote_node_failed";
@@ -2008,6 +2127,8 @@ pub fn runDistributedObserved(
             for (contexts, 0..) |*ctx, i| {
                 const r = &ctx.result;
                 nm[i] = .{
+                    .generator = r.generator,
+                    .worker_cpu_ids = r.worker_cpu_ids,
                     .host = r.endpoint.ssh_host,
                     .bind_ip = r.endpoint.bind_ip,
                     .conns = r.conns,
@@ -2015,6 +2136,7 @@ pub fn runDistributedObserved(
                     .qps = r.qps,
                     .p99_ms = r.p99_ms,
                     .duration_s = r.duration_s,
+                    .target_rate_qps = ctx.base_cli_cfg.rate_limit,
                     .drain_duration_s = r.drain_duration_s,
                     .requests_sent = r.requests_sent,
                     .requests_completed = r.requests_completed,
@@ -2028,10 +2150,12 @@ pub fn runDistributedObserved(
                     .errors_timeout = r.errors_timeout,
                     .errors_read_write = r.errors_read_write,
                     .client_samples = r.client_samples,
+                    .client_softnet_drops = r.client_softnet_drops,
                     .client_cpu_pct_peak = r.client_cpu_pct_peak,
                     .client_saturation = r.client_saturation,
                     .error_msg = if (r.error_msg) |m| allocator.dupe(u8, m) catch null else null,
                 };
+                ctx.result.worker_cpu_ids = null;
             }
             agg.per_node = nm;
         } else |_| {}
@@ -2115,6 +2239,61 @@ test "cluster: remote drain terminals propagate and missing fields fail closed" 
     defer old_json.deinit();
     ctx.applyReport(old_json.value);
     try std.testing.expect(!ctx.result.remote_valid);
+}
+
+test "cluster: tolerated window failures merge local and remote latency samples" {
+    const allocator = std.testing.allocator;
+    const endpoint = Endpoint{ .ssh_host = "127.0.0.1", .bind_ip = "127.0.0.1" };
+    var ctx = WorkerCtx{
+        .allocator = allocator,
+        .zl_cfg = undefined,
+        .base_cli_cfg = undefined,
+        .endpoint = endpoint,
+        .assigned_conns = 1,
+        .result = .{ .endpoint = endpoint, .conns = 1, .success = true },
+    };
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator,
+        \\{"requests_failed":1,"failed_latency_stats":{"count":1,"sum_ns":50000,"min_ns":50000,"max_ns":50000},
+        \\"failed_latency_buckets":"0:1"}
+    , .{});
+    defer parsed.deinit();
+    ctx.applyReport(parsed.value);
+
+    var local = NodeResult{ .endpoint = endpoint, .conns = 1, .success = true, .requests_failed = 1 };
+    local.failure_latency.?.record(200_000);
+    var agg = metrics.AggregatedMetrics{
+        .requests_sent = 3,
+        .requests_completed = 1,
+        .status_2xx = 1,
+        .requests_failed = 2,
+        .duration_s = 1,
+    };
+    agg.latency.record(100_000);
+    try std.testing.expect(mergeFailureHistogram(&agg.failure_latency, &ctx.result));
+    try std.testing.expect(mergeFailureHistogram(&agg.failure_latency, &local));
+    agg.finalize(true);
+    try std.testing.expect(agg.valid);
+    try std.testing.expectEqual(@as(u128, 250_000), agg.failure_latency.sum_ns);
+    try std.testing.expectEqual(@as(u64, 2), agg.failure_latency.bucketTotal());
+    agg.finalize(false);
+    try std.testing.expectEqualStrings("request_or_transport_errors", agg.validity_reason);
+}
+
+test "cluster: failed histogram must match the node's reported failures" {
+    const allocator = std.testing.allocator;
+    const endpoint = Endpoint{ .ssh_host = "127.0.0.1", .bind_ip = "127.0.0.1" };
+    var node = NodeResult{ .endpoint = endpoint, .conns = 1, .success = true };
+    var merged = metrics.LatencyHistogram{};
+    try std.testing.expect(mergeFailureHistogram(&merged, &node));
+    node.requests_failed = 1;
+    try std.testing.expect(!mergeFailureHistogram(&merged, &node));
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator,
+        \\{"stats":{"count":1,"sum_ns":50000,"min_ns":50000,"max_ns":50000},"buckets":"0:2"}
+    , .{});
+    defer parsed.deinit();
+    node.failure_latency = readFailureHistogram(allocator, parsed.value.object.get("stats"), parsed.value.object.get("buckets"));
+    try std.testing.expect(node.failure_latency == null);
+    try std.testing.expect(!mergeFailureHistogram(&merged, &node));
 }
 
 test "cluster: distributed client diagnostics sum samples and keep the worst process peak" {

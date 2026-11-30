@@ -18,10 +18,18 @@ initRunner();
 document.getElementById('lang-toggle').addEventListener('click', toggleLang);
 
 updateCiSnippets();
-fetchJobs();
 fetchClusterNodes();
 setLang(currentLanguage());
 pollStatus();
 
-setInterval(() => { void pollStatus(); }, 1000);
-setInterval(() => { void fetchJobs(); }, 3000);
+function refreshVisible() {
+  if (document.hidden) return;
+  void pollStatus();
+  if (document.getElementById('history-tab').classList.contains('active')) void fetchJobs();
+}
+
+setInterval(() => { if (!document.hidden) void pollStatus(); }, 1000);
+setInterval(() => {
+  if (!document.hidden && document.getElementById('history-tab').classList.contains('active')) void fetchJobs();
+}, 15000);
+document.addEventListener('visibilitychange', refreshVisible);

@@ -28,12 +28,23 @@ export async function loadSoakPreset() {
 export async function startBenchmark() {
   const isDistributed = document.getElementById('distributed').checked;
   const selectedNodes = getSelectedNodes();
+  const field = id => {
+    const input = document.getElementById(id);
+    return input.value === '' ? null : input.valueAsNumber;
+  };
   const payload = {
     scenario: document.getElementById('scenario').value,
     url: document.getElementById('target-url').value,
+    sut_id: document.getElementById('sut-id').value.trim() || null,
     proto: document.getElementById('proto').value,
     duration_s: parseFloat(document.getElementById('duration').value),
-    connections: parseInt(document.getElementById('concurrency').value),
+    connections: field('concurrency'),
+    warmup_s: field('warmup'),
+    streams: field('streams'),
+    thread_count: field('threads'),
+    cpu_offset: field('cpu-offset'),
+    rate_limit: field('rate'),
+    global_rate_limit: field('global-rate'),
     sla_p99_ms: parseFloat(document.getElementById('sla-p99').value),
     max_error_rate: parseFloat(document.getElementById('max-error-rate').value),
     min_qps: parseFloat(document.getElementById('min-qps').value),
@@ -45,7 +56,18 @@ export async function startBenchmark() {
   };
 
   const numericValues = [payload.duration_s, payload.connections, payload.sla_p99_ms, payload.max_error_rate, payload.min_qps];
-  if (!payload.url || numericValues.some(v => !Number.isFinite(v)) || payload.duration_s <= 0 || payload.connections < 1 || payload.sla_p99_ms < 0 || payload.max_error_rate < 0 || payload.max_error_rate > 100 || payload.min_qps < 0 || (isDistributed && selectedNodes.length === 0)) {
+  const invalidInteger = (value, min, max = Number.MAX_SAFE_INTEGER) =>
+    !Number.isSafeInteger(value) || value < min || value > max;
+  const invalidOptions = invalidInteger(payload.connections, 1) || invalidInteger(payload.streams, 1) ||
+    invalidInteger(payload.cpu_offset, 0) ||
+    (payload.thread_count !== null && invalidInteger(payload.thread_count, 1, payload.connections)) ||
+    (payload.warmup_s !== null && (!Number.isFinite(payload.warmup_s) || payload.warmup_s < 0)) ||
+    (payload.rate_limit !== null && invalidInteger(payload.rate_limit, 0, 0xffffffff)) ||
+    (payload.global_rate_limit !== null && (
+      invalidInteger(payload.global_rate_limit, Math.max(1, selectedNodes.length), 0xffffffff) ||
+      payload.rate_limit !== null || !isDistributed || payload.scenario !== 'blast' ||
+      !['h1', 'h2', 'h3'].includes(payload.proto)));
+  if (invalidOptions || !payload.url || numericValues.some(v => !Number.isFinite(v)) || payload.duration_s <= 0 || payload.connections < 1 || payload.sla_p99_ms < 0 || payload.max_error_rate < 0 || payload.max_error_rate > 100 || payload.min_qps < 0 || (isDistributed && selectedNodes.length === 0)) {
     addLog('err', t('invalid_form'));
     return;
   }
@@ -112,7 +134,9 @@ export async function pollStatus() {
     }
     if (d.running) showLiveEndpoints(d.live_endpoints, d.clock_ns, d.live_clock_out_of_budget);
     if (!d.running && state.displayedJob) void showEndpointResults(state.displayedJob);
+    const wasRunning = state.isRunning;
     state.isRunning = d.running;
+    if (wasRunning && !d.running) void fetchJobs();
     state.activeJobId = d.job_id || '';
     document.getElementById('btn-start').disabled = state.isRunning || state.submissionPending;
     document.getElementById('btn-stop').disabled = !state.isRunning || d.stopping;
@@ -173,7 +197,10 @@ export async function pollStatus() {
 }
 
 export function exportReport(fmt) {
-  window.open(`/api/export?format=${fmt}`, '_blank');
+  const id = state.displayedJob;
+  if (!id) return;
+  const file = fmt === 'prom' ? 'metrics' : 'report.html';
+  window.open('/api/v1/jobs/' + encodeURIComponent(id) + '/' + file, '_blank', 'noopener');
 }
 
 export function initRunner() {

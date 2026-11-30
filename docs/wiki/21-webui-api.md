@@ -54,9 +54,14 @@ ZLBENCH_API_TOKEN=<token> ./zig-out/bin/zlbench ui --port 8091 --host 0.0.0.0  #
 |:---|:---|:---|
 | `/api/v1/jobs` `/api/jobs` | GET | 作业列表（序列化失败显式 500，不静默回 0 字节） |
 | `/api/v1/jobs/{id}` | GET | 作业详情 |
-| `/api/v1/jobs/{id}/summary_md` | GET | 作业 Markdown 摘要 |
-| `/api/v1/jobs/{id}/report_html` | GET | 作业 HTML 报表 |
+| `/api/v1/jobs/{id}/evidence` | GET | 任务判定、请求账目、各端点指标及已保存的运行配置 |
+| `/api/v1/jobs/{id}/summary.md` | GET | 作业 Markdown 摘要 |
+| `/api/v1/jobs/{id}/report.html` | GET | 作业 HTML 报表 |
 | `/api/v1/jobs/{id}/metrics` | GET | 作业 Prometheus 指标 |
+| `/api/v1/jobs/{id}/pin` | POST | 固定已完成、样本有效且包含已保存证据的任务 |
+| `/api/v1/jobs/{id}/unpin` | POST | 解除固定。已经轮转出近期历史的任务随之从管理页移除 |
+
+固定基线保存在 `ZLBENCH_JOB_STORE` 路径加 `.baselines.json` 的独立文件中，最多 32 条，手动解除前不参与近期历史轮转。任务列表返回 `baseline_pinned` 和 `archived_only`，固定任务仍使用原 ID 读取详情、导出或重跑。
 
 ### 3.4 指标导出
 
@@ -110,9 +115,19 @@ Authorization: Bearer <token>
 | `sla_p99_ms` | float | 50 | P99 延迟上限（SLA 门禁） |
 | `protocol` | string | auto | h1/h2/h3/ws/grpc |
 | `streams` | int | 1 | 每连接并发流（H2/H3） |
+| `thread_count` | int | 自动 | worker 数，分布式时每个端点按所得连接数设上限 |
+| `warmup_s` | int/float/null | 自动 | 预热秒数，`0` 显式关闭预热 |
+| `cpu_offset` | int | 0 | 在允许的 CPU 列表中的绑核偏移 |
+| `rate_limit` | int/null | 不限速 | 单机或每个端点的目标 QPS |
+| `global_rate_limit` | int/null | 未设置 | 分布式 H1/H2/H3 吞吐任务的总目标 QPS。按端点均分，余量按顺序分配，至少覆盖端点数，与 `rate_limit` 互斥 |
+| `sut_id` | string/null | 未设置 | 操作方填写的被测服务构建 ID，最多 128 字节，用于历史版本对照 |
 | `method` | string | GET | HTTP 方法 |
 | `headers` | string[] | — | 自定义请求头 |
 | `body` | string | — | 请求体 |
+
+这些发压参数也支持异步提交，随任务保存并用于历史重跑。`/evidence` 返回 `evidence`、`nodes` 和 `run_config`。HTML 与 Markdown 导出附带同一份证据。旧历史缺少完整终态快照时，`evidence.report` 为 `null`。
+
+历史页可选择同版本复跑、发压端版本或被测服务版本。版本对照要求两边提供 `sut_id`，并检查声明的变化是否与逐端点发压二进制指纹相符。三组同负载、同绑核和同版本组合的有效配对后，页面汇总 QPS、p99 和每次完成请求的 CPU 中位数及最小、最大值。
 
 ### 4.2 响应
 

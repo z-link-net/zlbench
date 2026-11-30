@@ -1,7 +1,11 @@
 import { addLog, escapeHtml, metric, writeApi } from './core.js';
-import { renderEndpointTable, terminalEndpoints } from './endpoints.js';
+import { fetchJobEvidence, renderEndpointTable, summarizeJobEvidence, terminalEndpoints } from './endpoints.js';
 import { onLanguageChange, t } from './i18n.js';
 import { state } from './state.js';
+
+const historyPageSize = 12;
+let historyPage = 0;
+const pairs = [];
 
 export async function fetchJobs() {
   if (state.historyLoading) return;
@@ -9,8 +13,11 @@ export async function fetchJobs() {
   try {
     const resp = await fetch('/api/v1/jobs', { signal: AbortSignal.timeout(3000) });
     if (!resp.ok) throw new Error(resp.status);
-    const snapshot = await resp.json();
+    const body = await resp.text();
+    if (!state.historyFailed && body === state.historyResponse) return;
+    const snapshot = JSON.parse(body);
     if (!Array.isArray(snapshot)) throw new Error('Invalid history response');
+    state.historyResponse = body;
     state.historyJobs = snapshot;
     state.historyFailed = false;
     renderHistory();
@@ -53,13 +60,22 @@ export function renderHistory() {
   const result = document.getElementById('history-state').value;
   const since = document.getElementById('history-since').value;
   const sinceMs = since ? new Date(since + 'T00:00:00').getTime() : 0;
-  const jobs = state.historyJobs.slice().reverse().filter(job =>
+  const pinnedOnly = document.getElementById('history-pinned').checked;
+  const filtered = state.historyJobs.slice().sort((a, b) =>
+    b.created_at_s - a.created_at_s || b.job_id.localeCompare(a.job_id, undefined, { numeric: true })).filter(job =>
+    (!pinnedOnly || job.baseline_pinned) &&
     (!query || [job.project, job.job_id, job.target_url].some(v => (v || '').toLowerCase().includes(query))) &&
     (!protocol || job.protocol === protocol) && (!result || historyResult(job) === result) &&
     (!sinceMs || job.created_at_s * 1000 >= sinceMs) && (!endpoint || endpointIds(job).includes(endpoint)));
+  const pages = Math.max(1, Math.ceil(filtered.length / historyPageSize));
+  historyPage = Math.min(historyPage, pages - 1);
+  const jobs = filtered.slice(historyPage * historyPageSize, (historyPage + 1) * historyPageSize);
+  document.getElementById('history-page').textContent = t('history_page', { page: historyPage + 1, pages });
+  document.getElementById('history-prev').disabled = historyPage === 0;
+  document.getElementById('history-next').disabled = historyPage + 1 >= pages;
   document.getElementById('job-count-badge').textContent = state.historyJobs.length;
   document.getElementById('history-feedback').textContent = state.historyFailed ? t('history_fetch_failed') :
-    t('history_count', { shown: jobs.length, total: state.historyJobs.length });
+    t('history_count', { shown: filtered.length, total: state.historyJobs.length });
   const tbody = document.getElementById('jobs-table-body');
   if (!jobs.length) {
     const message = state.historyJobs.length ? 'history_no_matches' : 'empty_jobs';
@@ -78,7 +94,8 @@ export function renderHistory() {
       const validity = j.sample_valid === null ? 'PENDING' : (j.sample_valid ? 'VALID' : `INVALID: ${escapeHtml(j.validity_reason || 'unknown')}`);
       const safeId = encodeURIComponent(j.job_id);
       return `<tr>
-      <td style="font-family: monospace; color: var(--cyan);">${escapeHtml(j.job_id)}</td>
+      <td style="font-family: monospace; color: var(--cyan);">${escapeHtml(j.job_id)}
+        ${j.baseline_pinned ? '<br><small>' + escapeHtml(t('history_baseline_saved')) + '</small>' : ''}</td>
       <td>${escapeHtml(j.created_at_s > 0 ? new Date(j.created_at_s * 1000).toLocaleString() : '—')}</td>
       <td><strong>${escapeHtml(j.project)}</strong></td>
       <td style="color: var(--text-muted);">${escapeHtml(j.target_url)}</td>
@@ -91,6 +108,8 @@ export function renderHistory() {
       <td>${validity}</td>
       <td>
         <div class="row-actions">
+          ${j.baseline_pinned || (j.status === 'COMPLETED' && j.sample_valid === true)
+            ? `<button type="button" class="action-link" data-action="baseline-pin" data-job-id="${escapeHtml(j.job_id)}">${escapeHtml(t(j.baseline_pinned ? 'history_unpin' : 'history_pin'))}</button>` : ''}
           <a class="action-link" href="/api/v1/jobs/${safeId}/summary.md" target="_blank" rel="noopener" title="Markdown">${escapeHtml(t('row_markdown'))}</a>
           <a class="action-link" href="/api/v1/jobs/${safeId}/report.html" target="_blank" rel="noopener" title="HTML">${escapeHtml(t('row_html'))}</a>
           <a class="action-link" href="/api/v1/jobs/${safeId}/metrics" target="_blank" rel="noopener" title="Metrics">${escapeHtml(t('row_metrics'))}</a>
@@ -105,6 +124,25 @@ export function renderHistory() {
   }
   updateHistoryComparisonOptions();
   renderHistoryComparison();
+  void renderPairs();
+}
+
+async function toggleBaseline(button) {
+  const job = state.historyJobs.find(row => row.job_id === button.dataset.jobId);
+  if (!job) return;
+  if (job.archived_only && !window.confirm(t('history_unpin_confirm'))) return;
+  const path = '/api/v1/jobs/' + encodeURIComponent(job.job_id) + (job.baseline_pinned ? '/unpin' : '/pin');
+  button.disabled = true;
+  try {
+    const resp = await writeApi(path, { method: 'POST', signal: AbortSignal.timeout(5000) });
+    const result = await resp.json();
+    if (!resp.ok) throw new Error(result.message || String(resp.status));
+    await fetchJobs();
+  } catch (error) {
+    document.getElementById('history-feedback').textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
 }
 
 export async function reviewEndpoints(jobId) {
@@ -113,15 +151,15 @@ export async function reviewEndpoints(jobId) {
   const status = document.getElementById('history-endpoint-status');
   panel.hidden = false;
   status.textContent = jobId + ' · ' + t('history_endpoint_loading');
+  const summary = document.getElementById('history-job-evidence');
+  summary.textContent = '';
   renderEndpointTable('history-endpoint-table', []);
   panel.scrollIntoView({ block: 'nearest' });
   try {
-    const response = await fetch('/api/v1/jobs/' + encodeURIComponent(jobId) + '/endpoints',
-      { signal: AbortSignal.timeout(3000) });
-    if (!response.ok) throw new Error(response.status);
-    const nodes = await response.json();
+    const { evidence, nodes } = await fetchJobEvidence(jobId);
     if (state.historyReportId !== jobId) return;
     status.textContent = jobId + ' · ' + t(nodes?.length ? 'endpoints_title' : 'history_endpoint_empty');
+    summary.textContent = summarizeJobEvidence(evidence);
     renderEndpointTable('history-endpoint-table', terminalEndpoints(nodes));
   } catch {
     if (state.historyReportId === jobId) status.textContent = jobId + ' · ' + t('history_endpoint_failed');
@@ -209,6 +247,10 @@ export function reviewRun(jobId) {
     jobId + ' · ' + spec.project,
     t('th_target_url') + ' · ' + spec.target_url,
     spec.scenario + ' · ' + spec.protocol + ' · ' + t('th_conns') + ' ' + spec.concurrency + ' · ' + spec.duration_s + ' s',
+    t('history_threads') + ' ' + (spec.thread_count ?? '—') + ' · ' + t('label_streams') + ' ' + (spec.streams ?? 1),
+    t('label_warmup') + ' ' + (spec.warmup_s ?? 'auto') + ' · ' + t('label_cpu_offset') + ' ' + (spec.cpu_offset ?? 0),
+    t('label_rate') + ' ' + (spec.rate_limit ?? '—') + ' · ' + t('label_global_rate') + ' ' + (spec.global_rate_limit ?? '—'),
+    t('label_sut_id') + ' · ' + (spec.sut_id || '—'),
     'DNS ' + spec.dns_resolver + ' · TLS ' + spec.verify_tls + ' · IPv6 ' + spec.prefer_ipv6,
     t('history_transport') + ' · ' + run.transport + (run.agent_port ? ':' + run.agent_port : '') + (run.ssh_bind_ip ? ' · ' + run.ssh_bind_ip : ''),
     t('history_node') + ' · ' + (spec.nodes.length ? spec.nodes.join(', ') : t('local_node')),
@@ -247,12 +289,13 @@ export async function rerunJob() {
 }
 
 function updateHistoryComparisonOptions() {
-  const completed = state.historyJobs.filter(job => job.status === 'COMPLETED').reverse();
+  const completed = state.historyJobs.filter(job => job.status === 'COMPLETED').sort((a, b) =>
+    Number(b.baseline_pinned) - Number(a.baseline_pinned) || b.created_at_s - a.created_at_s);
   for (const id of ['history-baseline', 'history-candidate']) {
     const select = document.getElementById(id);
     const selected = select.value;
     const options = [new Option(t('history_choose'), '')];
-    for (const job of completed) options.push(new Option(`${job.job_id} · ${job.project}`, job.job_id));
+    for (const job of completed) options.push(new Option(`${job.baseline_pinned ? "★ " : ""}${job.job_id} · ${job.project}`, job.job_id));
     if (select.options.length === options.length && options.every((option, i) =>
       option.value === select.options[i].value && option.text === select.options[i].text)) continue;
     select.replaceChildren(...options);
@@ -260,22 +303,16 @@ function updateHistoryComparisonOptions() {
   }
 }
 
-function renderHistoryComparison() {
-  const baseline = state.historyJobs.find(job => job.job_id === document.getElementById('history-baseline').value);
-  const candidate = state.historyJobs.find(job => job.job_id === document.getElementById('history-candidate').value);
-  const panel = document.getElementById('history-comparison');
-  panel.hidden = !baseline || !candidate;
-  if (panel.hidden) return;
-  if (baseline === candidate) {
-    panel.textContent = t('history_choose_distinct');
-    return;
-  }
-
-  const haveSavedConfigs = Boolean(baseline.run_config?.spec && candidate.run_config?.spec);
-  const configurationFields = [
+function comparisonConfiguration() {
+  return [
     [t('scenario_label'), job => job.run_config?.spec.scenario ?? job.scenario],
     [t('history_requested_proto'), job => job.run_config?.spec.protocol],
     [t('history_threads'), job => job.run_config?.spec.thread_count],
+    [t('label_warmup'), job => job.run_config?.spec.warmup_s],
+    [t('label_streams'), job => job.run_config?.spec.streams],
+    [t('label_cpu_offset'), job => job.run_config?.spec.cpu_offset],
+    [t('label_rate'), job => job.run_config?.spec.rate_limit],
+    [t('label_global_rate'), job => job.run_config?.spec.global_rate_limit],
     [t('label_dns_resolver'), job => job.run_config?.spec.dns_resolver],
     [t('label_verify_tls'), job => job.run_config?.spec.verify_tls],
     [t('label_ipv6'), job => job.run_config?.spec.prefer_ipv6],
@@ -290,12 +327,34 @@ function renderHistoryComparison() {
     [t('soak_endpoint_qps'), job => job.run_config?.spec.soak_settings?.endpoint_min_qps],
     [t('soak_rss_limit'), job => job.run_config?.spec.soak_settings?.max_rss_growth_pct],
   ];
+}
+
+function workloadKey(job) {
+  return JSON.stringify([job.target_url, job.protocol, job.concurrency, job.scenario,
+    job.run_config?.spec.duration_s ?? job.duration_s,
+    ...comparisonConfiguration().map(([, value]) => value(job))]);
+}
+
+function renderHistoryComparison() {
+  const baseline = state.historyJobs.find(job => job.job_id === document.getElementById('history-baseline').value);
+  const candidate = state.historyJobs.find(job => job.job_id === document.getElementById('history-candidate').value);
+  const panel = document.getElementById('history-comparison');
+  panel.hidden = !baseline || !candidate;
+  if (panel.hidden) return;
+  if (baseline === candidate) {
+    panel.textContent = t('history_choose_distinct');
+    return;
+  }
+
+  const haveSavedConfigs = Boolean(baseline.run_config?.spec && candidate.run_config?.spec);
+  const configurationFields = comparisonConfiguration();
   const fields = [
     [t('th_target_url'), job => job.target_url],
     [t('th_protocol'), job => job.protocol],
     [t('th_conns'), job => job.concurrency],
     [t('label_duration'), job => (job.run_config?.spec.duration_s ?? job.duration_s) + ' s'],
     ...configurationFields,
+    [t('label_sut_id'), job => job.run_config?.spec.sut_id],
     [t('th_sample_valid'), job => job.sample_valid === true ? historyResult(job) : job.validity_reason || '—'],
     ['QPS', job => metric(job.qps, 1)],
     ['P99', job => metric(job.p99_ms, 2, ' ms')],
@@ -303,30 +362,148 @@ function renderHistoryComparison() {
   ];
   const rows = fields.map(([name, value]) =>
     `<tr><th scope="row">${escapeHtml(name)}</th><td>${escapeHtml(value(baseline) ?? '—')}</td><td>${escapeHtml(value(candidate) ?? '—')}</td></tr>`).join('');
-  const differs = ['target_url', 'protocol', 'concurrency', 'scenario']
-    .some(key => baseline[key] !== candidate[key]) ||
-    (baseline.run_config?.spec.duration_s ?? baseline.duration_s) !== (candidate.run_config?.spec.duration_s ?? candidate.duration_s) ||
-    (haveSavedConfigs && configurationFields.some(([, value]) => value(baseline) !== value(candidate)));
+  const differs = haveSavedConfigs && workloadKey(baseline) !== workloadKey(candidate);
   panel.innerHTML = `<p>${escapeHtml(t(differs ? 'history_different' : haveSavedConfigs ? 'history_saved_match' : 'history_raw'))}</p>
     <table class="jobs-table"><thead><tr><th></th>
       <th scope="col">${escapeHtml(baseline.job_id)}</th><th scope="col">${escapeHtml(candidate.job_id)}</th>
     </tr></thead><tbody>${rows}</tbody></table>`;
+  const verdict = panel.querySelector('p');
+  if (differs || !haveSavedConfigs) return;
+  if (baseline.sample_valid !== true || candidate.sample_valid !== true) {
+    verdict.textContent = t('compare_invalid');
+    return;
+  }
+  verdict.textContent = t('compare_loading');
+  const mode = document.getElementById("history-compare-mode").value;
+  void Promise.all([fetchJobEvidence(baseline.job_id), fetchJobEvidence(candidate.job_id)])
+    .then(([a, b]) => {
+      if (!verdict.isConnected) return;
+      const reason = compareEvidence(a, b, mode);
+      if (reason) {
+        verdict.textContent = t(reason);
+        return;
+      }
+      const change = (reference, value) => reference > 0 ? metric(100 * (value / reference - 1), 2, '%') : '—';
+      verdict.textContent = t('compare_delta', {
+        qps: change(baseline.qps, candidate.qps), p99: change(baseline.p99_ms, candidate.p99_ms),
+        baseCpu: metric(workerCpu(a), 2), candidateCpu: metric(workerCpu(b), 2),
+      });
+    }).catch(() => { if (verdict.isConnected) verdict.textContent = t('compare_missing'); });
+}
+
+const workerCpu = sample => sample.evidence.report.generator.worker_cpu_sum_ns /
+    sample.evidence.report.requests_completed / 1000;
+const affinity = nodes => nodes.map(node => [node.host, node.bind_ip, node.worker_cpu_ids]);
+const builds = nodes => nodes.map(node => node.generator?.binary_sha256);
+
+function compareEvidence(a, b, mode) {
+  const reports = [a.evidence.report, b.evidence.report];
+  if (reports.some(report => !report || !report.requests_completed || !report.generator?.cpu_sampled_workers ||
+      !report.client_samples) || !a.nodes?.length || !b.nodes?.length) return 'compare_missing';
+  if (reports.some(report => report.requests_inflight || report.requests_aborted_at_stop ||
+      report.requests_drained_failed || report.client_softnet_drops || report.client_saturation === 'critical')) return 'compare_invalid';
+  const validAffinity = nodes => nodes.every(node => node.worker_cpu_ids?.length && node.worker_cpu_ids.every(Number.isInteger));
+  if (!validAffinity(a.nodes) || !validAffinity(b.nodes)) return 'compare_missing';
+  if (JSON.stringify(affinity(a.nodes)) !== JSON.stringify(affinity(b.nodes))) return 'compare_affinity';
+  const paced = [...a.nodes, ...b.nodes].filter(node => node.target_rate_qps > 0);
+  if (paced.some(node => !(node.duration_s > 0) ||
+      Math.abs(node.requests_sent / node.duration_s / node.target_rate_qps - 1) > 0.02)) return 'compare_rate';
+  const aBuilds = builds(a.nodes);
+  const bBuilds = builds(b.nodes);
+  if ([...aBuilds, ...bBuilds].some(hash => typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash))) return 'compare_build_missing';
+  const sameBuild = JSON.stringify(aBuilds) === JSON.stringify(bBuilds);
+  const aSut = a.run_config?.spec.sut_id || '';
+  const bSut = b.run_config?.spec.sut_id || '';
+  if (mode !== 'repeat' && (!aSut || !bSut)) return 'compare_sut_missing';
+  if (mode === 'generator' ? aSut !== bSut || sameBuild :
+      !sameBuild || (mode === 'sut' ? aSut === bSut : aSut !== bSut)) return 'compare_factor';
+  if ([...a.nodes, ...b.nodes].some(node => node.client_softnet_drops == null || !node.client_samples)) return 'compare_missing';
+  return '';
+}
+
+function addPair() {
+  const a = document.getElementById('history-baseline').value;
+  const b = document.getElementById('history-candidate').value;
+  const panel = document.getElementById('history-pairs');
+  if (!a || !b || a === b || pairs.some(pair => pair.includes(a) || pair.includes(b)) || pairs.length >= 16) {
+    panel.hidden = false;
+    panel.textContent = t('compare_pair_error');
+    return;
+  }
+  pairs.push([a, b]);
+  void renderPairs();
+}
+
+let pairsRevision = 0;
+async function renderPairs() {
+  const revision = ++pairsRevision;
+  const panel = document.getElementById('history-pairs');
+  panel.hidden = pairs.length === 0;
+  if (panel.hidden) return;
+  panel.textContent = t('compare_loading');
+  const mode = document.getElementById('history-compare-mode').value;
+  const rows = await Promise.all(pairs.map(async ([a, b]) => {
+    const left = state.historyJobs.find(job => job.job_id === a);
+    const right = state.historyJobs.find(job => job.job_id === b);
+    const row = { label: `${a} → ${b}` };
+    if (!left?.run_config || !right?.run_config) return { ...row, reason: 'compare_missing' };
+    if (left.sample_valid !== true || right.sample_valid !== true) return { ...row, reason: 'compare_invalid' };
+    if (workloadKey(left) !== workloadKey(right)) return { ...row, reason: 'history_different' };
+    try {
+      const [before, after] = await Promise.all([fetchJobEvidence(a), fetchJobEvidence(b)]);
+      const reason = compareEvidence(before, after, mode);
+      if (reason) return { ...row, reason };
+      const key = JSON.stringify([workloadKey(left), affinity(before.nodes), builds(before.nodes), builds(after.nodes),
+        before.run_config.spec.sut_id, after.run_config.spec.sut_id]);
+      return { ...row, key, before: [left.qps, left.p99_ms, workerCpu(before)],
+        after: [right.qps, right.p99_ms, workerCpu(after)] };
+    } catch {
+      return { ...row, reason: 'compare_missing' };
+    }
+  }));
+  if (revision !== pairsRevision) return;
+  const group = rows.find(row => row.key)?.key;
+  const valid = rows.filter(row => row.key && row.key === group);
+  const range = values => {
+    values.sort((a, b) => a - b);
+    const center = (values[Math.floor((values.length - 1) / 2)] + values[Math.floor(values.length / 2)]) / 2;
+    return `${metric(center, 2)} (${metric(values[0], 2)}–${metric(values.at(-1), 2)})`;
+  };
+  const table = valid.length >= 3 ? `<table class="jobs-table">
+    <thead><tr><th>${escapeHtml(t('compare_median_range'))}</th><th>${escapeHtml(t('history_baseline'))}</th>
+      <th>${escapeHtml(t('history_candidate'))}</th></tr></thead><tbody>
+    ${['QPS', 'p99 (ms)', 'CPU (µs/req)'].map((label, i) => `<tr><th>${escapeHtml(label)}</th>
+      <td>${range(valid.map(row => row.before[i]))}</td><td>${range(valid.map(row => row.after[i]))}</td></tr>`).join('')}
+    </tbody></table>` : '';
+  panel.innerHTML = `<p>${escapeHtml(t(valid.length >= 3 ? 'compare_group' : 'compare_group_pending', { count: valid.length }))}</p>
+    <ul>${rows.map(row => `<li>${escapeHtml(row.label)} · ${escapeHtml(t(row.reason ||
+      (row.key === group ? 'compare_pair_valid' : 'compare_group_mismatch')))}</li>`).join('')}</ul>${table}`;
 }
 
 export function initHistory() {
   document.getElementById('history-search').addEventListener('input', renderHistory);
   document.getElementById('history-since').addEventListener('input', renderHistory);
-  for (const id of ['history-protocol', 'history-state', 'history-node']) {
-    document.getElementById(id).addEventListener('change', renderHistory);
+  for (const id of ['history-protocol', 'history-state', 'history-node', 'history-pinned']) {
+    document.getElementById(id).addEventListener('change', () => { historyPage = 0; renderHistory(); });
   }
   for (const id of ['history-baseline', 'history-candidate']) {
     document.getElementById(id).addEventListener('change', renderHistoryComparison);
+  }
+  document.getElementById('history-compare-mode').addEventListener('change', () => {
+    renderHistoryComparison();
+    void renderPairs();
+  });
+  document.getElementById('history-pair-add').addEventListener('click', addPair);
+  document.getElementById('history-pair-clear').addEventListener('click', () => { pairs.length = 0; void renderPairs(); });
+  for (const [id, delta] of [['history-prev', -1], ['history-next', 1]]) {
+    document.getElementById(id).addEventListener('click', () => { historyPage += delta; renderHistory(); });
   }
   document.getElementById('history-rerun-start').addEventListener('click', rerunJob);
   document.getElementById('jobs-table-body').addEventListener('click', event => {
     const button = event.target.closest('[data-action]');
     if (!button) return;
     if (button.dataset.action === 'review-endpoints') reviewEndpoints(button.dataset.jobId);
+    else if (button.dataset.action === 'baseline-pin') void toggleBaseline(button);
     else if (button.dataset.action === 'review-run') reviewRun(button.dataset.jobId);
     else if (button.dataset.action === 'review-soak') reviewSoak(button.dataset.jobId);
   });

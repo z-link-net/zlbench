@@ -39,6 +39,7 @@ pub const ReportMetadata = struct {
     sla_verdict: []const u8 = "PASS",
     sla_pass: bool = true,
     stability: ?Stability = null,
+    evidence_json: ?[]const u8 = null,
     /// 可复现环境元数据（P3-1）。为空时不输出该段，保持旧报表格式兼容。
     environment: ?*const environ.Environment = null,
     /// 区间时序采样（P3-2）。len < 2 时不画折线——两个点画不出趋势。

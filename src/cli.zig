@@ -206,9 +206,11 @@ pub const Config = struct {
     pipeline: usize = 1,
     proto: Protocol = .auto,
     rate_limit: u32 = 0,
+    global_rate_limit: ?u32 = null,
     show_latency: bool = false,
     json_output: bool = false,
     cpu_offset: usize = 0,
+    collect_worker_affinity: bool = false,
     method: []const u8 = "GET",
     headers: []const []const u8 = &.{},
     data: ?[]const u8 = null,
@@ -395,6 +397,7 @@ pub const Config = struct {
         var headers_list: std.ArrayListUnmanaged([]const u8) = .empty;
         errdefer headers_list.deinit(allocator);
         var method_explicit = false;
+        var rate_explicit = false;
 
         var i: usize = start_idx;
         var raw_url: ?[]const u8 = null;
@@ -549,6 +552,11 @@ pub const Config = struct {
                 i += 1;
                 if (i >= args.len) return error.MissingArgumentValue;
                 config.rate_limit = try std.fmt.parseInt(u32, args[i], 10);
+                rate_explicit = true;
+            } else if (std.mem.eql(u8, arg, "--global-rate")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.global_rate_limit = try std.fmt.parseInt(u32, args[i], 10);
             } else if (std.mem.eql(u8, arg, "--nodes")) {
                 i += 1;
                 if (i >= args.len) return error.MissingArgumentValue;
@@ -822,6 +830,14 @@ pub const Config = struct {
             std.debug.print("Error: --verify-tls is not supported for HTTP/3 (the QUIC TLS stack performs no certificate validation)\n", .{});
             return error.InvalidArgument;
         }
+        if (config.global_rate_limit) |rate| {
+            if (rate == 0 or rate_explicit or !config.distributed or config.subcommand != .run or
+                (config.proto != .h1 and config.proto != .h2 and config.proto != .h3))
+            {
+                std.debug.print("Error: --global-rate requires a positive QPS for distributed H1/H2/H3 run and cannot be combined with --rate\n", .{});
+                return error.InvalidGlobalRate;
+            }
+        }
 
         return config;
     }
@@ -913,7 +929,8 @@ pub const Config = struct {
             \\  -p, --proto <h1|h2|h3|ws|grpc> Explicit protocol (default: auto from scheme/port)
             \\      --h1 / --h2 / --h3 / --ws / --grpc Shorthand for protocol choice
             \\  -6, --ipv6, -4, --ipv4         Force IPv6 or IPv4 address family preference
-            \\  -r, --rate <int>           Rate limit in QPS (0 = unlimited / full blast)
+            \\  -r, --rate <int>           QPS limit per endpoint (0 = unlimited)
+            \\      --global-rate <int>    Total QPS limit for distributed H1/H2/H3 run
             \\      --latency              Print detailed percentile latency table
             \\      --tolerate-errors      Keep counting but relax fail-closed gating
             \\      --json                 Output machine-readable JSON metrics report
@@ -1229,6 +1246,19 @@ test "cli: Config subcommand ladder parsing" {
     try std.testing.expectEqual(@as(usize, 10000), cfg.gradients.?[2]);
     try std.testing.expectEqual(@as(f64, 3.0), cfg.cooldown_s.?);
     try std.testing.expectEqual(@as(f64, 5.0), cfg.duration_s);
+}
+
+test "cli: global rate requires a distributed HTTP run and excludes per-endpoint rate" {
+    const allocator = std.testing.allocator;
+    const url = "http://127.0.0.1/";
+    var cfg = try Config.parseArgs(allocator, &.{ "zlbench", "run", "-D", "--global-rate", "61", url });
+    defer cfg.deinit(allocator);
+    try std.testing.expectEqual(@as(?u32, 61), cfg.global_rate_limit);
+    try std.testing.expectEqual(@as(u32, 0), cfg.rate_limit);
+    try std.testing.expectError(error.InvalidGlobalRate, Config.parseArgs(allocator, &.{ "zlbench", "--global-rate", "61", url }));
+    try std.testing.expectError(error.InvalidGlobalRate, Config.parseArgs(allocator, &.{ "zlbench", "-D", "--global-rate", "0", url }));
+    try std.testing.expectError(error.InvalidGlobalRate, Config.parseArgs(allocator, &.{ "zlbench", "-D", "--global-rate", "61", "--rate", "0", url }));
+    try std.testing.expectError(error.InvalidGlobalRate, Config.parseArgs(allocator, &.{ "zlbench", "-D", "--rate", "10", "--global-rate", "61", url }));
 }
 
 test "cli: Config subcommand soak parsing" {

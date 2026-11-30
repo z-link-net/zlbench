@@ -69,6 +69,18 @@ pub const ProgressSample = struct {
     /// 内核计数累计值：软中断丢包 / TCP 重传（用于客户端饱和判定）
     softnet_drops: u64 = 0,
     retrans_segs: u64 = 0,
+
+    pub fn saturationSample(self: ProgressSample) saturation.Sample {
+        return .{
+            .interval_s = self.interval_s,
+            .delta_requests = self.delta_requests,
+            .cpu_pct = self.cpu_pct,
+            .rss_kb = self.rss_kb,
+            .fds = self.fds,
+            .softnet_drops = self.softnet_drops,
+            .retrans_segs = self.retrans_segs,
+        };
+    }
 };
 
 /// 区间采样回调。soak 用它把「每个区间重跑一次引擎」改成
@@ -156,15 +168,7 @@ pub const SampleRecorder = struct {
         if (self.telemetry) |sink| {
             if (s.latency_histogram) |hist| sink.emitHistogram(row, hist) else sink.emit(row);
         }
-        if (self.monitor) |m| m.observe(.{
-            .interval_s = s.interval_s,
-            .delta_requests = s.delta_requests,
-            .cpu_pct = s.cpu_pct,
-            .rss_kb = s.rss_kb,
-            .fds = s.fds,
-            .softnet_drops = s.softnet_drops,
-            .retrans_segs = s.retrans_segs,
-        });
+        if (self.monitor) |m| m.observe(s.saturationSample());
         if (self.keep) self.rows.append(self.allocator, row) catch {
             self.dropped_rows += 1;
         };
@@ -462,7 +466,7 @@ pub fn runEngineWithHook(
 
     const duration_ns: u64 = @intFromFloat(config.duration_s * 1_000_000_000.0);
     const start_time = time.nanoTimestamp();
-    const measurement_wall_ns = if (hook != null) time.wallNs() else 0;
+    const measurement_wall_ns = time.wallNs();
     const end_time = start_time + duration_ns;
     measurement_start_ns.store(start_time, .release);
     measurement_end_ns.store(end_time, .release);
@@ -639,6 +643,18 @@ pub fn runEngineWithHook(
 
     const measured_duration = @as(f64, @floatFromInt(measured_end - start_time)) / 1_000_000_000.0;
     var agg = metrics.AggregatedMetrics.aggregate(worker_metrics, measured_duration, config.connections, config.streams, config.tolerate_errors);
+    agg.target_rate_qps = config.rate_limit;
+    if (measurement_wall_ns != 0) {
+        agg.measurement_start_unix_ns = measurement_wall_ns;
+        agg.measurement_end_unix_ns = measurement_wall_ns +| (measured_end - start_time);
+    }
+    agg.generator.available_cpu_count = @import("../stats/affinity.zig").availableCount();
+    if (config.collect_worker_affinity) {
+        const cpu_ids = try allocator.alloc(?u16, workers.len);
+        for (workers, cpu_ids) |w, *id| id.* = w.pinned_cpu;
+        agg.worker_cpu_ids = cpu_ids;
+        agg.generator.binary_sha256 = @import("../stats/environ.zig").executableSha256();
+    }
     agg.drain_duration_s = @as(f64, @floatFromInt(time.nanoTimestamp() - measured_end)) / 1_000_000_000.0;
     if (aborted or stopRequested(config)) markCancelled(&agg);
     return agg;

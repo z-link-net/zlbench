@@ -8,8 +8,16 @@ const std = @import("std");
 /// `ktime_get_ts64` / `__x64_sys_clock_gettime` 顶进 perf 前几名。
 /// 本模块只被 link_libc 的二进制编译（见 build.zig）。
 pub fn nanoTimestamp() u64 {
+    return readClock(.MONOTONIC);
+}
+
+pub fn threadCpuNs() u64 {
+    return readClock(.THREAD_CPUTIME_ID);
+}
+
+inline fn readClock(clock: std.c.clockid_t) u64 {
     var ts: std.c.timespec = undefined;
-    if (std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts) != 0) return 0;
+    if (std.c.clock_gettime(clock, &ts) != 0) return 0;
     const sec = if (@hasField(std.c.timespec, "sec")) ts.sec else ts.tv_sec;
     const nsec = if (@hasField(std.c.timespec, "nsec")) ts.nsec else ts.tv_nsec;
     return @as(u64, @intCast(sec)) * 1_000_000_000 + @as(u64, @intCast(nsec));

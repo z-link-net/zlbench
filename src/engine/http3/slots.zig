@@ -14,6 +14,7 @@ pub const StreamSlot = struct {
     sched_ns: u64 = 0,
     active: bool = false,
     measured: bool = false,
+    first_packet_sent: bool = false,
     recv_offset: u64 = 0,
     // 该流已送入 ngtcp2 的请求流字节数（HEADERS+DATA 前缀+body，见 req_stream）
     offered: usize = 0,
@@ -27,6 +28,7 @@ pub fn prepareStreamSlot(slot: *StreamSlot, stream_id: i64, start_ns: u64, sched
     slot.sched_ns = sched_ns;
     slot.active = true;
     slot.measured = measured;
+    slot.first_packet_sent = measured;
     slot.recv_offset = 0;
     slot.offered = 0;
 }
@@ -38,14 +40,14 @@ pub fn retireStreamSlot(slot: *StreamSlot, allocator: std.mem.Allocator) void {
     slot.response.deinit(allocator);
 }
 
-pub fn completeStreamSlot(slot: *StreamSlot, status: u16, now: u64, m: *metrics.WorkerMetrics, allocator: std.mem.Allocator) bool {
+pub fn completeStreamSlot(slot: *StreamSlot, status: u16, now: u64, m: *metrics.WorkerMetrics, allocator: std.mem.Allocator, reason: metrics.H3FailureReason) bool {
     if (!slot.active) return false;
     if (slot.measured) {
-        const latency_ns = now - slot.start_ns;
-        const latency_co_ns = if (slot.sched_ns > 0 and now >= slot.sched_ns) now - slot.sched_ns else latency_ns;
+        const latency_ns = now -| slot.start_ns;
         if (status == 0) {
-            m.recordFailureAtWithCo(latency_ns, latency_co_ns, now);
+            m.recordH3FailureAt(latency_ns, now, reason, slot.recv_offset != 0);
         } else {
+            const latency_co_ns = if (slot.sched_ns > 0 and now >= slot.sched_ns) now - slot.sched_ns else latency_ns;
             m.recordCompletionAtWithCo(status, latency_ns, latency_co_ns, now);
         }
     }
@@ -69,9 +71,26 @@ test "slots: HTTP/3 FIN and close duplicate terminal callback counts once" {
     var slot = StreamSlot{};
     prepareStreamSlot(&slot, 0, 10, 10, true, std.testing.allocator);
     var m = metrics.WorkerMetrics{ .measurement_active = true };
-    try std.testing.expect(completeStreamSlot(&slot, 200, 20, &m, std.testing.allocator));
-    try std.testing.expect(!completeStreamSlot(&slot, 0, 21, &m, std.testing.allocator));
+    try std.testing.expect(completeStreamSlot(&slot, 200, 20, &m, std.testing.allocator, .response_protocol));
+    try std.testing.expect(!completeStreamSlot(&slot, 0, 21, &m, std.testing.allocator, .stream_closed));
     try std.testing.expectEqual(@as(u64, 1), m.requests_completed);
     try std.testing.expectEqual(@as(u64, 0), m.requests_failed);
     try std.testing.expectEqual(@as(u64, 1), m.latency.count);
+}
+
+test "slots: drain diagnostics follow the terminal timestamp and preserve the first reason" {
+    const a = std.testing.allocator;
+    var m = metrics.WorkerMetrics{ .measurement_active = true, .measurement_end_ns = 20 };
+    var slot = StreamSlot{};
+    prepareStreamSlot(&slot, 0, 10, 10, true, a);
+    try std.testing.expect(completeStreamSlot(&slot, 0, 19, &m, a, .response_protocol));
+    prepareStreamSlot(&slot, 4, 10, 10, true, a);
+    slot.recv_offset = 3;
+    try std.testing.expect(completeStreamSlot(&slot, 0, 20, &m, a, .stream_closed));
+    try std.testing.expect(!completeStreamSlot(&slot, 0, 21, &m, a, .response_protocol));
+    try std.testing.expectEqual(@as(u64, 1), m.requests_failed);
+    try std.testing.expectEqual(@as(u64, 1), m.requests_drained_failed);
+    try std.testing.expectEqual(@as(u64, 1), m.generator.h3_drain_failures.stream_closed);
+    try std.testing.expectEqual(@as(u64, 1), m.generator.h3_drain_failures.response_started);
+    try std.testing.expectEqual(@as(u64, 0), m.generator.h3_drain_failures.response_protocol);
 }

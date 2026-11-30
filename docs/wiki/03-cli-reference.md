@@ -45,7 +45,8 @@ zlbench 的参数解析集中在 `src/cli.zig`（`Config.parseArgs`），场景�
 | `-d, --duration <time>` | 10s | 压测时长，支持 `10s` / `30s` / `2m` / `1h` |
 | `--warmup <time>` | 0 | 计时测量前的预热时长 |
 | `--timeout <time>` | 10s | 每连接空闲超时 |
-| `-r, --rate <int>` | 0 | QPS 限速（0 = 全速 blast） |
+| `-r, --rate <int>` | 0 | 每发压端点的 QPS 限速（0 = 全速） |
+| `--global-rate <int>` | — | `run -D` 的 H1/H2/H3 全局 QPS 限速，与 `--rate` 互斥 |
 | `--max-conns / --max-concurrency <int>` | | adaptive/capacity 并发上限 |
 | `--init-concurrency <int>` | 100 | adaptive 起始并发 |
 | `-g, --gradients <list>` | | ladder 并发梯度，逗号分隔（如 `5000,10000,20000`） |
@@ -55,6 +56,24 @@ zlbench 的参数解析集中在 `src/cli.zig`（`Config.parseArgs`），场景�
 | `--step-duration <time>` | 2s | adaptive 每步探测时长 |
 | `--backoff <float>` | 0.75 | adaptive 退化时的乘性回退比 |
 | `--max-steps <int>` | | 探测最大步数 |
+
+全局 QPS 配额均分给本轮选中的端点，整数余量依次分配给前几个端点。全局配额必须至少等于端点数。单机 `--rate` 作用于整个本地发压进程。
+
+`--json` 的 `offered_load` 输出目标、窗口实发和欠发 QPS。实发沿用协议引擎的 `requests_sent` 记账边界。H1/H2/H3 的 `generator` 包含测量窗口内最忙 worker 的平均 CPU 占用和最大派发延迟，分布式结果在 `nodes` 中保留端点诊断。H3 还记录每轮连接扫描和发送推进调用，以及截止和结束时的首包未提交、UDP 待发包、等待响应和已开始收响应的数量。UDP 项以包为单位，流项以请求为单位。
+
+`failed_latency_stats` 和 `failed_latency_buckets` 记录测量窗内失败请求的原始分布。分布式结果会合并各端点的失败直方图，样本数须等于 `requests_failed`。H1/H2/H3 单机报告的 `measurement_start_unix_ns` 是测量开始的 Unix 时间，`measurement_end_unix_ns` 由开始时间加单调时钟测量时长得到。
+
+H3 的 `h3_scan_productive` 和 `h3_scan_no_udp` 分别统计连接扫描中推进后有或没有 UDP 数据报成功提交的次数。两项之和等于 `h3_connections_driven`。`h3_udp_datagrams_sent` 还包含事件回调等其他路径在测量窗内提交的数据报。
+
+`generator.h3_udp_batches` 统计测量窗内的 UDP 系统调用。用 `h3_udp_datagrams_sent / send_calls` 和 `recv_datagrams / recv_calls` 算每次调用实际收发的包数，分母包含空轮询和失败调用。`send_attempted_datagrams` 包含重复提交，`send_retry_calls` 统计重试上次未完成提交的调用。`send_partial_calls`、`send_eagain_calls`、`send_eintr_calls` 和 `send_error_calls` 分列部分提交及 syscall 错误。`recv_eagain_calls` 单列空轮询，`recv_error_calls` 统计其余接收错误。排空阶段的 UDP 调用不进入这些计数。
+
+`generator.h3_drain_failures` 为 `requests_drained_failed` 中的 H3 请求标注原因及失败前是否收到响应流字节。原因计数与阶段计数各自守恒。尚未成功提交首包的请求由 `h3_at_cutoff` 和 `h3_at_stop` 快照记录。
+
+`send_batch_sizes` 和 `recv_batch_sizes` 分别记录每次发送尝试提交的包数和每次成功接收返回的包数，下标 0 对应 1 包，下标 15 对应 16 包。发送分布包含重试和失败调用，接收分布只纳入收到数据报的调用。
+
+H1/H2/H3 的 `--cpu-offset` 按 affinity 掩码中可用 CPU 的顺序偏移。JSON 的 `worker_cpu_ids` 按 worker 编号记录实际绑核结果，`null` 表示未能确认绑定。分布式报告在各 `nodes` 项内记录。进程 CPU 饱和阈值按可用 CPU 数量计算，单个 worker 在足够长的测量窗口持续跑满也会触发饱和判定。
+
+H3 报告保留 `client_retrans_segs` 作为宿主 TCP 诊断，H3 饱和判定使用 CPU、softnet 丢包和文件描述符指标。QUIC 的建连、超时和读写错误仍计入请求有效性判定。
 
 ### 协议与地址族
 

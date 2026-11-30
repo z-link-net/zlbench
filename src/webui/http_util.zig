@@ -191,10 +191,8 @@ pub fn authorized(req: []const u8) bool {
 pub fn sendHtmlResponse(fd: c_int, content: []const u8, is_head: bool) !void {
     var header_buf: [256]u8 = undefined;
     const header = try std.fmt.bufPrint(&header_buf, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{content.len});
-    _ = c.send(fd, header.ptr, header.len, 0);
-    if (!is_head) {
-        _ = c.send(fd, content.ptr, content.len, 0);
-    }
+    try sendResponseBytes(fd, header);
+    if (!is_head) try sendResponseBytes(fd, content);
 }
 
 /// 发送静态文件响应（支持任意 Content-Type，用于 CSS/JS/图片等）
@@ -222,11 +220,11 @@ pub fn sendJsonResponse(fd: c_int, status_code: u16, json_content: []const u8) !
         else => "Bad Request",
     };
     const header = try std.fmt.bufPrint(&header_buf, "HTTP/1.1 {d} {s}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ status_code, status_text, json_content.len });
-    try sendJsonBytes(fd, header);
-    try sendJsonBytes(fd, json_content);
+    try sendResponseBytes(fd, header);
+    try sendResponseBytes(fd, json_content);
 }
 
-fn sendJsonBytes(fd: c_int, bytes: []const u8) !void {
+pub fn sendResponseBytes(fd: c_int, bytes: []const u8) !void {
     var remaining = bytes;
     while (remaining.len != 0) {
         const sent = c.send(fd, remaining.ptr, remaining.len, c.MSG_NOSIGNAL);

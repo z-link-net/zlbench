@@ -265,7 +265,123 @@ pub const HistogramSnapshot = struct {
 };
 
 /// 单 Worker 线程私有指标（无需锁）
+pub const H3Pending = struct {
+    sampled_workers: u64 = 0,
+    first_packet_unsent: u64 = 0,
+    udp_pending_packets: u64 = 0,
+    awaiting_response: u64 = 0,
+    response_started: u64 = 0,
+    oldest_request_age_ns: u64 = 0,
+
+    pub fn merge(self: *H3Pending, other: H3Pending) void {
+        self.sampled_workers += other.sampled_workers;
+        self.first_packet_unsent += other.first_packet_unsent;
+        self.udp_pending_packets += other.udp_pending_packets;
+        self.awaiting_response += other.awaiting_response;
+        self.response_started += other.response_started;
+        self.oldest_request_age_ns = @max(self.oldest_request_age_ns, other.oldest_request_age_ns);
+    }
+};
+
+pub const H3FailureReason = enum { timeout, connection_closed, stream_closed, response_protocol, quic_protocol };
+
+pub const H3DrainFailures = struct {
+    timeout: u64 = 0,
+    connection_closed: u64 = 0,
+    stream_closed: u64 = 0,
+    response_protocol: u64 = 0,
+    quic_protocol: u64 = 0,
+    awaiting_response: u64 = 0,
+    response_started: u64 = 0,
+
+    fn record(self: *H3DrainFailures, reason: H3FailureReason, response_started: bool) void {
+        switch (reason) {
+            inline else => |tag| @field(self, @tagName(tag)) += 1,
+        }
+        if (response_started) self.response_started += 1 else self.awaiting_response += 1;
+    }
+
+    fn merge(self: *H3DrainFailures, other: H3DrainFailures) void {
+        inline for (std.meta.fields(H3DrainFailures)) |field| {
+            @field(self, field.name) += @field(other, field.name);
+        }
+    }
+};
+
+pub const h3_udp_batch_capacity = 16;
+
+pub const H3UdpBatches = struct {
+    send_calls: u64 = 0,
+    send_attempted_datagrams: u64 = 0,
+    send_partial_calls: u64 = 0,
+    send_eagain_calls: u64 = 0,
+    send_eintr_calls: u64 = 0,
+    send_error_calls: u64 = 0,
+    send_retry_calls: u64 = 0,
+    recv_calls: u64 = 0,
+    recv_datagrams: u64 = 0,
+    recv_eagain_calls: u64 = 0,
+    recv_error_calls: u64 = 0,
+    send_batch_sizes: [h3_udp_batch_capacity]u64 = @splat(0),
+    recv_batch_sizes: [h3_udp_batch_capacity]u64 = @splat(0),
+
+    fn merge(self: *H3UdpBatches, other: H3UdpBatches) void {
+        inline for (std.meta.fields(H3UdpBatches)) |field| {
+            const dst = &@field(self, field.name);
+            const src = @field(other, field.name);
+            if (field.type == u64) {
+                dst.* += src;
+            } else {
+                for (dst, src) |*count, n| count.* += n;
+            }
+        }
+    }
+};
+
+pub const GeneratorMetrics = struct {
+    binary_sha256: ?[64]u8 = null,
+    available_cpu_count: ?usize = null,
+    cpu_sampled_workers: u64 = 0,
+    worker_cpu_sum_ns: u64 = 0,
+    worker_cpu_max_pct: f64 = 0,
+    busiest_worker_id: ?usize = null,
+    busiest_worker_window_s: f64 = 0,
+    dispatch_lag_max_ns: u64 = 0,
+    h3_connections_scanned: u64 = 0,
+    h3_connections_driven: u64 = 0,
+    h3_scan_productive: u64 = 0,
+    h3_scan_no_udp: u64 = 0,
+    h3_udp_datagrams_sent: u64 = 0,
+    h3_udp_batches: H3UdpBatches = .{},
+    h3_drain_failures: H3DrainFailures = .{},
+    h3_at_cutoff: H3Pending = .{},
+    h3_at_stop: H3Pending = .{},
+
+    pub fn merge(self: *GeneratorMetrics, other: GeneratorMetrics) void {
+        self.cpu_sampled_workers += other.cpu_sampled_workers;
+        self.worker_cpu_sum_ns += other.worker_cpu_sum_ns;
+        if (other.busiest_worker_id != null and
+            (self.busiest_worker_id == null or other.worker_cpu_max_pct > self.worker_cpu_max_pct))
+        {
+            self.worker_cpu_max_pct = other.worker_cpu_max_pct;
+            self.busiest_worker_id = other.busiest_worker_id;
+            self.busiest_worker_window_s = other.busiest_worker_window_s;
+        }
+        self.dispatch_lag_max_ns = @max(self.dispatch_lag_max_ns, other.dispatch_lag_max_ns);
+        self.h3_connections_scanned += other.h3_connections_scanned;
+        self.h3_connections_driven += other.h3_connections_driven;
+        self.h3_scan_productive += other.h3_scan_productive;
+        self.h3_scan_no_udp += other.h3_scan_no_udp;
+        self.h3_udp_datagrams_sent += other.h3_udp_datagrams_sent;
+        self.h3_udp_batches.merge(other.h3_udp_batches);
+        self.h3_drain_failures.merge(other.h3_drain_failures);
+        self.h3_at_cutoff.merge(other.h3_at_cutoff);
+        self.h3_at_stop.merge(other.h3_at_stop);
+    }
+};
+
 pub const WorkerMetrics = struct {
+    generator: GeneratorMetrics = .{},
     requests_sent: u64 = 0,
     requests_completed: u64 = 0,
     requests_failed: u64 = 0,
@@ -302,6 +418,7 @@ pub const WorkerMetrics = struct {
 
     // 令牌桶限速（Worker 私有，无需锁）。rate_limit_per_worker == 0 表示不限速。
     rate_limit_per_worker: f64 = 0,
+    rate_refill_slack: f64 = 0,
     rate_tokens: f64 = 0,
     rate_last_ns: u64 = 0,
     rate_expected_emit_ns: u64 = 0,
@@ -312,7 +429,7 @@ pub const WorkerMetrics = struct {
     // 处于"等待令牌"状态的连接数，供 Worker 空闲时主动 retry
     awaiting_rate_count: u64 = 0,
 
-    /// 补充令牌桶（按自上次调用以来的墙钟时间线性补充，1s 突发上限）
+    /// 补充令牌桶（按单调时钟线性补充，突发容量见 rateBurstCapacity）。
     pub fn refillRateTokens(self: *WorkerMetrics) void {
         self.refillRateTokensAt(time.nanoTimestamp());
     }
@@ -328,9 +445,16 @@ pub const WorkerMetrics = struct {
         self.rate_tokens += elapsed_s * self.rate_limit_per_worker;
         // 突发上限取 10ms 配额（至少 1 个请求）。把上限固定为「1 个请求」会让
         // 高速率场景每轮事件循环只能派发 1 个请求，实测严重欠发且延迟分布失真。
-        const burst = rateBurstCapacity(self.rate_limit_per_worker);
+        const burst = self.rateBurstCapacity();
         if (self.rate_tokens > burst) self.rate_tokens = burst;
         self.rate_last_ns = now;
+    }
+
+    pub fn nextRateTokenNs(self: *const WorkerMetrics, now: u64) u64 {
+        if (self.rate_limit_per_worker == 0 or self.rate_tokens >= 1.0) return now;
+        const base = if (self.rate_last_ns == 0) now else self.rate_last_ns;
+        const wait_ns: u64 = @intFromFloat(@ceil((1.0 - self.rate_tokens) * 1_000_000_000.0 / self.rate_limit_per_worker));
+        return @max(now, base +| wait_ns);
     }
 
     /// 尝试获取 1 个请求令牌；成功返回 true 并扣减。不限速时恒为 true。
@@ -362,16 +486,23 @@ pub const WorkerMetrics = struct {
     /// 长时间运行后实际速率持续低于设定值（越欠越多）。
     pub fn refundRequestTokens(self: *WorkerMetrics, count: usize) void {
         if (self.rate_limit_per_worker == 0) return;
-        const burst = rateBurstCapacity(self.rate_limit_per_worker);
+        const burst = self.rateBurstCapacity();
         self.rate_tokens = @min(burst, self.rate_tokens + @as(f64, @floatFromInt(count)));
         const interval_ns = @as(u64, @intFromFloat(1_000_000_000.0 / self.rate_limit_per_worker));
         const back = interval_ns *| @as(u64, @intCast(count));
         self.rate_expected_emit_ns -|= back;
     }
 
-    /// 令牌桶突发容量：10ms 配额，下限 1 个请求（速率低于 100/s 时退化为逐个派发）。
-    fn rateBurstCapacity(rate_per_worker: f64) f64 {
-        return @max(1.0, rate_per_worker * 0.01);
+    /// 令牌桶突发容量为 10ms 配额，低速时保留少量不足一个令牌的唤醒余量。
+    fn rateBurstCapacity(self: *const WorkerMetrics) f64 {
+        return @max(1.0, self.rate_limit_per_worker * 0.01) + self.rate_refill_slack;
+    }
+
+    pub fn recordRequestSent(self: *WorkerMetrics, dispatch_ns: u64, sched_ns: u64) void {
+        self.requests_sent += 1;
+        if (self.rate_limit_per_worker > 0 and sched_ns != 0) {
+            self.generator.dispatch_lag_max_ns = @max(self.generator.dispatch_lag_max_ns, dispatch_ns -| sched_ns);
+        }
     }
 
     pub fn recordCompletion(self: *WorkerMetrics, status: u16, latency_ns: u64) void {
@@ -414,6 +545,13 @@ pub const WorkerMetrics = struct {
 
     pub fn recordFailureAt(self: *WorkerMetrics, latency_ns: u64, terminal_ns: u64) void {
         self.recordFailureAtWithCo(latency_ns, latency_ns, terminal_ns);
+    }
+
+    pub fn recordH3FailureAt(self: *WorkerMetrics, latency_ns: u64, now: u64, reason: H3FailureReason, response_started: bool) void {
+        if (self.measurement_end_ns != 0 and now >= self.measurement_end_ns) {
+            self.generator.h3_drain_failures.record(reason, response_started);
+        }
+        self.recordFailureAt(latency_ns, now);
     }
 
     pub fn recordFailureAtWithCo(self: *WorkerMetrics, latency_ns: u64, latency_co_ns: u64, terminal_ns: u64) void {
@@ -482,13 +620,34 @@ pub const WorkerMetrics = struct {
     }
 };
 
+const OfferedLoad = struct {
+    target_qps: ?u64,
+    sent_qps: ?f64,
+    shortfall_qps: ?f64,
+};
+
+fn offeredLoad(target_qps: u64, sent: u64, duration_s: f64) OfferedLoad {
+    const has_window = std.math.isFinite(duration_s) and duration_s > 0;
+    const sent_qps: ?f64 = if (has_window) @as(f64, @floatFromInt(sent)) / duration_s else null;
+    return .{
+        .target_qps = if (target_qps > 0) target_qps else null,
+        .sent_qps = sent_qps,
+        .shortfall_qps = if (target_qps > 0 and sent_qps != null)
+            @max(0, @as(f64, @floatFromInt(target_qps)) - sent_qps.?)
+        else
+            null,
+    };
+}
+
 /// 分布式单个 endpoint/节点的明细快照（供 --json 的 "nodes" 数组与报表消费）。
 ///
 /// 内存所有权：host/bind_ip 借用 ZlbenchConfig 内部字符串（其生命周期覆盖到
-/// main.zig 打印完成，runDistributed 只拷贝这些切片、不拥有它们）；error_msg 是
-/// runDistributed dupe 出来的**独立所有权**，必须经 AggregatedMetrics.freePerNode 释放。
+/// main.zig 打印完成，runDistributed 只拷贝这些切片、不拥有它们）；error_msg
+/// 和 worker_cpu_ids 由 AggregatedMetrics.freeReportDetails 释放。
 /// 单机路径与非采集路径下整份数组不存在（per_node == null），不产生任何堆占用。
 pub const PerNodeMetric = struct {
+    generator: ?GeneratorMetrics = null,
+    worker_cpu_ids: ?[]?u16 = null,
     host: []const u8,
     bind_ip: []const u8,
     conns: usize,
@@ -496,6 +655,7 @@ pub const PerNodeMetric = struct {
     qps: f64,
     p99_ms: f64,
     duration_s: f64 = 0.0,
+    target_rate_qps: u64 = 0,
     drain_duration_s: f64 = 0.0,
     requests_sent: u64,
     requests_completed: u64,
@@ -509,6 +669,7 @@ pub const PerNodeMetric = struct {
     errors_timeout: u64,
     errors_read_write: u64,
     client_samples: u64 = 0,
+    client_softnet_drops: ?u64 = null,
     client_cpu_pct_peak: f64 = 0.0,
     client_saturation: []const u8 = "none",
     error_msg: ?[]const u8,
@@ -550,6 +711,10 @@ fn quoteJsonField(buf: []u8, s: []const u8) ?[]const u8 {
 
 /// 聚合所有 Worker 线程后的全局统计报表
 pub const AggregatedMetrics = struct {
+    generator: GeneratorMetrics = .{},
+    worker_cpu_ids: ?[]?u16 = null,
+    measurement_start_unix_ns: ?u64 = null,
+    measurement_end_unix_ns: ?u64 = null,
     total_workers: usize = 0,
     concurrency: usize = 0,
     streams_per_conn: usize = 1,
@@ -585,6 +750,7 @@ pub const AggregatedMetrics = struct {
     handshake_avg_ms: f64 = 0.0,
 
     qps: f64 = 0.0,
+    target_rate_qps: u64 = 0,
     /// 仅下行（bytes_received）吞吐，保留旧口径兼容既有报表与门禁脚本。
     throughput_mb_s: f64 = 0.0,
     /// 双向吞吐（bytes_sent + bytes_received）。上传型负载只看下行会严重低估带宽。
@@ -621,6 +787,7 @@ pub const AggregatedMetrics = struct {
 
         var hs_sum: u128 = 0;
         for (workers) |*w| {
+            agg.generator.merge(w.generator);
             agg.requests_sent += w.requests_sent;
             agg.requests_completed += w.requests_completed;
             agg.requests_failed += w.requests_failed;
@@ -675,13 +842,14 @@ pub const AggregatedMetrics = struct {
         }
     }
 
-    /// 释放 runDistributed 挂进来的 per-node 明细（error_msg 的 dupe + 数组本身）。
-    /// host/bind_ip 是借用 config 的字符串，不在此释放；单机路径 per_node==null 时为空操作。
-    /// 只有显式开启 collect_per_node 的调用方（run -D --json 主路径）会持有堆，必须调用本函数。
-    pub fn freePerNode(self: *AggregatedMetrics, allocator: std.mem.Allocator) void {
+    /// 释放选配的绑核明细和节点报表；节点 host/bind_ip 借用配置。
+    pub fn freeReportDetails(self: *AggregatedMetrics, allocator: std.mem.Allocator) void {
+        if (self.worker_cpu_ids) |ids| allocator.free(ids);
+        self.worker_cpu_ids = null;
         const nodes = self.per_node orelse return;
         for (nodes) |*n| {
             if (n.error_msg) |m| allocator.free(m);
+            if (n.worker_cpu_ids) |ids| allocator.free(ids);
         }
         allocator.free(nodes);
         self.per_node = null;
@@ -847,14 +1015,18 @@ pub const AggregatedMetrics = struct {
         const co_mean_ms = if (self.latency_co.count > 0) @as(f64, @floatFromInt(self.latency_co.meanNs())) / 1_000_000.0 else 0.0;
 
         // 稀疏桶串（典型 100~300 个非零桶 ≈ 2~4KB）需要独立缓冲，
-        // 合并进 json_buf 后上限抬到 64KB，溢出时仍 fail-closed 不输出 JSON。
+        // 成功与失败桶分别编码。预留失败直方图的空间，溢出时仍 fail-closed。
         var bucket_buf: [24 * 1024]u8 = undefined;
         const buckets_str = self.latency.writeSparseBuckets(&bucket_buf);
+        // 每项最多 4 位索引、20 位计数和两个分隔符。
+        var failed_bucket_buf: [LatencyHistogram.BUCKET_COUNT * 26]u8 = undefined;
+        const failed_buckets = self.failure_latency.writeSparseBuckets(&failed_bucket_buf);
+        const failed_min_ns = if (self.failure_latency.count > 0) self.failure_latency.min_ns else 0;
         const lat_min_ns: u64 = if (self.latency.count > 0) self.latency.min_ns else 0;
 
         // 单次 bufPrint 最多接受 32 个参数，字段一多必须分段写进同一缓冲。
         // 任一段溢出都 fail-closed（不输出半个 JSON，让门禁看到空输出而失败）。
-        var json_buf: [65536]u8 = undefined;
+        var json_buf: [106 * 1024]u8 = undefined;
         var n: usize = 0;
 
         const part1 = std.fmt.bufPrint(json_buf[n..],
@@ -919,13 +1091,18 @@ pub const AggregatedMetrics = struct {
             self.client_rss_kb_peak,
             self.client_fds_peak,
         }) catch {
-            std.debug.print("FATAL: printJson overflow writing part1 (cap 65536B); emitting no JSON — gate must fail-closed.\n", .{});
+            std.debug.print("FATAL: printJson overflow writing part1; emitting no JSON — gate must fail-closed.\n", .{});
             return;
         };
         n += part1.len;
 
         const part2 = std.fmt.bufPrint(json_buf[n..],
             \\  "drain_duration_s": {d:.3},
+            \\  "offered_load": {f},
+            \\  "generator": {f},
+            \\  "worker_cpu_ids": {f},
+            \\  "measurement_start_unix_ns": {f},
+            \\  "measurement_end_unix_ns": {f},
             \\  "requests_drained_completed": {d},
             \\  "requests_drained_failed": {d},
             \\  "requests_drained_non_2xx": {d},
@@ -949,6 +1126,11 @@ pub const AggregatedMetrics = struct {
             \\
         , .{
             self.drain_duration_s,
+            std.json.fmt(offeredLoad(self.target_rate_qps, self.requests_sent, self.duration_s), .{}),
+            std.json.fmt(self.generator, .{}),
+            std.json.fmt(self.worker_cpu_ids, .{}),
+            std.json.fmt(self.measurement_start_unix_ns, .{}),
+            std.json.fmt(self.measurement_end_unix_ns, .{}),
             self.requests_drained_completed,
             self.requests_drained_failed,
             self.requests_drained_non_2xx,
@@ -968,7 +1150,7 @@ pub const AggregatedMetrics = struct {
             p999_ms,
             max_ms,
         }) catch {
-            std.debug.print("FATAL: printJson overflow writing part2 (cap 65536B); emitting no JSON — gate must fail-closed.\n", .{});
+            std.debug.print("FATAL: printJson overflow writing part2; emitting no JSON — gate must fail-closed.\n", .{});
             return;
         };
         n += part2.len;
@@ -984,7 +1166,9 @@ pub const AggregatedMetrics = struct {
             \\    "max": {d:.3}
             \\  }},
             \\  "latency_stats": {{ "count": {d}, "sum_ns": {d}, "min_ns": {d}, "max_ns": {d} }},
-            \\  "latency_buckets": "{s}"
+            \\  "latency_buckets": "{s}",
+            \\  "failed_latency_stats": {{ "count": {d}, "sum_ns": {d}, "min_ns": {d}, "max_ns": {d} }},
+            \\  "failed_latency_buckets": "{s}"
         , .{
             co_min_ms,
             co_mean_ms,
@@ -998,14 +1182,18 @@ pub const AggregatedMetrics = struct {
             lat_min_ns,
             self.latency.max_ns,
             buckets_str,
+            self.failure_latency.count,
+            self.failure_latency.sum_ns,
+            failed_min_ns,
+            self.failure_latency.max_ns,
+            failed_buckets,
         }) catch {
-            std.debug.print("FATAL: printJson overflow writing part3 (cap 65536B); emitting no JSON — gate must fail-closed.\n", .{});
+            std.debug.print("FATAL: printJson overflow writing part3; emitting no JSON — gate must fail-closed.\n", .{});
             return;
         };
         n += part3.len;
 
         // per-node 明细数组（仅分布式采集路径非空）。单机路径不进入此分支，
-        // 保持既有 JSON 字段集合完全不变，向后兼容既有 CI 消费方。
         if (self.per_node) |nodes| {
             if (nodes.len > 0) {
                 const nh = std.fmt.bufPrint(json_buf[n..], ",\n  \"nodes\": [\n", .{}) catch {
@@ -1036,7 +1224,7 @@ pub const AggregatedMetrics = struct {
                         std.debug.print("FATAL: printJson node error_msg too long; emitting no JSON — gate must fail-closed.\n", .{});
                         return;
                     }) else "null";
-                    const obj = std.fmt.bufPrint(json_buf[n..], "    {{ \"host\": {s}, \"bind_ip\": {s}, \"conns\": {d}, \"success\": {}, \"qps\": {d:.2}, \"p99_ms\": {d:.3}, \"duration_s\": {d:.3}, \"drain_duration_s\": {d:.3}, \"requests_sent\": {d}, \"requests_completed\": {d}, \"requests_failed\": {d}, \"requests_aborted_at_stop\": {d}, \"requests_drained_completed\": {d}, \"requests_drained_failed\": {d}, \"requests_drained_non_2xx\": {d}, \"status_2xx\": {d}, \"errors_connect\": {d}, \"errors_timeout\": {d}, \"errors_read_write\": {d}, \"client_samples\": {d}, \"client_cpu_pct_peak\": {d:.1}, \"client_saturation\": \"{s}\", \"error_msg\": {s} }}", .{
+                    const obj = std.fmt.bufPrint(json_buf[n..], "    {{ \"host\": {s}, \"bind_ip\": {s}, \"conns\": {d}, \"success\": {}, \"qps\": {d:.2}, \"p99_ms\": {d:.3}, \"duration_s\": {d:.3}, \"drain_duration_s\": {d:.3}, \"offered_load\": {f}, \"generator\": {f}, \"worker_cpu_ids\": {f}, \"requests_sent\": {d}, \"requests_completed\": {d}, \"requests_failed\": {d}, \"requests_aborted_at_stop\": {d}, \"requests_drained_completed\": {d}, \"requests_drained_failed\": {d}, \"requests_drained_non_2xx\": {d}, \"status_2xx\": {d}, \"errors_connect\": {d}, \"errors_timeout\": {d}, \"errors_read_write\": {d}, \"client_samples\": {d}, \"client_cpu_pct_peak\": {d:.1}, \"client_saturation\": \"{s}\", \"error_msg\": {s} }}", .{
                         host_j,
                         bind_j,
                         nd.conns,
@@ -1045,6 +1233,9 @@ pub const AggregatedMetrics = struct {
                         nd.p99_ms,
                         nd.duration_s,
                         nd.drain_duration_s,
+                        std.json.fmt(offeredLoad(nd.target_rate_qps, nd.requests_sent, nd.duration_s), .{}),
+                        std.json.fmt(nd.generator, .{}),
+                        std.json.fmt(nd.worker_cpu_ids, .{}),
                         nd.requests_sent,
                         nd.requests_completed,
                         nd.requests_failed,
@@ -1074,14 +1265,14 @@ pub const AggregatedMetrics = struct {
             }
         }
 
-        // 根对象收尾：part3 以 "latency_buckets" 行（含结尾换行）结束，这里补 '}'。
+        // 根对象收尾：part3 以 "failed_latency_buckets" 行（含结尾换行）结束，这里补 '}'。
         const tail = std.fmt.bufPrint(json_buf[n..], "}}\n", .{}) catch {
             std.debug.print("FATAL: printJson overflow writing closing brace; emitting no JSON — gate must fail-closed.\n", .{});
             return;
         };
         n += tail.len;
 
-        _ = std.c.write(1, json_buf[0..n].ptr, n);
+        writeStdout(json_buf[0..n]);
     }
 };
 
@@ -1231,6 +1422,35 @@ test "metrics: tolerate-errors relaxes gating but keeps conservation" {
     try std.testing.expect(!AggregatedMetrics.aggregate(&[_]WorkerMetrics{worker}, 1, 1, 1, true).valid);
 }
 
+test "metrics: next request token follows the stored refill epoch" {
+    const ms = std.time.ns_per_ms;
+    var m = WorkerMetrics{ .rate_limit_per_worker = 200, .rate_tokens = 0.5, .rate_last_ns = 100 * ms };
+    const deadline = 102 * ms + ms / 2;
+    try std.testing.expectEqual(deadline, m.nextRateTokenNs(101 * ms));
+    try std.testing.expectEqual(deadline + ms, m.nextRateTokenNs(deadline + ms));
+    try std.testing.expect(m.tryAcquireRequestAt(deadline));
+    try std.testing.expectEqual(deadline + 5 * ms, m.nextRateTokenNs(deadline));
+}
+
+test "metrics: low rate refills preserve bounded fractional wakeup credit" {
+    const ms = std.time.ns_per_ms;
+    const epoch = 100 * ms;
+    var m = WorkerMetrics{ .rate_limit_per_worker = 17, .rate_refill_slack = 17 * 0.002, .rate_last_ns = epoch };
+    var now: u64 = epoch;
+    for (1..101) |i| {
+        const due = m.nextRateTokenNs(now);
+        now = ((due + ms - 1) / ms) * ms + ms / 4;
+        try std.testing.expect(m.tryAcquireRequestAt(now));
+        const target = epoch + @as(u64, i) * std.time.ns_per_s / 17;
+        try std.testing.expect(now >= target);
+        try std.testing.expect(now - target < 2 * ms);
+        try std.testing.expect(!m.tryAcquireRequestAt(now));
+    }
+    now += 10 * std.time.ns_per_s;
+    try std.testing.expect(m.tryAcquireRequestAt(now));
+    try std.testing.expect(!m.tryAcquireRequestAt(now));
+}
+
 test "metrics: coordinated omission records wait plus service latency when rate limited" {
     var worker = WorkerMetrics{
         .rate_limit_per_worker = 100.0, // 100 req/sec = 10ms interval
@@ -1372,7 +1592,7 @@ test "metrics: quoteJsonField escapes control chars and fails closed on overflow
     try std.testing.expect(quoteJsonField(&tiny, "toolong") == null);
 }
 
-test "metrics: freePerNode releases dupe'd error_msg and the array" {
+test "metrics: freeReportDetails releases owned per-node details" {
     const a = std.testing.allocator;
     const nodes = try a.alloc(PerNodeMetric, 2);
     nodes[0] = .{
@@ -1408,10 +1628,12 @@ test "metrics: freePerNode releases dupe'd error_msg and the array" {
         .errors_timeout = 0,
         .errors_read_write = 0,
         .error_msg = try a.dupe(u8, "ssh exec failed"),
+        .worker_cpu_ids = try a.dupe(?u16, &.{ 4, null }),
     };
-    var agg = AggregatedMetrics{ .per_node = nodes };
-    agg.freePerNode(a);
+    var agg = AggregatedMetrics{ .per_node = nodes, .worker_cpu_ids = try a.dupe(?u16, &.{72}) };
+    agg.freeReportDetails(a);
     try std.testing.expect(agg.per_node == null);
+    try std.testing.expect(agg.worker_cpu_ids == null);
     // host/bind_ip 是静态字面量、不该被 free；error_msg 的 dupe 必须归还，
     // testing.allocator 会在测试结束断言全部内存已释放（否则报泄漏）。
 }

@@ -138,6 +138,22 @@ pub fn handleClient(allocator: std.mem.Allocator, fd: c_int) !void {
         } else if (std.mem.startsWith(u8, raw_path, "/api/v1/benchmark") or std.mem.startsWith(u8, raw_path, "/api/benchmark")) {
             try serveBlockingBenchmark(allocator, fd, req);
             return;
+        } else if (std.mem.startsWith(u8, raw_path, "/api/v1/jobs/") and
+            (std.mem.endsWith(u8, raw_path, "/pin") or std.mem.endsWith(u8, raw_path, "/unpin")))
+        {
+            const pin = std.mem.endsWith(u8, raw_path, "/pin");
+            const suffix = if (pin) "/pin".len else "/unpin".len;
+            if (raw_path.len <= "/api/v1/jobs/".len + suffix) return sendNotFound(fd);
+            const id = raw_path["/api/v1/jobs/".len .. raw_path.len - suffix];
+            if (id.len == 0 or std.mem.indexOfScalar(u8, id, '/') != null) return sendNotFound(fd);
+            jobs.changeBaseline(allocator, id, if (pin) .pin else .unpin) catch |err| switch (err) {
+                error.JobNotFound => return sendNotFound(fd),
+                error.InvalidBaseline => return sendJsonResponse(fd, 409, "{\"message\":\"Only completed, valid jobs with saved evidence can be pinned\"}"),
+                error.BaselineLimit => return sendJsonResponse(fd, 409, "{\"message\":\"The baseline archive is full\"}"),
+                else => return sendJsonResponse(fd, 500, "{\"message\":\"Could not update the baseline archive\"}"),
+            };
+            try sendJsonResponse(fd, 200, if (pin) "{\"pinned\":true}" else "{\"pinned\":false}");
+            return;
         } else if (raw_path.len > "/api/v1/jobs//rerun".len and
             std.mem.startsWith(u8, raw_path, "/api/v1/jobs/") and std.mem.endsWith(u8, raw_path, "/rerun"))
         {
@@ -400,10 +416,11 @@ pub fn sendJobListJson(allocator: std.mem.Allocator, fd: c_int) !void {
     defer list.deinit(allocator);
 
     // 锁内仅拷贝紧凑的 BenchmarkJob 快照，大幅降低全局 UI 状态锁的持有时间
-    var jobs_snapshot: [jobs.MAX_JOBS]jobs.BenchmarkJob = undefined;
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const scratch = arena.allocator();
+    const baseline_records = try jobs.loadBaselines(scratch);
+    const jobs_snapshot = try scratch.alloc(BenchmarkJob, jobs.MAX_JOBS + baseline_records.len);
     var count: usize = 0;
     var start_slot: usize = 0;
     {
@@ -425,9 +442,22 @@ pub fn sendJobListJson(allocator: std.mem.Allocator, fd: c_int) !void {
         }
     }
 
+    const live_count = count;
+    for (baseline_records) |*record| {
+        for (jobs_snapshot[0..live_count]) |*job| {
+            if (std.mem.eql(u8, job.id(), record.job_id)) break;
+        } else {
+            const snapshot = &jobs_snapshot[count];
+            snapshot.* = .{};
+            if (!jobs.fillJobFromRecord(snapshot, record)) continue;
+            snapshot.run_config_json = if (record.run_config_json) |config| try scratch.dupe(u8, config) else null;
+            snapshot.endpoint_json = if (record.endpoint_json) |nodes| try scratch.dupe(u8, nodes) else null;
+            count += 1;
+        }
+    }
     try list.appendSlice(allocator, "[\n");
     for (0..count) |i| {
-        const slot_idx = (start_slot + i) % jobs.MAX_JOBS;
+        const slot_idx = if (i < live_count) (start_slot + i) % jobs.MAX_JOBS else i;
         const j = &jobs_snapshot[slot_idx];
         // P1-5: 转义用户输入字段防 JSON 注入
         const escaped_id = try escapeJsonString(allocator, j.id());
@@ -442,7 +472,10 @@ pub fn sendJobListJson(allocator: std.mem.Allocator, fd: c_int) !void {
         defer allocator.free(escaped_protocol);
         const escaped_reason = try escapeJsonString(allocator, j.validityReason());
         defer allocator.free(escaped_reason);
-        const legacy_endpoints = if (j.endpoint_json) |detail| try legacyEndpointIds(scratch, detail) else "[]";
+        const legacy_endpoints = if (j.run_config_json == null) if (j.endpoint_json) |detail| try legacyEndpointIds(scratch, detail) else "[]" else "[]";
+        const pinned = for (baseline_records) |record| {
+            if (std.mem.eql(u8, j.id(), record.job_id)) break true;
+        } else false;
         const item_str = try std.fmt.allocPrint(allocator,
             \\  {{
             \\    "job_id": "{s}",
@@ -465,6 +498,8 @@ pub fn sendJobListJson(allocator: std.mem.Allocator, fd: c_int) !void {
             \\    "error_rate_pct": {d:.2},
             \\    "run_config": {s},
             \\    "legacy_endpoint_ids": {s},
+            \\    "baseline_pinned": {any},
+            \\    "archived_only": {any},
             \\    "errors": {d}
             \\  }}{s}
             \\
@@ -489,6 +524,8 @@ pub fn sendJobListJson(allocator: std.mem.Allocator, fd: c_int) !void {
             j.error_rate_pct,
             j.run_config_json orelse "null",
             legacy_endpoints,
+            pinned,
+            i >= live_count,
             j.errors,
             if (i + 1 < count) "," else "",
         });
@@ -524,6 +561,12 @@ pub fn handleJobDetailRoute(allocator: std.mem.Allocator, fd: c_int, path: []con
     } else return sendNotFound(fd);
 
     const sub = path[prefix_len..];
+    if (std.mem.endsWith(u8, sub, "/evidence")) {
+        const id = sub[0 .. sub.len - "/evidence".len];
+        const body = (try copyJobJson(allocator, id, .evidence)) orelse return sendNotFound(fd);
+        defer allocator.free(body);
+        return sendJsonResponse(fd, 200, body);
+    }
     var id_end = sub.len;
     var is_md = false;
     var is_html = false;
@@ -552,31 +595,13 @@ pub fn handleJobDetailRoute(allocator: std.mem.Allocator, fd: c_int, path: []con
     }
     const req_id = sub[0..id_end];
 
-    jobs.global_ui_state.lock.lock();
-    var maybe_job: ?BenchmarkJob = null;
-    var soak_source: ?[]u8 = null;
-    defer if (soak_source) |source| allocator.free(source);
-    for (0..jobs.global_ui_state.job_count) |i| {
-        if (std.mem.eql(u8, jobs.global_ui_state.jobs[i].id(), req_id)) {
-            const current = &jobs.global_ui_state.jobs[i];
-            maybe_job = current.*;
-            if (is_md or is_html) {
-                if (current.soak_json) |source| {
-                    soak_source = allocator.dupe(u8, source) catch |err| {
-                        jobs.global_ui_state.lock.unlock();
-                        return err;
-                    };
-                }
-            }
-            break;
-        }
-    }
-    jobs.global_ui_state.lock.unlock();
-
-    const job = maybe_job orelse return sendNotFound(fd);
-
     var evidence_arena = std.heap.ArenaAllocator.init(allocator);
     defer evidence_arena.deinit();
+    const scratch = evidence_arena.allocator();
+    const job = (try jobs.snapshotJob(scratch, req_id)) orelse return sendNotFound(fd);
+    const evidence = if (is_md or is_html) try jobEvidenceJson(scratch, &job) else null;
+    const soak_source = job.soak_json;
+
     const stability = if (is_md or is_html) try exportStability(evidence_arena.allocator(), job, soak_source) else null;
 
     if (is_md) {
@@ -591,12 +616,13 @@ pub fn handleJobDetailRoute(allocator: std.mem.Allocator, fd: c_int, path: []con
             .duration_s = job.duration_s,
             .sla_pass = job.sla_pass,
             .stability = stability,
+            .evidence_json = evidence,
         };
         try report_mod.markdown.writeRunMarkdown(&bw, meta, &agg);
         var header_buf: [256]u8 = undefined;
         const header = try std.fmt.bufPrint(&header_buf, "HTTP/1.1 200 OK\r\nContent-Type: text/markdown; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{bw.list.items.len});
-        _ = c.send(fd, header.ptr, header.len, 0);
-        _ = c.send(fd, bw.list.items.ptr, bw.list.items.len, 0);
+        try http_util.sendResponseBytes(fd, header);
+        try http_util.sendResponseBytes(fd, bw.list.items);
         return;
     } else if (is_html) {
         var bw = report_mod.BufferWriter{ .allocator = allocator };
@@ -610,6 +636,7 @@ pub fn handleJobDetailRoute(allocator: std.mem.Allocator, fd: c_int, path: []con
             .duration_s = job.duration_s,
             .sla_pass = job.sla_pass,
             .stability = stability,
+            .evidence_json = evidence,
         };
         try report_mod.html.writeRunHtml(&bw, meta, &agg);
         try sendHtmlResponse(fd, bw.list.items, false);
@@ -629,8 +656,8 @@ pub fn handleJobDetailRoute(allocator: std.mem.Allocator, fd: c_int, path: []con
         try report_mod.prometheus.writeRunPrometheus(&bw, meta, &agg);
         var header_buf: [256]u8 = undefined;
         const header = try std.fmt.bufPrint(&header_buf, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{bw.list.items.len});
-        _ = c.send(fd, header.ptr, header.len, 0);
-        _ = c.send(fd, bw.list.items.ptr, bw.list.items.len, 0);
+        try http_util.sendResponseBytes(fd, header);
+        try http_util.sendResponseBytes(fd, bw.list.items);
         return;
     }
 
@@ -738,25 +765,62 @@ fn exportStability(allocator: std.mem.Allocator, job: BenchmarkJob, source: ?[]c
     return stability;
 }
 
-fn copyJobJson(allocator: std.mem.Allocator, id: []const u8, field: enum { endpoints, run_config, soak }) !?[]u8 {
-    const state = &jobs.global_ui_state;
-    state.lock.lock();
-    defer state.lock.unlock();
-    for (state.jobs[0..state.job_count]) |*job| {
-        if (!std.mem.eql(u8, job.id(), id)) continue;
-        const value = switch (field) {
-            .endpoints => job.endpoint_json,
-            .run_config => job.run_config_json,
-            .soak => blk: {
-                if (job.status == .RUNNING) {
+fn jobEvidenceJson(allocator: std.mem.Allocator, job: *const BenchmarkJob) ![]u8 {
+    const evidence = try std.json.Stringify.valueAlloc(allocator, .{
+        .status = job.status,
+        .sample_valid = job.sample_valid,
+        .validity_reason = job.validityReason(),
+        .sla_pass = if (job.sample_valid == true) job.overall_sla_pass orelse job.sla_pass else null,
+        .soak_verdict = job.soak_verdict,
+        .report = if (job.last_agg) |agg| .{
+            .duration_s = agg.duration_s,
+            .target_rate_qps = agg.target_rate_qps,
+            .requests_sent = agg.requests_sent,
+            .requests_completed = agg.requests_completed,
+            .requests_failed = agg.requests_failed,
+            .requests_drained_completed = agg.requests_drained_completed,
+            .requests_drained_failed = agg.requests_drained_failed,
+            .requests_drained_non_2xx = agg.requests_drained_non_2xx,
+            .requests_aborted_at_stop = agg.requests_aborted_at_stop,
+            .requests_inflight = agg.requests_inflight,
+            .errors_connect = agg.errors_connect,
+            .errors_timeout = agg.errors_timeout,
+            .errors_read_write = agg.errors_read_write,
+            .client_samples = agg.client_samples,
+            .client_softnet_drops = agg.client_softnet_drops,
+            .client_saturation = agg.client_saturation,
+            .generator = agg.generator,
+        } else null,
+    }, .{});
+    defer allocator.free(evidence);
+    return std.fmt.allocPrint(allocator, "{{\"evidence\":{s},\"nodes\":{s},\"run_config\":{s}}}", .{
+        evidence, job.endpoint_json orelse "null", job.run_config_json orelse "null",
+    });
+}
+
+fn copyJobJson(allocator: std.mem.Allocator, id: []const u8, field: enum { endpoints, run_config, soak, evidence }) !?[]u8 {
+    if (field == .soak) {
+        const state = &jobs.global_ui_state;
+        state.lock.lock();
+        defer state.lock.unlock();
+        if (state.running) {
+            if (state.latestJob()) |current| {
+                if (std.mem.eql(u8, current.id(), id)) {
                     if (state.soak) |*tracker| return try tracker.toJson(allocator);
                 }
-                break :blk job.soak_json;
-            },
-        };
-        return try allocator.dupe(u8, value orelse "null");
+            }
+        }
     }
-    return null;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const job = (try jobs.snapshotJob(arena.allocator(), id)) orelse return null;
+    const value = switch (field) {
+        .endpoints => job.endpoint_json,
+        .run_config => job.run_config_json,
+        .evidence => return try jobEvidenceJson(allocator, &job),
+        .soak => job.soak_json,
+    };
+    return try allocator.dupe(u8, value orelse "null");
 }
 
 fn requestJobStop(id: ?[]const u8) bool {
@@ -797,11 +861,20 @@ fn validateJob(allocator: std.mem.Allocator, fd: c_int, spec: jobs.ParsedJobSpec
     else if (!std.mem.eql(u8, spec.scenario, "blast") and !std.mem.eql(u8, spec.scenario, "soak"))
         "unsupported scenario for the WebUI benchmark API"
     else if (spec.invalid_options)
-        "invalid transport options or cluster node selection"
+        "invalid load, transport or cluster node options"
     else if (spec.protocol == null or spec.dns_resolver == null)
         "unsupported protocol or DNS resolver"
     else if (spec.verify_tls and spec.protocol == .h3)
         "verify_tls is unavailable for HTTP/3"
+    else if (spec.global_rate_limit != null and
+        (spec.global_rate_limit.? == 0 or spec.rate_limit != null or !spec.distributed or
+            (!std.mem.eql(u8, spec.scenario, "blast")) or
+            (spec.protocol != .h1 and spec.protocol != .h2 and spec.protocol != .h3)))
+        "global_rate_limit requires a positive rate for distributed HTTP/1.1, HTTP/2 or HTTP/3 blast and excludes rate_limit"
+    else if (spec.streams == 0 or !std.math.isFinite(spec.warmup_s orelse 0) or
+        (spec.warmup_s orelse 0) < 0 or
+        (spec.warmup_s orelse 0) + spec.duration_s >= @as(f64, @floatFromInt(@as(u64, 1) << 63)) / 1e9)
+        "invalid streams or warmup duration"
     else if (!valid_soak or spec.concurrency == 0 or threads == 0 or threads > spec.concurrency or
         !std.math.isFinite(spec.duration_s) or spec.duration_s <= 0 or
         spec.duration_s >= @as(f64, @floatFromInt(@as(u64, 1) << 63)) / 1e9 or
@@ -829,6 +902,12 @@ fn validateJob(allocator: std.mem.Allocator, fd: c_int, spec: jobs.ParsedJobSpec
         if (endpoints.len == 0) {
             try sendJsonResponse(fd, 400, "{\"status\":\"error\",\"message\":\"No matching cluster endpoints\"}");
             return false;
+        }
+        if (spec.global_rate_limit) |rate| {
+            if (rate < endpoints.len) {
+                try sendJsonResponse(fd, 400, "{\"status\":\"error\",\"message\":\"Global QPS must cover all selected endpoints\"}");
+                return false;
+            }
         }
         if (spec.concurrency < endpoints.len) {
             try sendJsonResponse(fd, 400, "{\"status\":\"error\",\"message\":\"Connections must cover all selected endpoints\"}");
@@ -863,7 +942,12 @@ fn sendScenarioPresets(allocator: std.mem.Allocator, fd: c_int) !void {
 }
 
 fn savedRun(allocator: std.mem.Allocator, spec: jobs.ParsedJobSpec) !jobs.SavedRun {
-    var result: jobs.SavedRun = .{ .spec = spec, .transport = .local };
+    const hash = @import("../stats/environ.zig").executableSha256();
+    var result: jobs.SavedRun = .{
+        .spec = spec,
+        .transport = .local,
+        .controller_sha256 = if (hash) |digest| try allocator.dupe(u8, &digest) else null,
+    };
     result.spec.thread_count = spec.threadCount();
     result.spec.nodes = &.{};
     if (!spec.distributed) return result;
@@ -1095,8 +1179,8 @@ pub fn sendExportResponse(allocator: std.mem.Allocator, fd: c_int, path: []const
         try report_mod.prometheus.writeRunPrometheus(&bw, meta, &agg);
         var header_buf: [256]u8 = undefined;
         const header = try std.fmt.bufPrint(&header_buf, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{bw.list.items.len});
-        _ = c.send(fd, header.ptr, header.len, 0);
-        _ = c.send(fd, bw.list.items.ptr, bw.list.items.len, 0);
+        try http_util.sendResponseBytes(fd, header);
+        try http_util.sendResponseBytes(fd, bw.list.items);
     } else {
         var bw = report_mod.BufferWriter{ .allocator = allocator };
         defer bw.deinit();

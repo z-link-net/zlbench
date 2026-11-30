@@ -9,6 +9,7 @@ const job_store = @import("job_store.zig");
 const http_util = @import("http_util.zig");
 const live_aggregate = @import("live_aggregate.zig");
 const soak_report = @import("soak_report.zig");
+const saturation = @import("../stats/saturation.zig");
 
 const c = @cImport({
     @cInclude("sys/types.h");
@@ -89,7 +90,12 @@ pub const BenchmarkJob = struct {
     }
 
     pub fn reportMetrics(self: *const BenchmarkJob) metrics_mod.AggregatedMetrics {
-        return self.last_agg orelse .{
+        if (self.last_agg) |stored| {
+            var agg = stored;
+            agg.validity_reason = self.validityReason();
+            return agg;
+        }
+        return .{
             .concurrency = self.concurrency,
             .duration_s = self.elapsed_s,
             .qps = self.qps,
@@ -199,6 +205,7 @@ pub fn recordOfJob(j: *const BenchmarkJob) job_store.Record {
         .p99_ms = j.p99_ms,
         .mb_s = j.mb_s,
         .error_rate_pct = j.error_rate_pct,
+        .report = j.last_agg,
         .endpoint_json = j.endpoint_json,
         .run_config_json = j.run_config_json,
         .soak_json = j.soak_json,
@@ -254,8 +261,88 @@ pub fn fillJobFromRecord(j: *BenchmarkJob, r: *const job_store.Record) bool {
         .COMPLETED => .COMPLETED,
         .CANCELLED => .CANCELLED,
     };
-    j.last_agg = null;
+    j.last_agg = r.report;
+    if (j.last_agg) |*agg| {
+        // Backed by the parsed record, whose arena is freed after recovery.
+        agg.validity_reason = "restored";
+        agg.client_saturation = if (std.mem.eql(u8, agg.client_saturation, "critical"))
+            "critical"
+        else if (std.mem.eql(u8, agg.client_saturation, "warning"))
+            "warning"
+        else
+            "none";
+        agg.per_node = null;
+        agg.worker_cpu_ids = null;
+    }
     return true;
+}
+
+const BaselineChange = enum { pin, unpin };
+var baseline_lock: FutexMutex = .{};
+
+fn baselinePath(allocator: std.mem.Allocator) ![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}.baselines.json", .{jobStorePath()});
+}
+
+pub fn loadBaselines(allocator: std.mem.Allocator) ![]job_store.Record {
+    const path = try baselinePath(allocator);
+    defer allocator.free(path);
+    return job_store.loadBaselines(allocator, path);
+}
+
+/// Caller owns the snapshot arena.
+pub fn snapshotJob(allocator: std.mem.Allocator, id: []const u8) !?BenchmarkJob {
+    {
+        global_ui_state.lock.lock();
+        defer global_ui_state.lock.unlock();
+        for (global_ui_state.jobs[0..global_ui_state.job_count]) |*job| {
+            if (!std.mem.eql(u8, job.id(), id)) continue;
+            var snapshot = job.*;
+            inline for (.{ "endpoint_json", "run_config_json", "soak_json" }) |field| {
+                if (@field(job, field)) |json| @field(snapshot, field) = try allocator.dupe(u8, json);
+            }
+            return snapshot;
+        }
+    }
+    const records = try loadBaselines(allocator);
+    defer job_store.freeRecords(allocator, records);
+    for (records) |*record| {
+        if (!std.mem.eql(u8, record.job_id, id)) continue;
+        var snapshot: BenchmarkJob = .{};
+        if (!fillJobFromRecord(&snapshot, record)) return error.InvalidBaseline;
+        inline for (.{ "endpoint_json", "run_config_json", "soak_json" }) |field| {
+            if (@field(record, field)) |json| @field(snapshot, field) = try allocator.dupe(u8, json);
+        }
+        return snapshot;
+    }
+    return null;
+}
+
+pub fn changeBaseline(allocator: std.mem.Allocator, id: []const u8, change: BaselineChange) !void {
+    baseline_lock.lock();
+    defer baseline_lock.unlock();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const path = try baselinePath(scratch);
+    const records = try job_store.loadBaselines(scratch, path);
+    var next: std.ArrayListUnmanaged(job_store.Record) = .empty;
+    for (records) |record| {
+        if (std.mem.eql(u8, record.job_id, id)) {
+            if (change == .pin) return;
+            continue;
+        }
+        try next.append(scratch, record);
+    }
+    if (change == .pin) {
+        const job = (try snapshotJob(scratch, id)) orelse return error.JobNotFound;
+        if (job.status != .COMPLETED or job.sample_valid != true or job.last_agg == null) return error.InvalidBaseline;
+        if (next.items.len >= job_store.max_baselines) return error.BaselineLimit;
+        try next.append(scratch, recordOfJob(&job));
+    } else if (next.items.len == records.len) {
+        return;
+    }
+    try job_store.writeBaselines(scratch, path, next.items);
 }
 
 /// 启动回放（评审 P2-9）：把落盘历史灌回内存队列，重启后面板不再是空白，
@@ -270,13 +357,18 @@ pub fn fillJobFromRecord(j: *BenchmarkJob, r: *const job_store.Record) bool {
 /// 归并，否则一个任务会在历史里显示成两条，且第一条还挂着过期的 RUNNING 态。
 pub fn restoreJobHistory(allocator: std.mem.Allocator) usize {
     const recs = job_store.loadTail(allocator, jobStorePath(), job_store.MAX_RESTORE) catch |err| switch (err) {
-        error.NotFound => return 0,
-        else => {
+        error.NotFound => allocator.alloc(job_store.Record, 0) catch return 0,
+        else => blk: {
             std.debug.print("WARN: 任务历史读取失败（{s}），本轮从空历史开始\n", .{@errorName(err)});
-            return 0;
+            break :blk allocator.alloc(job_store.Record, 0) catch return 0;
         },
     };
     defer job_store.freeRecords(allocator, recs);
+    const baselines = loadBaselines(allocator) catch |err| blk: {
+        std.debug.print("WARN: 基线归档读取失败（{s}）\n", .{@errorName(err)});
+        break :blk allocator.alloc(job_store.Record, 0) catch return 0;
+    };
+    defer job_store.freeRecords(allocator, baselines);
 
     jobs.global_ui_state.lock.lock();
     defer jobs.global_ui_state.lock.unlock();
@@ -286,6 +378,9 @@ pub fn restoreJobHistory(allocator: std.mem.Allocator) usize {
     var filled: usize = 0;
     var skipped: usize = 0;
     var max_seq: usize = 1000;
+    for (baselines) |record| {
+        if (job_store.seqOf(record.job_id)) |sq| max_seq = @max(max_seq, @as(usize, @intCast(sq)));
+    }
     for (recs) |*r| {
         // 同 id 已有条目 → 就地覆盖（记录按旧→新遍历，后写的终态自然胜出）
         var target: ?*BenchmarkJob = null;
@@ -317,10 +412,8 @@ pub fn restoreJobHistory(allocator: std.mem.Allocator) usize {
         if (job_store.seqOf(r.job_id)) |sq| max_seq = @max(max_seq, @as(usize, @intCast(sq)));
     }
     // id 续接：重启后新任务不能复用历史里出现过的 job_id
-    if (filled > 0) {
-        jobs.global_ui_state.next_id = max_seq + 1;
-        jobs.global_ui_state.next_slot = filled % MAX_JOBS;
-    }
+    jobs.global_ui_state.next_id = max_seq + 1;
+    jobs.global_ui_state.next_slot = filled % MAX_JOBS;
     if (skipped > 0) std.debug.print("WARN: 任务历史有 {d} 条字段超长被跳过（未截断）\n", .{skipped});
     return filled;
 }
@@ -363,6 +456,7 @@ pub fn putFixedField(dst: []u8, len: *usize, src: []const u8) bool {
 
 pub fn jobSpecTooLong(spec: ParsedJobSpec) ?[]const u8 {
     const proto = comptime std.mem.zeroes(BenchmarkJob);
+    if (spec.sut_id) |id| if (id.len > 128) return "sut_id";
     if (spec.target_url.len > proto.target_url_buf.len) return "target_url";
     if (spec.project.len > proto.project_buf.len) return "project";
     if (spec.scenario.len > proto.scenario_buf.len) return "scenario";
@@ -388,6 +482,13 @@ fn prepareConfig(allocator: std.mem.Allocator, spec: ParsedJobSpec) !cli.Config 
     var cfg = cli.Config{
         .connections = concurrency,
         .duration_s = spec.duration_s,
+        .warmup_s = spec.warmup_s orelse 0,
+        .warmup_explicit = spec.warmup_s != null,
+        .streams = spec.streams,
+        .rate_limit = spec.rate_limit orelse 0,
+        .global_rate_limit = spec.global_rate_limit,
+        .cpu_offset = spec.cpu_offset,
+        .collect_worker_affinity = true,
         .raw_url = url,
         .proto = spec.protocol orelse return error.InvalidProtocol,
         .verify_tls = spec.verify_tls,
@@ -453,8 +554,39 @@ fn finishJob(allocator: std.mem.Allocator, slot: usize, result: anyerror!metrics
         var agg = value;
         if (agg.per_node) |nodes| {
             job.endpoint_json = std.json.Stringify.valueAlloc(std.heap.page_allocator, nodes, .{}) catch null;
-            agg.freePerNode(allocator);
+        } else if (agg.worker_cpu_ids != null) {
+            const local: metrics_mod.PerNodeMetric = .{
+                .host = "local",
+                .bind_ip = "",
+                .conns = agg.concurrency,
+                .success = agg.valid and !agg.aborted and !stop_requested,
+                .qps = agg.qps,
+                .p99_ms = latencyMs(agg.latency.percentile(99)),
+                .duration_s = agg.duration_s,
+                .target_rate_qps = agg.target_rate_qps,
+                .drain_duration_s = agg.drain_duration_s,
+                .requests_sent = agg.requests_sent,
+                .requests_completed = agg.requests_completed,
+                .requests_failed = agg.requests_failed,
+                .requests_aborted_at_stop = agg.requests_aborted_at_stop,
+                .requests_drained_completed = agg.requests_drained_completed,
+                .requests_drained_failed = agg.requests_drained_failed,
+                .requests_drained_non_2xx = agg.requests_drained_non_2xx,
+                .status_2xx = agg.status_2xx,
+                .errors_connect = agg.errors_connect,
+                .errors_timeout = agg.errors_timeout,
+                .errors_read_write = agg.errors_read_write,
+                .client_samples = agg.client_samples,
+                .client_softnet_drops = if (agg.client_samples > 0) agg.client_softnet_drops else null,
+                .client_cpu_pct_peak = agg.client_cpu_pct_peak,
+                .client_saturation = agg.client_saturation,
+                .generator = agg.generator,
+                .worker_cpu_ids = agg.worker_cpu_ids,
+                .error_msg = if (agg.valid and !stop_requested) null else if (stop_requested) "cancelled" else agg.validity_reason,
+            };
+            job.endpoint_json = std.json.Stringify.valueAlloc(std.heap.page_allocator, &[_]metrics_mod.PerNodeMetric{local}, .{}) catch null;
         }
+        agg.freeReportDetails(allocator);
         agg.aborted = agg.aborted or stop_requested;
         if (!agg.aborted and global_ui_state.live_clock_out_of_budget) {
             agg.valid = false;
@@ -481,7 +613,9 @@ fn finishJob(allocator: std.mem.Allocator, slot: usize, result: anyerror!metrics
     return job.*;
 }
 
-fn publishSample(_: *anyopaque, sample: runner.ProgressSample) void {
+fn publishSample(ctx: *anyopaque, sample: runner.ProgressSample) void {
+    const monitor: *saturation.Monitor = @ptrCast(@alignCast(ctx));
+    monitor.observe(sample.saturationSample());
     global_ui_state.lock.lock();
     defer global_ui_state.lock.unlock();
     global_ui_state.live_sample = sample;
@@ -552,12 +686,17 @@ fn runJob(allocator: std.mem.Allocator, slot: usize, spec: ParsedJobSpec) !metri
     const job = &global_ui_state.jobs[slot];
     _ = putFixedField(&job.protocol_buf, &job.protocol_len, @tagName(cfg.proto));
     global_ui_state.lock.unlock();
-    if (!spec.distributed) return runner.runEngineWithHook(allocator, cfg, true, .{
-        .ctx = &global_ui_state,
-        .interval_s = 1,
-        .on_sample = publishSample,
-        .on_phase = publishPhase,
-    });
+    if (!spec.distributed) {
+        var monitor = saturation.Monitor.init(cfg.proto != .h3);
+        var result = try runner.runEngineWithHook(allocator, cfg, true, .{
+            .ctx = &monitor,
+            .interval_s = 1,
+            .on_sample = publishSample,
+            .on_phase = publishPhase,
+        });
+        monitor.applyTo(&result);
+        return result;
+    }
     const zl_cfg = http_util.g_zl_cfg orelse return error.NoClusterConfiguration;
     return cluster.runDistributedObserved(allocator, zl_cfg.*, cfg, true, true, .{
         .ctx = &global_ui_state,
@@ -611,10 +750,16 @@ pub const ParsedJobSpec = struct {
     concurrency: usize = 1000,
     thread_count: ?usize = null,
     duration_s: f64 = 10.0,
+    warmup_s: ?f64 = null,
+    streams: usize = 1,
+    rate_limit: ?u32 = null,
+    global_rate_limit: ?u32 = null,
+    cpu_offset: usize = 0,
     max_p99_ms: f64 = 25.0,
     min_qps: f64 = 100.0,
     max_error_rate: f64 = 0.5,
     distributed: bool = false,
+    sut_id: ?[]const u8 = null,
     invalid_options: bool = false,
     nodes: []const []const u8 = &.{}, // 主机或发压端点 ID
     soak_settings: ?soak_report.Settings = null,
@@ -630,6 +775,7 @@ pub const SavedRun = struct {
     transport: enum { local, agent, ssh },
     agent_port: ?u16 = null,
     ssh_bind_ip: ?[]const u8 = null,
+    controller_sha256: ?[]const u8 = null,
 };
 
 /// 从 HTTP body 提取 JSON 对象文本（容忍前后 header/换行），用于 std.json 解析
@@ -694,6 +840,28 @@ pub fn parseJobSpecFromHttp(allocator: std.mem.Allocator, req: []const u8) Parse
     const conc = jsonNum(obj, "concurrency", jsonNum(obj, "connections", @floatFromInt(spec.concurrency)));
     spec.concurrency = if (conc >= 1 and conc < @as(f64, @floatFromInt(@as(u128, 1) << @bitSizeOf(usize))) and @floor(conc) == conc) @intFromFloat(conc) else 0;
     spec.duration_s = jsonNum(obj, "duration_s", spec.duration_s);
+    if (obj.get("warmup_s")) |value| {
+        switch (value) {
+            .null => {},
+            .integer => spec.warmup_s = @floatFromInt(value.integer),
+            .float => spec.warmup_s = value.float,
+            else => spec.invalid_options = true,
+        }
+    }
+    inline for (.{ "streams", "rate_limit", "global_rate_limit", "cpu_offset", "thread_count" }) |name| {
+        if (obj.get(name)) |value| {
+            const T = @FieldType(ParsedJobSpec, name);
+            const optional = @typeInfo(T) == .optional;
+            const Int = if (optional) @typeInfo(T).optional.child else T;
+            if (!(optional and value == .null)) {
+                if (value != .integer or value.integer < 0 or value.integer > std.math.maxInt(Int)) {
+                    spec.invalid_options = true;
+                } else {
+                    @field(spec, name) = @as(Int, @intCast(value.integer));
+                }
+            }
+        }
+    }
     spec.max_p99_ms = jsonNum(obj, "max_p99_ms", jsonNum(obj, "sla_p99_ms", spec.max_p99_ms));
     spec.min_qps = jsonNum(obj, "min_qps", spec.min_qps);
     spec.max_error_rate = jsonNum(obj, "max_error_rate", spec.max_error_rate);
@@ -708,6 +876,17 @@ pub fn parseJobSpecFromHttp(allocator: std.mem.Allocator, req: []const u8) Parse
         }
     }
 
+    if (obj.get("sut_id")) |value| {
+        if (value == .string) {
+            const id = std.mem.trim(u8, value.string, " \t\r\n");
+            spec.sut_id = if (id.len == 0) null else allocator.dupe(u8, id) catch {
+                spec.invalid_options = true;
+                return spec;
+            };
+        } else if (value != .null) {
+            spec.invalid_options = true;
+        }
+    }
     if (obj.get("nodes")) |value| {
         spec.nodes = readNodeSelection(allocator, value) catch {
             spec.invalid_options = true;

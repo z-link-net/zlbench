@@ -258,6 +258,12 @@ pub fn writeRunHtml(writer: anytype, meta: report_mod.ReportMetadata, agg: *cons
         validity_h orelse if (meta.sla_pass) "All SLA criteria met" else if (incomplete) "Insufficient sample coverage" else if (meta.stability != null) "One or more SLA checks failed" else "Threshold exceeded",
     });
 
+    if (meta.evidence_json) |evidence| {
+        const escaped = try escHtml(a, evidence);
+        defer a.free(escaped);
+        try writer.print("<details><summary>Benchmark evidence (JSON)</summary><pre style=\"white-space:pre-wrap;overflow-wrap:anywhere\">{s}</pre></details>\n", .{escaped});
+    }
+
     if (meta.stability) |stability| {
         try writer.print("<section class=\"card\"><h2>Stability report</h2><ul><li>Long-run verdict: <strong>{s}</strong></li><li>Whole-run SLA: <strong>{s}</strong></li><li>Sample coverage: {s}</li>", .{
             stability.verdict,                                               if (stability.overall_sla_pass) "PASS" else "FAIL",
