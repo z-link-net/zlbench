@@ -177,15 +177,12 @@ pub fn startAgentDaemon(allocator: std.mem.Allocator, bind_ip: []const u8, port:
     // --host 同时作用于 ui/agent：agent_bind_ip 此前是死配置（永远绑 ::），此处补齐口径。
     const bind_all = std.mem.eql(u8, bind_ip, "0.0.0.0") or std.mem.eql(u8, bind_ip, "::") or bind_ip.len == 0;
 
-    // b5f: 非回环绑定 + 无令牌 = 任何人都能远程驱动这台机器对外发压（也可当内网跳板）。
-    // 跨机调度的正常姿势是 export ZLBENCH_API_TOKEN 后再 --host <内网IP>，因此直接拒绝启动。
     if (!security.isLoopbackBind(bind_ip) and global_agent_state.api_token == null) {
         std.debug.print(
-            "Security:           [FATAL] agent 绑定 {s} 但 ZLBENCH_API_TOKEN 未设置 —— 拒绝启动。\n" ++
-                "                    仅本机测试：--host 127.0.0.1；跨机调度：export ZLBENCH_API_TOKEN=<token> 后再 --host <内网IP>\n",
+            "Security:           [WARN] agent 绑定 {s} 但 ZLBENCH_API_TOKEN 未设置 —— RPC 处于未鉴权开放状态，仅限可信内网使用。\n" ++
+                "                    如需鉴权：export ZLBENCH_API_TOKEN=<token>\n",
             .{if (bind_ip.len == 0) "::" else bind_ip},
         );
-        return error.MissingApiToken;
     }
 
     const sock_fd = c.socket(c.AF_INET6, c.SOCK_STREAM, 0);

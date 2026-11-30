@@ -27,15 +27,12 @@ const loadApiToken = http_util.loadApiToken;
 const restoreJobHistory = jobs.restoreJobHistory;
 pub fn startServer(allocator: std.mem.Allocator, host: []const u8, port: u16, zl_cfg: config_mod.ZlbenchConfig) !void {
     http_util.g_api_token = loadApiToken();
-    // b5f: 绑定到非回环地址却没有令牌 = 把压测执行器裸露给整个网络。
-    // 这类"方便调试"的默认值在真实事故里代价最高，直接在启动期 fail-closed。
     if (!security.isLoopbackBind(host) and http_util.g_api_token.len == 0) {
         std.debug.print(
-            "Security:           [FATAL] 控制面绑定 {s} 但 ZLBENCH_API_TOKEN 未设置 —— 拒绝启动。\n" ++
-                "                    仅本机使用：加 --host 127.0.0.1；跨机使用：先 export ZLBENCH_API_TOKEN=<token>\n",
+            "Security:           [WARN] 控制面绑定 {s} 但 ZLBENCH_API_TOKEN 未设置 —— REST API 处于未鉴权开放状态，仅限可信内网使用。\n" ++
+                "                    如需鉴权：先 export ZLBENCH_API_TOKEN=<token>\n",
             .{if (host.len == 0) "::" else host},
         );
-        return error.MissingApiToken;
     }
     // 评审 P2-9：重启不丢任务历史（面板与 CI 都能回看上一次判定）
     const restored_jobs = restoreJobHistory(allocator);

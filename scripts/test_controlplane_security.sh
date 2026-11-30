@@ -56,22 +56,22 @@ fi
 say "=== 控制面安全门禁: ${BIN} ==="
 
 # ---------------------------------------------------------------------------
-# 1. 绑定面：非回环 + 无令牌必须拒绝启动
+# 1. 绑定面：非回环 + 无令牌允许启动并输出告警
 # ---------------------------------------------------------------------------
-say "[1/8] 非回环绑定在无令牌时拒绝启动"
+say "[1/8] 非回环绑定在无令牌时告警并允许启动"
 
 for cmd in ui agent; do
-  out=$("${BIN}" "${cmd}" --host 0.0.0.0 --port "$((PORT + 1))" 2>&1)
+  out=$(timeout 2 "${BIN}" "${cmd}" --host 0.0.0.0 --port "$((PORT + 1))" 2>&1)
   rc=$?
-  if [ "${rc}" -eq 2 ]; then
-    pass "${cmd}: 退出码 2（fail-closed）"
+  if [ "${rc}" -eq 124 ]; then
+    pass "${cmd}: 非回环无令牌可启动（超时 124 表示在监听）"
   else
-    fail "${cmd}: 期望退出码 2，实际 ${rc}"
+    fail "${cmd}: 期望超时 124（正常监听），实际 ${rc}: ${out}"
   fi
   if printf '%s' "${out}" | grep -q 'ZLBENCH_API_TOKEN'; then
-    pass "${cmd}: 拒绝原因提到 ZLBENCH_API_TOKEN"
+    pass "${cmd}: 告警提到 ZLBENCH_API_TOKEN"
   else
-    fail "${cmd}: 拒绝原因未提示补偿动作"
+    fail "${cmd}: 未打印 ZLBENCH_API_TOKEN 告警"
   fi
 done
 

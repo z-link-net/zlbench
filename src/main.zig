@@ -280,20 +280,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
             var zl_cfg = try config_mod.ZlbenchConfig.loadDefaultOrFile(allocator, config.config_file);
             defer zl_cfg.deinit();
 
-            // b5f: 控制面已打印明确的 FATAL 原因，这里不再抛 Zig 栈；用退出码 2 交给部署脚本判定
-            webui.startServer(allocator, config.ui_bind_ip, config.ui_port, zl_cfg) catch |err| switch (err) {
-                error.MissingApiToken => std.process.exit(2),
-                else => return err,
-            };
+            try webui.startServer(allocator, config.ui_bind_ip, config.ui_port, zl_cfg);
             return;
         },
         .agent => {
             const port = config.agent_port;
             // 评审 P2-10：并发额度可配（CLI --max-tasks / ZLBENCH_AGENT_MAX_TASKS）
-            agent_mod.startAgentDaemon(allocator, config.agent_bind_ip, port, config.agent_max_tasks) catch |err| switch (err) {
-                error.MissingApiToken => std.process.exit(2),
-                else => return err,
-            };
+            try agent_mod.startAgentDaemon(allocator, config.agent_bind_ip, port, config.agent_max_tasks);
             return;
         },
         // P3-15: 事务链子命令
