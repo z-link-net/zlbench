@@ -481,6 +481,36 @@ async function renderPairs() {
 }
 
 export function initHistory() {
+  document.getElementById('history-import-open').addEventListener('click', () => {
+    document.getElementById('history-import-feedback').textContent = '';
+    document.getElementById('history-import-dialog').showModal();
+  });
+  document.getElementById('history-import-file').addEventListener('change', async event => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    document.getElementById('history-import-text').value = await file.text();
+  });
+  document.getElementById('history-import-submit').addEventListener('click', async () => {
+    const feedback = document.getElementById('history-import-feedback');
+    const log = document.getElementById('history-import-text').value.trim();
+    const project = document.getElementById('history-import-project').value.trim();
+    const target_url = document.getElementById('history-import-target').value.trim();
+    try {
+      const resp = await writeApi('/api/v1/jobs/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ project, target_url, log }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.message || String(resp.status));
+      feedback.textContent = t('history_import_ok', { job: data.job_id });
+      addLog('pass', `Imported CLI log as ${data.job_id} (QPS=${data.qps})`);
+      await fetchJobs();
+      document.getElementById('history-import-dialog').close();
+    } catch (err) {
+      feedback.textContent = t('history_import_err', { msg: err.message || err });
+    }
+  });
   document.getElementById('history-search').addEventListener('input', renderHistory);
   document.getElementById('history-since').addEventListener('input', renderHistory);
   for (const id of ['history-protocol', 'history-state', 'history-node', 'history-pinned']) {

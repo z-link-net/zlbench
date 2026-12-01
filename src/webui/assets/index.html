@@ -284,6 +284,7 @@
           </select></label>
         <button type="button" class="btn" id="history-pair-add" data-i18n="compare_add_pair">Add pair</button>
         <button type="button" class="btn" id="history-pair-clear" data-i18n="compare_clear_pairs">Clear pairs</button>
+        <button type="button" class="btn" id="history-import-open" data-i18n="history_import_btn">Import CLI log</button>
         <label><input type="checkbox" id="history-pinned"> <span data-i18n="history_pinned_only">Pinned only</span></label>
       </div>
     <p id="history-feedback" role="status"></p>
@@ -309,6 +310,21 @@
       <pre id="history-rerun-details" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
       <p id="history-rerun-feedback" role="status"></p>
       <button type="button" class="btn btn-start" id="history-rerun-start" data-i18n="history_rerun_start">Submit rerun</button>
+      <form method="dialog" style="display:inline"><button type="submit" class="btn" data-i18n="history_close">Close</button></form>
+    </dialog>
+    <dialog id="history-import-dialog" aria-labelledby="history-import-title">
+      <h3 id="history-import-title" data-i18n="history_import_title">Import CLI Benchmark Log</h3>
+      <div class="form-row">
+        <label><span data-i18n="th_project">Project</span>
+          <input id="history-import-project" class="form-control" type="text" value="cli-import" /></label>
+        <label><span data-i18n="th_target_url">Target URL</span>
+          <input id="history-import-target" class="form-control" type="text" placeholder="Optional override" /></label>
+        <label><span data-i18n="history_import_file">Load file</span>
+          <input id="history-import-file" class="form-control" type="file" accept=".log,.txt,.out" /></label>
+      </div>
+      <textarea id="history-import-text" class="form-control" rows="12" style="width:100%;font-family:monospace;" placeholder="Paste zlbench CLI summary output..."></textarea>
+      <p id="history-import-feedback" role="status"></p>
+      <button type="button" class="btn btn-start" id="history-import-submit" data-i18n="history_import_submit">Import record</button>
       <form method="dialog" style="display:inline"><button type="submit" class="btn" data-i18n="history_close">Close</button></form>
     </dialog>
     <table class="jobs-table history-table">

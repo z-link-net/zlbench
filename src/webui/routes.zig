@@ -22,6 +22,7 @@ const c = @cImport({
 /// 比纯自旋锁在大规模并发下节能且吞吐稳定；临界区很短时首次仍走快速 cmpxchg 无争用路径。
 const http_util = @import("http_util.zig");
 const jobs = @import("jobs.zig");
+const cli_import = @import("cli_import.zig");
 const preflight = @import("preflight.zig");
 const live_aggregate = @import("live_aggregate.zig");
 const swallowed = @import("../swallowed.zig");
@@ -105,6 +106,9 @@ pub fn handleClient(allocator: std.mem.Allocator, fd: c_int) !void {
         } else if (std.mem.eql(u8, raw_path, "/api/cluster/nodes") or std.mem.eql(u8, raw_path, "/api/cluster")) {
             try sendClusterNodesJson(allocator, fd);
             return;
+        } else if (std.mem.eql(u8, raw_path, "/api/v1/jobs/import") or std.mem.eql(u8, raw_path, "/api/jobs/import")) {
+            try handleJobImport(allocator, fd, req);
+            return;
         } else if (std.mem.eql(u8, raw_path, "/api/v1/jobs") or std.mem.eql(u8, raw_path, "/api/jobs")) {
             // 序列化失败（如 OOM）必须回显式 500，禁止静默回 0 字节。
             sendJobListJson(allocator, fd) catch |err| {
@@ -159,6 +163,9 @@ pub fn handleClient(allocator: std.mem.Allocator, fd: c_int) !void {
         {
             const id = raw_path["/api/v1/jobs/".len .. raw_path.len - "/rerun".len];
             try handleJobRerun(allocator, fd, id);
+            return;
+        } else if (std.mem.eql(u8, raw_path, "/api/v1/jobs/import") or std.mem.eql(u8, raw_path, "/api/jobs/import")) {
+            try handleJobImport(allocator, fd, req);
             return;
         } else if (std.mem.eql(u8, raw_path, "/api/v1/jobs") or std.mem.eql(u8, raw_path, "/api/jobs")) {
             // CI/CD 核心：异步 Job 提交出口
@@ -1091,6 +1098,36 @@ pub fn handleAsyncJobSubmit(allocator: std.mem.Allocator, fd: c_int, req: []cons
     if (!try readyToSubmit(allocator, fd, spec)) return;
     const config = try savedRun(arena.allocator(), spec);
     try startAsyncJob(allocator, fd, &arena, config);
+}
+
+fn handleJobImport(allocator: std.mem.Allocator, fd: c_int, req: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const hdr_end = std.mem.indexOf(u8, req, "\r\n\r\n") orelse {
+        try sendJsonResponse(fd, 400, "{\"status\":\"error\",\"message\":\"missing request body\"}");
+        return;
+    };
+    const body = req[hdr_end + 4 ..];
+    const job = cli_import.importCliJob(arena.allocator(), body) catch |err| {
+        const msg = switch (err) {
+            error.EmptyCliLog => "CLI log body is empty",
+            error.InvalidImportPayload => "invalid JSON payload; expected {\"log\": \"...\"}",
+            error.UnrecognizedCliLog => "unrecognized CLI output; missing Requests:/Throughput: summary",
+            error.FieldTooLong => "project, target_url, or protocol exceeds maximum length",
+            else => "failed to import CLI log",
+        };
+        var err_buf: [256]u8 = undefined;
+        const err_json = try std.fmt.bufPrint(&err_buf, "{{\"status\":\"error\",\"message\":\"{s}\"}}", .{msg});
+        try sendJsonResponse(fd, 400, err_json);
+        return;
+    };
+    var resp_buf: [512]u8 = undefined;
+    const resp_json = try std.fmt.bufPrint(
+        &resp_buf,
+        "{{\"status\":\"ok\",\"job_id\":\"{s}\",\"qps\":{d:.2},\"p99_ms\":{d:.2},\"sample_valid\":{any},\"sla_pass\":{any}}}",
+        .{ job.id(), job.qps, job.p99_ms, job.sample_valid orelse false, job.sla_pass },
+    );
+    try sendJsonResponse(fd, 201, resp_json);
 }
 
 fn handleJobRerun(allocator: std.mem.Allocator, fd: c_int, id: []const u8) !void {
