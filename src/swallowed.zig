@@ -36,8 +36,35 @@ pub inline fn count(site: Site) u64 {
     return counters[@intFromEnum(site)].load(.monotonic);
 }
 
+pub fn totalCount() u64 {
+    var total: u64 = 0;
+    inline for (@typeInfo(Site).@"enum".fields) |f| {
+        total += counters[f.value].load(.monotonic);
+    }
+    return total;
+}
+
+/// Format non-zero swallowed error counters into `buf` as `site=count ...`.
+/// Returns an empty slice when all counters are zero.
+pub fn formatNonZero(buf: []u8) []const u8 {
+    var pos: usize = 0;
+    inline for (@typeInfo(Site).@"enum".fields) |f| {
+        const c = counters[f.value].load(.monotonic);
+        if (c > 0) {
+            const prefix = if (pos > 0) " " else "";
+            const part = std.fmt.bufPrint(buf[pos..], "{s}{s}={d}", .{ prefix, f.name, c }) catch return buf[0..pos];
+            pos += part.len;
+        }
+    }
+    return buf[0..pos];
+}
+
 test "swallowed: worker drive counter accumulates" {
     const before = count(.worker_drive);
     note(.worker_drive);
     try std.testing.expectEqual(before + 1, count(.worker_drive));
+    var buf: [256]u8 = undefined;
+    const summary = formatNonZero(&buf);
+    try std.testing.expect(std.mem.indexOf(u8, summary, "worker_drive=") != null);
+    try std.testing.expect(totalCount() >= before + 1);
 }

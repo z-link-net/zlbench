@@ -1,6 +1,7 @@
 const std = @import("std");
 const time = @import("time.zig");
 const environ_mod = @import("environ.zig");
+const swallowed = @import("../swallowed.zig");
 
 /// 向 stdout (fd=1) 写入完整字节串。
 /// 所有 `--json` 机器可读输出必须走此函数而非 `std.debug.print`（后者写 stderr），
@@ -978,6 +979,19 @@ pub const AggregatedMetrics = struct {
             }
         }
         std.debug.print("===================================================================\n", .{});
+        var swallowed_buf: [512]u8 = undefined;
+        const swallowed_summary = swallowed.formatNonZero(&swallowed_buf);
+        if (swallowed_summary.len > 0) {
+            var line_buf: [600]u8 = undefined;
+            if (std.fmt.bufPrint(&line_buf, "Warning: swallowed error counts: {s}\n", .{swallowed_summary})) |line| {
+                var written: usize = 0;
+                while (written < line.len) {
+                    const n = std.c.write(2, line[written..].ptr, line.len - written);
+                    if (n <= 0) break;
+                    written += @intCast(n);
+                }
+            } else |_| {}
+        }
     }
 
     /// JSON 格式序列化（供自动化压测脚本与报表直接解析，输出至标准输出 STDOUT）

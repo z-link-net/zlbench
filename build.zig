@@ -1,24 +1,5 @@
 const std = @import("std");
 
-/// 配置 ngtcp2 链接与头文件路径（去除硬编码 /usr/local）：
-/// 1) -Dngtcp2-prefix=<prefix> 指定安装前缀（默认 /usr/local）
-/// 2) -Dngtcp2-lib=<path>      显式指定库文件（.a 或 .so）
-/// 3) -Dstatic-ngtcp2=false    改用 linkSystemLibrary 搜索系统库（如发行版 libngtcp2-dev）
-/// 头文件路径：<prefix>/include 优先，/usr/include 兜底，zlquic 绑定目录补充。
-const Ngtcp2Config = struct {
-    prefix: []const u8,
-    lib_override: ?[]const u8,
-    prefer_static: bool,
-};
-
-fn ngtcp2Config(b: *std.Build) Ngtcp2Config {
-    return .{
-        .prefix = b.option([]const u8, "ngtcp2-prefix", "ngtcp2 install prefix (default: /usr/local)") orelse "/usr/local",
-        .lib_override = b.option([]const u8, "ngtcp2-lib", "Explicit path to libngtcp2 (.a or .so)"),
-        .prefer_static = b.option(bool, "static-ngtcp2", "Link <prefix>/lib/libngtcp2.a (default: true)") orelse true,
-    };
-}
-
 /// 从 build root 的 .git 读出当前提交（P3-1 可复现性）：报告里带 git sha，
 /// 才能把"某次升级后 P99 变差"定位到具体提交。读不到就写 "unknown"，
 /// 不回退到时间戳之类的伪值。`-Dgit-sha=` 可显式覆盖（CI 里常用）。
@@ -66,59 +47,10 @@ fn detectGitSha(b: *std.Build) []const u8 {
     return "unknown";
 }
 
-/// 依赖探测（b5g）：缺库时链接器只会甩一句 "unable to open .../libngtcp2.a"，
-/// 新人往往先去翻 zlquic 源码。这里在配置期就探测并把三种修法直接打出来。
 fn pathReadable(path: []const u8) bool {
     const io = std.Io.Threaded.global_single_threaded.io();
     std.Io.Dir.accessAbsolute(io, path, .{ .read = true }) catch return false;
     return true;
-}
-
-fn joinPath(b: *std.Build, parts: []const []const u8) []const u8 {
-    return std.fs.path.join(b.allocator, parts) catch @panic("OOM");
-}
-
-fn probeNgtcp2Library(b: *std.Build, cfg: Ngtcp2Config) void {
-    const candidates: []const []const u8 = if (cfg.lib_override) |p|
-        &.{p}
-    else if (cfg.prefer_static)
-        &.{joinPath(b, &.{ cfg.prefix, "lib", "libngtcp2.a" })}
-    else
-        &.{ joinPath(b, &.{ cfg.prefix, "lib", "libngtcp2.so" }), joinPath(b, &.{ cfg.prefix, "lib", "libngtcp2.so.1" }) };
-
-    for (candidates) |path| {
-        if (pathReadable(path)) return;
-    }
-    std.debug.print(
-        \\
-        \\build.zig: 找不到 ngtcp2 库（已尝试：{s}）
-        \\  HTTP/3 (QUIC) 引擎需要 ngtcp2；H1/H2/WebSocket/gRPC 不需要，但同一二进制会一起链接。
-        \\  三种修法任选其一：
-        \\    1) 从源码装到默认前缀：./configure --prefix=/usr/local --enable-static --disable-shared && sudo make install
-        \\    2) 指定现成库：zig build -Dngtcp2-lib=/path/to/libngtcp2.a
-        \\    3) 用发行版包：sudo apt install libngtcp2-dev && zig build -Dstatic-ngtcp2=false
-        \\
-    , .{candidates[0]});
-    @panic("ngtcp2 library not found");
-}
-
-fn probeNgtcp2Headers(b: *std.Build, cfg: Ngtcp2Config) void {
-    const dirs = [_][]const u8{
-        joinPath(b, &.{ cfg.prefix, "include" }),
-        "/usr/include",
-        "/usr/local/include",
-    };
-    for (dirs) |dir| {
-        if (pathReadable(joinPath(b, &.{ dir, "ngtcp2", "ngtcp2.h" }))) return;
-    }
-    std.debug.print(
-        \\
-        \\build.zig: 找不到 ngtcp2 头文件 ngtcp2/ngtcp2.h（已检查 <prefix>/include、/usr/include、/usr/local/include）
-        \\  与库文件同理：源码安装会带上；发行版包请装 libngtcp2-dev 或 libngtcp2-crypto-openssl-dev。
-        \\  自定义前缀：zig build -Dngtcp2-prefix=/your/prefix
-        \\
-    , .{});
-    @panic("ngtcp2 headers not found");
 }
 
 fn probeOpenSsl() void {
@@ -137,30 +69,10 @@ fn probeOpenSsl() void {
     @panic("openssl headers not found");
 }
 
-fn configureNgtcp2(b: *std.Build, mod: *std.Build.Module, cfg: Ngtcp2Config) void {
-    if (cfg.lib_override) |p| {
-        mod.addObjectFile(.{ .cwd_relative = p });
-    } else if (cfg.prefer_static) {
-        const p = std.fs.path.join(b.allocator, &.{ cfg.prefix, "lib", "libngtcp2.a" }) catch @panic("OOM");
-        mod.addObjectFile(.{ .cwd_relative = p });
-    } else {
-        mod.addLibraryPath(.{ .cwd_relative = std.fs.path.join(b.allocator, &.{ cfg.prefix, "lib" }) catch @panic("OOM") });
-        mod.linkSystemLibrary("ngtcp2", .{});
-    }
-
-    mod.addIncludePath(.{ .cwd_relative = std.fs.path.join(b.allocator, &.{ cfg.prefix, "include" }) catch @panic("OOM") });
-    mod.addIncludePath(.{ .cwd_relative = "/usr/include" });
-    mod.addIncludePath(b.path("../zlquic/src/engine/ngtcp2"));
-}
-
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const ngtcp2 = ngtcp2Config(b);
-    // 配置期探测：把"缺依赖"从链接期的天书变成一句人话 + 具体命令
     probeOpenSsl();
-    probeNgtcp2Library(b, ngtcp2);
-    probeNgtcp2Headers(b, ngtcp2);
 
     // 版本单一来源：优先 -Dversion，否则默认 0.5.0（与 build.zig.zon 对齐）
     const version = b.option([]const u8, "version", "zlbench display version (default: 0.5.0)") orelse "0.5.0";
@@ -169,24 +81,19 @@ pub fn build(b: *std.Build) void {
     build_opts.addOption([]const u8, "version", version);
     build_opts.addOption([]const u8, "git_sha", git_sha);
 
-    // 依赖 zlcore (posix backend, 不需要 AF_XDP/zlstack 驱动，压机标准 Linux 协议栈)
-    // 引擎取值与下方 zlquic 依赖一致（hybrid）：zlcore 内部也引用 zlquic，
-    // 同一编译图内两侧必须同一取值，否则 zlquic 会被实例化为两个不同根模块。
+    // 依赖 zlcore (posix backend) 与 zlquic (pure Zig native engine，零 ngtcp2 依赖)
     const Backend = enum { posix, zlstack };
     const zlcore_dep = b.dependency("zlcore", .{
         .target = target,
         .optimize = optimize,
         .backend = @as(Backend, .posix),
-        .engine = "hybrid",
+        .engine = "native",
     });
 
-    // 依赖 zlquic (hybrid 引擎: ngtcp2 + crypto)
-    // zlbench 的 HTTP/3 压测引擎直接建在 ngtcp2 C 绑定上（engine/http3*），
-    // 必须显式固定 hybrid；zlquic 默认已是 native，不能依赖默认值。
     const zlquic_dep = b.dependency("zlquic", .{
         .target = target,
         .optimize = optimize,
-        .engine = "hybrid",
+        .engine = "native",
         .@"native-tracked-packets" = 64,
     });
 
@@ -204,8 +111,6 @@ pub fn build(b: *std.Build) void {
     // 链接 OpenSSL 动态库 (目标机标准自带 libssl.so.3 / libcrypto.so.3)
     bench_mod.linkSystemLibrary("ssl", .{});
     bench_mod.linkSystemLibrary("crypto", .{});
-
-    configureNgtcp2(b, bench_mod, ngtcp2);
 
     const exe = b.addExecutable(.{
         .name = "zlbench",
@@ -226,8 +131,6 @@ pub fn build(b: *std.Build) void {
     tests_mod.addImport("build_options", build_opts.createModule());
     tests_mod.linkSystemLibrary("ssl", .{});
     tests_mod.linkSystemLibrary("crypto", .{});
-
-    configureNgtcp2(b, tests_mod, ngtcp2);
 
     const unit_tests = b.addTest(.{
         .root_module = tests_mod,

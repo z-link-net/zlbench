@@ -26,10 +26,7 @@ pub const environ = @import("stats/environ.zig");
 pub const timeseries = @import("report/timeseries.zig");
 pub const saturation = @import("stats/saturation.zig");
 pub const transaction = @import("scenarios/transaction.zig");
-const posix_c = @cImport({
-    @cInclude("fcntl.h");
-    @cInclude("unistd.h");
-});
+const posix_c = @import("engine/csys.zig").c;
 
 /// 场景入口统一的目标地址双栈解析：
 /// 尊重 --prefer-ipv6，不再强制回落 IPv4；结果写回 config（owned 生命周期由 config.deinit 管理）

@@ -8,19 +8,8 @@ pub const cluster = @import("../orchestrator/cluster.zig");
 const remote_exec = @import("../orchestrator/remote_exec.zig");
 const address = @import("../proto/address.zig");
 
-const c = @cImport({
-    @cInclude("sys/types.h");
-    @cInclude("sys/socket.h");
-    @cInclude("netinet/in.h");
-    @cInclude("netinet/tcp.h");
-    @cInclude("arpa/inet.h");
-    @cInclude("sys/epoll.h");
-    @cInclude("fcntl.h");
-    @cInclude("unistd.h");
-    @cInclude("errno.h");
-});
-
 const csys = @import("../engine/csys.zig");
+const c = csys.c;
 const ssl_c = csys.c;
 
 /// 建连失败 errno 归因槽位：容量测试最常见的四类根因 + 连接被拒 + 超时
@@ -277,19 +266,10 @@ pub fn runLocalCapacity(
     // P2-7: TLS SSL_CTX 初始化
     var ssl_ctx: ?*ssl_c.SSL_CTX = null;
     if (is_tls) {
-        ssl_ctx = ssl_c.SSL_CTX_new(ssl_c.TLS_client_method());
-        if (ssl_ctx == null) return error.SslInitFailed;
-        // --verify-tls 时做链校验 + 系统根证书 + 主机名匹配，与其它引擎口径一致；
-        // 否则默认不校验（压测常针对自签名测试端点）。
-        if (verify_tls) {
-            _ = ssl_c.SSL_CTX_set_verify(ssl_ctx.?, ssl_c.SSL_VERIFY_PEER, null);
-            _ = ssl_c.SSL_CTX_set_default_verify_paths(ssl_ctx.?);
-            if (ssl_c.SSL_CTX_get0_param(ssl_ctx.?)) |param| {
-                _ = ssl_c.X509_VERIFY_PARAM_set1_host(param, target_url.host.ptr, target_url.host.len);
-            }
-        } else {
-            ssl_c.SSL_CTX_set_verify(ssl_ctx.?, ssl_c.SSL_VERIFY_NONE, null);
-        }
+        ssl_ctx = csys.createClientSslCtx(.{
+            .verify_tls = verify_tls,
+            .host = target_url.host,
+        }) orelse return error.SslInitFailed;
     }
     defer {
         if (ssl_ctx) |ctx| ssl_c.SSL_CTX_free(ctx);

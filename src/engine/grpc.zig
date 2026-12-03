@@ -304,24 +304,16 @@ pub fn runGrpcEngine(
 
     var ssl_ctx: ?*c.SSL_CTX = null;
     if (is_tls) {
-        ssl_ctx = c.SSL_CTX_new(c.TLS_client_method());
-        if (ssl_ctx == null) return error.SslInitFailed;
-        if (cfg.verify_tls) {
-            _ = c.SSL_CTX_set_verify(ssl_ctx.?, c.SSL_VERIFY_PEER, null);
-            _ = c.SSL_CTX_set_default_verify_paths(ssl_ctx.?);
-            if (c.SSL_CTX_get0_param(ssl_ctx.?)) |param| {
-                _ = c.X509_VERIFY_PARAM_set1_host(param, cfg.url.host.ptr, cfg.url.host.len);
-            }
-        } else {
-            c.SSL_CTX_set_verify(ssl_ctx.?, c.SSL_VERIFY_NONE, null);
-        }
+        ssl_ctx = csys.createClientSslCtx(.{
+            .verify_tls = cfg.verify_tls,
+            .host = cfg.url.host,
+        }) orelse return error.SslInitFailed;
     }
     defer {
         if (ssl_ctx) |ctx| c.SSL_CTX_free(ctx);
     }
 
-    const epoll_fd = c.epoll_create1(0);
-    if (epoll_fd < 0) return error.EpollCreateFailed;
+    const epoll_fd = try csys.createEpoll();
     defer _ = c.close(epoll_fd);
 
     // ===== 预生成 gRPC 请求内容 =====
@@ -574,15 +566,11 @@ fn openGrpcConn(conn: *GrpcConn, cfg: cli.Config, parsed: address.SockAddr, ssl_
 
     _ = c.connect(fd, @ptrCast(&parsed.sa), parsed.len);
 
-    var ev = c.epoll_event{
-        .events = c.EPOLLIN | c.EPOLLOUT | c.EPOLLET,
-        .data = .{ .u64 = idx },
-    };
-    if (c.epoll_ctl(epoll_fd, c.EPOLL_CTL_ADD, fd, &ev) < 0) {
+    csys.addEpollEdge(epoll_fd, fd, idx) catch {
         _ = c.close(fd);
         conn.fd = -1;
         return error.EpollAddFailed;
-    }
+    };
 }
 
 /// 关闭连接并安排指数退避重连

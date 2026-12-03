@@ -83,11 +83,10 @@ zlbench 诚实标注当前实现边界，避免能力被误读。本文汇总所
 
 ---
 
-## 9. 依赖前置：ngtcp2 / OpenSSL
+## 9. 依赖前置：OpenSSL
 
-- HTTP/3 需 ngtcp2；即便不用 H3，同一二进制也会一起链接 ngtcp2，故构建期必须有。
-  缺库时 `build.zig` 在配置期打印三种修法（源码安装 / `-Dngtcp2-lib` / `-Dstatic-ngtcp2=false`）。
 - OpenSSL 3.x 头文件/库必需（H1/H2/WS/gRPC 的 TLS）。
+- HTTP/3 已切换至纯 Zig 原生 `zlquic` 引擎，不再依赖 `ngtcp2`。
 
 ---
 

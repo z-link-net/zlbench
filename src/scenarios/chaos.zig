@@ -6,16 +6,7 @@ pub const time = @import("../stats/time.zig");
 pub const metrics = @import("../stats/metrics.zig");
 const address = @import("../proto/address.zig");
 
-const c = @cImport({
-    @cInclude("sys/types.h");
-    @cInclude("sys/socket.h");
-    @cInclude("netinet/in.h");
-    @cInclude("netinet/tcp.h");
-    @cInclude("arpa/inet.h");
-    @cInclude("sys/epoll.h");
-    @cInclude("fcntl.h");
-    @cInclude("unistd.h");
-});
+const c = @import("../engine/csys.zig").c;
 
 pub const ChaosType = enum {
     kill,

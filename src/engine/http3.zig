@@ -7,19 +7,12 @@ pub const qpack_dyn = @import("../proto/qpack_dyn.zig");
 pub const quic_tls = @import("../proto/quic_client_tls.zig");
 pub const address = @import("../proto/address.zig");
 const conn_fsm = @import("conn_fsm.zig");
+const csys = @import("csys.zig");
 pub const zlquic = @import("zlquic");
 pub const cp = zlquic.crypto_provider;
-pub const ngtcp2_crypto = zlquic.engine.crypto;
+pub const NativeConnection = zlquic.engine.connection.NativeConnection;
 
-// 防御性引用：zlquic 在 hybrid 模式下编译 log_helper.c，该 C 代码依赖 engine.zig 的导出符号 zlquic_ngtcp2_log_sink。
-// 此处强制引用避免 Zig 惰性分析裁剪导致链接失败。
-comptime {
-    if (@hasDecl(zlquic.engine.ngtcp2, "zlquic_ngtcp2_log_sink")) {
-        _ = &zlquic.engine.ngtcp2.zlquic_ngtcp2_log_sink;
-    }
-}
-
-pub const c = zlquic.engine.crypto.c;
+pub const c = csys.c;
 const linux = std.os.linux;
 // 拆分后的子模块：本文件保留 Http3Conn 状态机主体，协议细节按职责分文件。
 pub const parser_mod = @import("http3/parser.zig");
@@ -28,8 +21,7 @@ pub const callbacks_mod = @import("http3/callbacks.zig");
 const quic_setup = @import("http3/quic_setup.zig");
 const handshake_diag = @import("http3/handshake_diag.zig");
 const swallowed = @import("../swallowed.zig");
-// 建链装配两块逻辑迁出后，父文件按原名私有绑定，调用点写法不变可寻址。
-const initNgtcp2Client = quic_setup.initNgtcp2Client;
+const initNativeClient = quic_setup.initNativeClient;
 const openControlStreams = quic_setup.openControlStreams;
 // 再导出：保持 engine/http3.zig 对外符号不变（worker.zig 等只认 httpN.zig 门面）。
 pub const StreamSlot = slots_mod.StreamSlot;
@@ -38,20 +30,6 @@ pub const H3ResponseParser = parser_mod.H3ResponseParser;
 const prepareStreamSlot = slots_mod.prepareStreamSlot;
 const retireStreamSlot = slots_mod.retireStreamSlot;
 const completeStreamSlot = slots_mod.completeStreamSlot;
-const clientInitialCallback = callbacks_mod.clientInitialCallback;
-const recvCryptoDataCallback = callbacks_mod.recvCryptoDataCallback;
-const recvStreamDataCallback = callbacks_mod.recvStreamDataCallback;
-const ackedStreamDataOffsetCallback = callbacks_mod.ackedStreamDataOffsetCallback;
-const streamCloseCallback = callbacks_mod.streamCloseCallback;
-const randCallback = callbacks_mod.randCallback;
-const getNewConnectionIdCallback = callbacks_mod.getNewConnectionIdCallback;
-const getNewConnectionId2Callback = callbacks_mod.getNewConnectionId2Callback;
-const removeConnectionIdCallback = callbacks_mod.removeConnectionIdCallback;
-const updateKeyCallback = callbacks_mod.updateKeyCallback;
-const getPathChallengeDataCallback = callbacks_mod.getPathChallengeDataCallback;
-const getPathChallengeData2Callback = callbacks_mod.getPathChallengeData2Callback;
-const recvRetryCallback = callbacks_mod.recvRetryCallback;
-const versionNegotiationCallback = callbacks_mod.versionNegotiationCallback;
 
 pub const Http3State = enum {
     idle,
@@ -104,11 +82,8 @@ pub const Http3Conn = struct {
 
     /// 内核 socket 收发缓冲（0 = 协议默认 4MB）。由 worker 按 --sock-buf 注入。
     sock_buf_bytes: c_int = 0,
-    conn: ?*c.ngtcp2_conn = null,
-    dcid: c.ngtcp2_cid = undefined,
-    scid: c.ngtcp2_cid = undefined,
-    path_info: c.ngtcp2_path = undefined,
-    callbacks: c.ngtcp2_callbacks = undefined,
+    conn: ?*NativeConnection = null,
+    peer_closed: bool = false,
 
     tls: quic_tls.QuicClientTls,
     crypto_prov: *cp.DefaultCryptoProvider,
@@ -275,7 +250,7 @@ pub const Http3Conn = struct {
 
     pub fn deinit(self: *Http3Conn) void {
         if (self.conn) |cn| {
-            c.ngtcp2_conn_del(cn);
+            cn.deinit();
             self.conn = null;
         }
         self.qpack_dyn_table.deinit(self.allocator);
@@ -344,8 +319,9 @@ pub const Http3Conn = struct {
             return;
         }
 
-        // 初始化 ngtcp2 客户端实例
-        try initNgtcp2Client(self, m);
+        // 初始化原生 zlquic 客户端实例
+        try initNativeClient(self, m);
+        self.peer_closed = false;
 
         self.hs_start_ns = time.nanoTimestamp();
         self.hs_done = false;
@@ -438,6 +414,7 @@ pub const Http3Conn = struct {
     /// 留在槽位里，下一轮从 offered=0 重试；首包已发出的流续传剩余字节。
     pub fn fillStreams(self: *Http3Conn, m: *metrics.WorkerMetrics) void {
         if (self.state != .active or self.conn == null) return;
+        const conn = self.conn.?;
         self.ensurePendingPackets() catch {
             m.recordReadWriteErrorAt(time.nanoTimestamp());
             return;
@@ -450,9 +427,6 @@ pub const Http3Conn = struct {
 
         const now = time.nanoTimestamp();
         const req_len = self.req_stream_len;
-        const BATCH_SIZE = 16;
-        const pkt_bufs = self.pending_packets.?;
-        var batch_count: usize = 0;
         var allow_new_streams = true;
 
         var ready = self.ready_slots.iterator(.{});
@@ -478,97 +452,47 @@ pub const Http3Conn = struct {
                     self.awaiting_rate = false;
                     m.awaiting_rate_count -= 1;
                 }
-                var stream_id: i64 = -1;
-                const open_rv = c.ngtcp2_conn_open_bidi_stream(self.conn.?, &stream_id, slot);
-                if (open_rv != 0) {
-                    // 服务端流信用未授予 / 已达上限：这里必须退还令牌并留下证据，
-                    // 否则表现为整轮 0 请求 0 错误，无法与链路故障区分。
-                    handshake_diag.log(self.id, "bidi_open_failed", self.active_stream_count, @intCast(-open_rv));
+                const stream_id = conn.openBidiStream() catch |err| {
+                    handshake_diag.log(self.id, "bidi_open_failed", self.active_stream_count, @intFromError(err));
                     m.refundRequestTokens(1);
                     break;
-                }
-                // 先置槽位以绑定 ngtcp2 回调；metric 提交延后到首包 sendmmsg 成功
+                };
                 prepareStreamSlot(slot, stream_id, now, m.last_acquired_sched_ns, false, self.allocator);
                 self.active_stream_count += 1;
             }
 
-            // 循环 writev_stream 生成该流剩余请求字节的包
-            while (slot.offered < req_len) {
-                if (batch_count >= BATCH_SIZE) {
-                    self.pending_count = batch_count;
-                    self.flushPendingPackets(m);
-                    batch_count = 0;
-                    if (self.pending_count != 0) break :stream_loop;
-                }
-                var vecs: [1]c.ngtcp2_vec = undefined;
-                vecs[0] = c.ngtcp2_vec{
-                    .base = @constCast(self.req_stream.ptr + slot.offered),
-                    .len = req_len - slot.offered,
+            if (slot.offered < req_len) {
+                conn.sendStreamDataStatic(slot.stream_id, self.req_stream[slot.offered..req_len], true) catch |err| switch (err) {
+                    error.WouldBlock, error.StreamLimitReached => break :stream_loop,
+                    else => {
+                        m.recordReadWriteErrorAt(time.nanoTimestamp());
+                        break :stream_loop;
+                    },
                 };
-                var pdatalen: c.ngtcp2_ssize = 0;
-                const nwrite = c.ngtcp2_conn_writev_stream_versioned(
-                    self.conn.?,
-                    &self.path_info,
-                    c.NGTCP2_PKT_INFO_VERSION,
-                    null,
-                    &pkt_bufs[batch_count].bytes,
-                    pkt_bufs[batch_count].bytes.len,
-                    &pdatalen,
-                    c.NGTCP2_WRITE_STREAM_FLAG_FIN,
-                    slot.stream_id,
-                    &vecs,
-                    1,
-                    now,
-                );
-
-                if (nwrite == c.NGTCP2_ERR_STREAM_DATA_BLOCKED) break;
-                if (nwrite < 0) {
-                    // 协议/内部错误：交给 maintain() 的超时检测重建连接
-                    m.recordReadWriteErrorAt(time.nanoTimestamp());
-                    break :stream_loop;
-                }
-                if (nwrite == 0) {
-                    // 连接级无法出包（cwnd 满 / 拥塞）：保留槽位与令牌，下一轮续发
-                    break :stream_loop;
-                }
-
-                const carries_data = pdatalen > 0;
-                const is_first_data_packet = carries_data and slot.offered == 0;
-                if (carries_data) slot.offered += @intCast(pdatalen);
-
-                pkt_bufs[batch_count].len = @intCast(nwrite);
-                pkt_bufs[batch_count].first_slot = if (is_first_data_packet) slot else null;
-                pkt_bufs[batch_count].stream_id = slot.stream_id;
-                batch_count += 1;
-
-                if (!carries_data) break; // 控制包：该流数据暂不可发，等下一轮
-                if (slot.offered >= req_len) {
-                    self.ready_slots.unset(index);
-                    self.ready_count -= 1;
-                    break; // FIN 已随末包发出
-                }
+                const counted = m.isMeasurementOpenAt(now);
+                slot.start_ns = now;
+                slot.measured = counted;
+                slot.first_packet_sent = true;
+                if (counted) m.recordRequestSent(now, slot.sched_ns);
+                slot.offered = req_len;
+                self.ready_slots.unset(index);
+                self.ready_count -= 1;
             }
         }
-
-        if (batch_count > 0) {
-            self.pending_count = batch_count;
-            self.flushPendingPackets(m);
-        }
-        _ = c.ngtcp2_conn_update_pkt_tx_time(self.conn.?, now);
     }
 
-    /// ngtcp2 为本地创建的双向流保存槽地址。槽可能在旧流关闭前被复用，
-    /// 因此回调仍需比较流 ID，忽略指向已复用槽的旧回调。
-    pub fn callbackSlot(stream_id: i64, stream_user_data: ?*anyopaque) ?*StreamSlot {
+    pub fn findActiveSlot(self: *Http3Conn, stream_id: i64) ?*StreamSlot {
         if ((stream_id & 0x03) != 0) return null;
-        const slot: *StreamSlot = @ptrCast(@alignCast(stream_user_data orelse return null));
-        return if (slot.active and slot.stream_id == stream_id) slot else null;
+        for (self.stream_slots) |*slot| {
+            if (slot.active and slot.stream_id == stream_id) return slot;
+        }
+        return null;
     }
 
     pub fn getExpiry(self: *Http3Conn) ?u64 {
         const conn = self.conn orelse return null;
         if (self.expiry_ns) |expiry| return expiry;
-        const expiry = c.ngtcp2_conn_get_expiry(conn);
+        const expiry = conn.recoveryDeadline();
         self.expiry_ns = expiry;
         return expiry;
     }
@@ -584,19 +508,21 @@ pub const Http3Conn = struct {
 
     pub fn driveSend(self: *Http3Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) anyerror!void {
         _ = epoll_fd;
-        if (self.conn == null) return;
+        const conn = self.conn orelse return;
         try self.ensurePendingPackets();
         self.flushPendingPackets(m);
         if (self.pending_count != 0) return;
 
-        // 处理 ngtcp2 定时器到期（PTO/loss detection 等）
-        const expiry = self.getExpiry() orelse return;
-        self.expiry_ns = null;
+        // 处理原生 QUIC 定时器到期（PTO/loss detection 等）
         var now = time.nanoTimestamp();
-        if (expiry <= now) {
-            _ = c.ngtcp2_conn_handle_expiry(self.conn.?, now);
-            now = time.nanoTimestamp();
+        if (self.getExpiry()) |expiry| {
+            self.expiry_ns = null;
+            if (expiry <= now) {
+                conn.handleTimeout(now);
+                now = time.nanoTimestamp();
+            }
         }
+        conn.postTxFlush();
 
         const BATCH_SIZE = 16;
         const pkt_bufs = self.pending_packets.?;
@@ -604,18 +530,10 @@ pub const Http3Conn = struct {
         for (0..64) |_| {
             var count: usize = 0;
             while (count < BATCH_SIZE) {
-                const nwrite = c.ngtcp2_conn_write_pkt_versioned(
-                    self.conn.?,
-                    &self.path_info,
-                    c.NGTCP2_PKT_INFO_VERSION,
-                    null,
-                    &pkt_bufs[count].bytes,
-                    pkt_bufs[count].bytes.len,
-                    now,
-                );
-                if (nwrite <= 0) break;
-
-                pkt_bufs[count].len = @intCast(nwrite);
+                const tx_pkt = conn.popPendingTx() orelse break;
+                const copy_len = @min(tx_pkt.len, pkt_bufs[count].bytes.len);
+                @memcpy(pkt_bufs[count].bytes[0..copy_len], tx_pkt.data[0..copy_len]);
+                pkt_bufs[count].len = copy_len;
                 pkt_bufs[count].first_slot = null;
                 count += 1;
             }
@@ -678,23 +596,8 @@ pub const Http3Conn = struct {
                 const r = self.recv_msgs[i].len;
                 if (r > 0) {
                     if (counted) m.bytes_received += @intCast(r);
-                    const rv = c.ngtcp2_conn_read_pkt(
-                        self.conn.?,
-                        &self.path_info,
-                        null,
-                        &recv_bufs[i],
-                        r,
-                        now,
-                    );
-                    if (rv < 0) {
-                        if (rv == c.NGTCP2_ERR_DRAINING or rv == c.NGTCP2_ERR_CLOSING) {
-                            // Retire requests at the observed connection close instead of
-                            // leaving them in flight until the worker's hard stop.
-                            self.cleanup(epoll_fd);
-                            return;
-                        }
-                        std.debug.print("DEBUG H3 READ_PKT FAILED: rv={d} ({s}) len={d}\n", .{ rv, std.mem.span(c.ngtcp2_strerror(rv)), r });
-                        // QUIC 协议/解密致命错误：拆除并重连，避免连接进入破损态继续发包
+                    self.conn.?.ingestDatagram(recv_bufs[i][0..r], now) catch |ingest_err| {
+                        handshake_diag.log(self.id, "ingest_failed", @intFromError(ingest_err), r);
                         if (self.state == .handshaking) {
                             m.recordConnectErrorAt(time.nanoTimestamp());
                         } else {
@@ -702,6 +605,10 @@ pub const Http3Conn = struct {
                         }
                         self.cleanupWithReason(epoll_fd, .quic_protocol);
                         try self.startConnect(epoll_fd, m);
+                        return;
+                    };
+                    if (self.peer_closed) {
+                        self.cleanup(epoll_fd);
                         return;
                     }
                 }
@@ -711,7 +618,7 @@ pub const Http3Conn = struct {
         }
 
         // 如果握手完成，将状态提升为 .active
-        if (self.state == .handshaking and c.ngtcp2_conn_get_handshake_completed(self.conn.?) != 0) {
+        if (self.state == .handshaking and self.conn.?.gate.state == .established) {
             self.state = .active;
             handshake_diag.log(self.id, "handshake_completed", time.nanoTimestamp() - self.hs_start_ns, self.hs_flight.items.len);
             // 握手完成记账与退避清零收敛到 conn_fsm（metrics 可能尚未挂上，故传可空指针）
@@ -822,9 +729,10 @@ pub const Http3Conn = struct {
             self.fd = -1;
         }
         if (self.conn) |cn| {
-            c.ngtcp2_conn_del(cn);
+            cn.deinit();
             self.conn = null;
         }
+        self.peer_closed = false;
         self.state = .closed;
         self.awaiting_rate = false;
         self.active_stream_count = 0;
@@ -881,8 +789,8 @@ test "http3: completed slots become ready and ignore callbacks from old streams"
     try std.testing.expectEqual(@as(usize, 0), conn.active_stream_count);
 
     prepareStreamSlot(slot, 4, 20, 0, false, allocator);
-    try std.testing.expect(Http3Conn.callbackSlot(0, slot) == null);
-    try std.testing.expect(Http3Conn.callbackSlot(4, slot) == slot);
+    try std.testing.expect(conn.findActiveSlot(0) == null);
+    try std.testing.expect(conn.findActiveSlot(4) == slot);
     retireStreamSlot(slot, allocator);
 }
 
@@ -958,4 +866,26 @@ test "http3: drain cleanup counts each measured request once by reason and respo
     try std.testing.expectEqual(@as(u64, 1), m.generator.h3_drain_failures.awaiting_response);
     try std.testing.expectEqual(@as(u64, 1), m.generator.h3_drain_failures.response_started);
     try std.testing.expectEqual(@as(u64, 0), m.generator.h3_drain_failures.connection_closed);
+}
+
+test "http3: native zlquic client emits Initial and opens control + request streams" {
+    const a = std.testing.allocator;
+    var conn = try Http3Conn.initDefault(a, 0, "127.0.0.1", 443, null, "/", "localhost", 2);
+    defer conn.deinit();
+
+    var m = metrics.WorkerMetrics{ .measurement_active = true };
+    conn.metrics = &m;
+    try quic_setup.initNativeClient(&conn, &m);
+    try std.testing.expect(conn.conn != null);
+    const nc = conn.conn.?;
+    try std.testing.expectEqual(zlquic.engine.connection.ConnectionState.handshaking, nc.gate.state);
+    const init_pkt = nc.popPendingTx() orelse return error.MissingInitialPacket;
+    try std.testing.expect(init_pkt.len >= 1200);
+
+    try nc.installAppKeys([_]u8{1} ** 32, [_]u8{2} ** 32, [_]u8{3} ** 16, [_]u8{4} ** 12, [_]u8{5} ** 16, [_]u8{6} ** 16, [_]u8{7} ** 12, [_]u8{8} ** 16);
+    conn.state = .active;
+    conn.fillStreams(&m);
+    try std.testing.expect(conn.control_streams_opened);
+    try std.testing.expect(conn.active_stream_count > 0);
+    try std.testing.expect(nc.peekPendingTx() != null);
 }
