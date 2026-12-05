@@ -25,12 +25,13 @@ pub fn initNativeClient(self: *Http3Conn, m: *metrics.WorkerMetrics) !void {
     _ = m;
     var dcid_bytes: [8]u8 = undefined;
     var scid_bytes: [8]u8 = undefined;
-    quic_tls.fillRandom(&dcid_bytes);
-    quic_tls.fillRandom(&scid_bytes);
+    try quic_tls.fillRandom(&dcid_bytes);
+    try quic_tls.fillRandom(&scid_bytes);
     const dcid = ConnectionId.init(&dcid_bytes);
     const scid = ConnectionId.init(&scid_bytes);
 
-    self.tls = try quic_tls.QuicClientTls.init();
+    self.tls = try quic_tls.QuicClientTls.initBare();
+    self.tls.alpn = "h3";
     self.tls.verify_tls = self.verify_tls;
     self.tls.peer_name = self.host;
 

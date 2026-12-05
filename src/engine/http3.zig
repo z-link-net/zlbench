@@ -49,7 +49,9 @@ var shared_prov_lock: std.atomic.Mutex = .unlocked;
 var shared_prov: ?*cp.DefaultCryptoProvider = null;
 
 fn sharedCryptoProvider() !*cp.DefaultCryptoProvider {
-    while (!shared_prov_lock.tryLock()) std.Thread.yield() catch { swallowed.note(.thread_yield); };
+    while (!shared_prov_lock.tryLock()) std.Thread.yield() catch {
+        swallowed.note(.thread_yield);
+    };
     defer shared_prov_lock.unlock();
     if (shared_prov == null) {
         const p = try cp.DefaultCryptoProvider.create(std.heap.c_allocator);
@@ -172,7 +174,11 @@ pub const Http3Conn = struct {
             .stream_slots = stream_slots,
             .ready_slots = ready_slots,
             .ready_count = stream_slots.len,
-            .tls = try quic_tls.QuicClientTls.init(),
+            .tls = blk: {
+                var tls = try quic_tls.QuicClientTls.initBare();
+                tls.alpn = "h3";
+                break :blk tls;
+            },
             .crypto_prov = prov,
             .allocator = allocator,
             .data = data,
@@ -644,7 +650,9 @@ pub const Http3Conn = struct {
         switch (self.state) {
             .backoff => {
                 if (conn_fsm.backoffExpired(self, now)) {
-                    self.startConnect(epoll_fd, m) catch { swallowed.note(.http_connect); };
+                    self.startConnect(epoll_fd, m) catch {
+                        swallowed.note(.http_connect);
+                    };
                 }
             },
             .handshaking, .active => {
