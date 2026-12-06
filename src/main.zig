@@ -361,8 +361,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .run => {
             try resolveTargetDual(allocator, &config);
 
-            if (config.url.is_tls and !config.verify_tls and config.proto != .h3) {
-                std.debug.print("warning: TLS certificate verification is DISABLED (SSL_VERIFY_NONE). " ++ "pass --verify-tls to enforce chain + hostname checks.\n", .{});
+            if (config.url.is_tls and !config.verify_tls) {
+                std.debug.print("warning: TLS certificate verification is DISABLED. " ++ "pass --verify-tls to enforce chain + hostname checks.\n", .{});
             }
             var effective_config = config;
             effective_config.collect_worker_affinity = config.json_output;

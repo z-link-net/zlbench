@@ -221,6 +221,12 @@ pub const Config = struct {
     // 放宽校验门禁：保留守恒/窗口检查，但忽略非 2xx 与传输错误导致的 fail-closed
     tolerate_errors: bool = false,
     verify_tls: bool = false,
+    /// H3 自定义 CA（PEM）；仅 `--verify-tls --h3` 生效。
+    ca_file: ?[]const u8 = null,
+    /// H3 实验性 ML-DSA-65 证书校验；需同时提供 --verify-tls 与 --ca-file。
+    allow_mldsa: bool = false,
+    /// H3 ML-DSA CRL 文件（PEM/DER）；需同时提供 --allow-mldsa/--ca-file/--verify-tls。
+    crl_file: ?[]const u8 = null,
 
     // 阶梯重复次数 / 失败后是否继续（None = 用 TOML 真源）
     repeat: ?usize = null,
@@ -581,6 +587,16 @@ pub const Config = struct {
                 config.tolerate_errors = true;
             } else if (std.mem.eql(u8, arg, "--verify-tls")) {
                 config.verify_tls = true;
+            } else if (std.mem.eql(u8, arg, "--ca-file")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.ca_file = args[i];
+            } else if (std.mem.eql(u8, arg, "--allow-mldsa")) {
+                config.allow_mldsa = true;
+            } else if (std.mem.eql(u8, arg, "--crl-file")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgumentValue;
+                config.crl_file = args[i];
             } else if (std.mem.eql(u8, arg, "--json")) {
                 config.json_output = true;
             } else if (std.mem.eql(u8, arg, "--h1")) {
@@ -825,12 +841,47 @@ pub const Config = struct {
             }
         }
 
-        // HTTP/3 走手写 TLS（proto/quic_client_tls.zig）：只做密钥派生与 Finished 校验，
-        // 没有任何证书链 / 域名校验能力。若允许 `--verify-tls --h3` 共存，用户会以为开了校验
-        // 而实际被静忽略，所以 fail-closed 直接拒绝这个组合。
-        if (config.verify_tls and config.proto == .h3) {
+        // H3 客户端现已接入 zlquic 的证书链/主机名校验；ML-DSA 自签证书
+        // 还需要显式 CA 与 allow_mldsa，避免“开了校验但实际无法验证”的静默空转。
+        if (config.ca_file != null and config.proto != .h3) {
             if (!@import("builtin").is_test) {
-                std.debug.print("Error: --verify-tls is not supported for HTTP/3 (the QUIC TLS stack performs no certificate validation)\n", .{});
+                std.debug.print("Error: --ca-file is only supported for HTTP/3\n", .{});
+            }
+            return error.InvalidArgument;
+        }
+        if (config.allow_mldsa and config.proto != .h3) {
+            if (!@import("builtin").is_test) {
+                std.debug.print("Error: --allow-mldsa is only supported for HTTP/3\n", .{});
+            }
+            return error.InvalidArgument;
+        }
+        if (config.allow_mldsa and !config.verify_tls) {
+            if (!@import("builtin").is_test) {
+                std.debug.print("Error: --allow-mldsa requires --verify-tls\n", .{});
+            }
+            return error.InvalidArgument;
+        }
+        if (config.allow_mldsa and config.ca_file == null) {
+            if (!@import("builtin").is_test) {
+                std.debug.print("Error: --allow-mldsa requires --ca-file with the self-signed ML-DSA certificate\n", .{});
+            }
+            return error.InvalidArgument;
+        }
+        if (config.ca_file != null and !config.verify_tls) {
+            if (!@import("builtin").is_test) {
+                std.debug.print("Error: --ca-file requires --verify-tls\n", .{});
+            }
+            return error.InvalidArgument;
+        }
+        if (config.crl_file != null and config.proto != .h3) {
+            if (!@import("builtin").is_test) {
+                std.debug.print("Error: --crl-file is only supported for HTTP/3\n", .{});
+            }
+            return error.InvalidArgument;
+        }
+        if (config.crl_file != null and (!config.verify_tls or !config.allow_mldsa or config.ca_file == null)) {
+            if (!@import("builtin").is_test) {
+                std.debug.print("Error: --crl-file requires --verify-tls --allow-mldsa --ca-file\n", .{});
             }
             return error.InvalidArgument;
         }
@@ -1035,22 +1086,43 @@ test "cli: Config rejects zero connections" {
     try std.testing.expectError(error.InvalidArgument, Config.parseArgs(std.testing.allocator, &args));
 }
 
-// H3 不具备证书校验能力，--verify-tls 对它是空转，必须拒绝而不是默不作声。
-test "cli: Config rejects --verify-tls with h3" {
+test "cli: Config accepts --verify-tls with h3" {
     const args = [_][]const u8{ "zlbench", "--h3", "--verify-tls", "-d", "1s", "https://127.0.0.1/" };
-    try std.testing.expectError(error.InvalidArgument, Config.parseArgs(std.testing.allocator, &args));
-}
-
-test "cli: Config accepts --verify-tls for h2 and plain h3" {
-    const with_h2 = [_][]const u8{ "zlbench", "--h2", "--verify-tls", "-d", "1s", "https://127.0.0.1/" };
-    var cfg = try Config.parseArgs(std.testing.allocator, &with_h2);
+    var cfg = try Config.parseArgs(std.testing.allocator, &args);
     defer cfg.deinit(std.testing.allocator);
     try std.testing.expect(cfg.verify_tls);
+}
 
-    const plain_h3 = [_][]const u8{ "zlbench", "--h3", "-d", "1s", "https://127.0.0.1/" };
-    var cfg3 = try Config.parseArgs(std.testing.allocator, &plain_h3);
-    defer cfg3.deinit(std.testing.allocator);
-    try std.testing.expect(!cfg3.verify_tls);
+test "cli: Config accepts --ca-file and --allow-mldsa for h3" {
+    const args = [_][]const u8{ "zlbench", "--h3", "--verify-tls", "--ca-file", "pqc.pem", "--allow-mldsa", "-d", "1s", "https://127.0.0.1/" };
+    var cfg = try Config.parseArgs(std.testing.allocator, &args);
+    defer cfg.deinit(std.testing.allocator);
+    try std.testing.expect(cfg.verify_tls);
+    try std.testing.expectEqualStrings("pqc.pem", cfg.ca_file.?);
+    try std.testing.expect(cfg.allow_mldsa);
+}
+
+test "cli: Config requires ca-file and verify-tls for --allow-mldsa" {
+    const no_ca = [_][]const u8{ "zlbench", "--h3", "--verify-tls", "--allow-mldsa", "-d", "1s", "https://127.0.0.1/" };
+    try std.testing.expectError(error.InvalidArgument, Config.parseArgs(std.testing.allocator, &no_ca));
+    const no_verify = [_][]const u8{ "zlbench", "--h3", "--ca-file", "pqc.pem", "--allow-mldsa", "-d", "1s", "https://127.0.0.1/" };
+    try std.testing.expectError(error.InvalidArgument, Config.parseArgs(std.testing.allocator, &no_verify));
+    const h2_ca = [_][]const u8{ "zlbench", "--h2", "--verify-tls", "--ca-file", "pqc.pem", "-d", "1s", "https://127.0.0.1/" };
+    try std.testing.expectError(error.InvalidArgument, Config.parseArgs(std.testing.allocator, &h2_ca));
+}
+
+test "cli: Config accepts --crl-file with h3 mldsa ca" {
+    const args = [_][]const u8{ "zlbench", "--h3", "--verify-tls", "--ca-file", "pqc.pem", "--allow-mldsa", "--crl-file", "pqc.crl", "-d", "1s", "https://127.0.0.1/" };
+    var cfg = try Config.parseArgs(std.testing.allocator, &args);
+    defer cfg.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("pqc.crl", cfg.crl_file.?);
+}
+
+test "cli: Config requires mldsa, verify-tls and ca-file for --crl-file" {
+    const no_mldsa = [_][]const u8{ "zlbench", "--h3", "--verify-tls", "--ca-file", "pqc.pem", "--crl-file", "pqc.crl", "-d", "1s", "https://127.0.0.1/" };
+    try std.testing.expectError(error.InvalidArgument, Config.parseArgs(std.testing.allocator, &no_mldsa));
+    const h2_crl = [_][]const u8{ "zlbench", "--h2", "--verify-tls", "--ca-file", "pqc.pem", "--allow-mldsa", "--crl-file", "pqc.crl", "-d", "1s", "https://127.0.0.1/" };
+    try std.testing.expectError(error.InvalidArgument, Config.parseArgs(std.testing.allocator, &h2_crl));
 }
 
 test "cli: Config accepts --warmup" {

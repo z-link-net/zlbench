@@ -492,6 +492,9 @@ fn prepareConfig(allocator: std.mem.Allocator, spec: ParsedJobSpec) !cli.Config 
         .raw_url = url,
         .proto = spec.protocol orelse return error.InvalidProtocol,
         .verify_tls = spec.verify_tls,
+        .ca_file = if (spec.ca_file.len > 0) spec.ca_file else null,
+        .allow_mldsa = spec.allow_mldsa,
+        .crl_file = if (spec.crl_file.len > 0) spec.crl_file else null,
         .prefer_ipv6 = spec.prefer_ipv6,
         .dns_resolver = spec.dns_resolver orelse return error.InvalidDnsResolver,
         .distributed = spec.distributed,
@@ -746,6 +749,12 @@ pub const ParsedJobSpec = struct {
     protocol: ?cli.Protocol = .auto,
     dns_resolver: ?cli.DnsResolver = .posix,
     verify_tls: bool = false,
+    /// HTTP/3 自定义 CA（PEM）；空字符串表示不指定。
+    ca_file: []const u8 = "",
+    /// HTTP/3 实验性 ML-DSA-65 证书校验。
+    allow_mldsa: bool = false,
+    /// HTTP/3 ML-DSA CRL 文件；空字符串表示不指定。
+    crl_file: []const u8 = "",
     prefer_ipv6: bool = false,
     concurrency: usize = 1000,
     thread_count: ?usize = null,
@@ -823,6 +832,8 @@ pub fn parseJobSpecFromHttp(allocator: std.mem.Allocator, req: []const u8) Parse
 
     spec.project = jsonStr(obj, allocator, &.{"project"}, spec.project);
     spec.target_url = jsonStr(obj, allocator, &.{ "target_url", "url" }, spec.target_url);
+    spec.ca_file = jsonStr(obj, allocator, &.{"ca_file"}, spec.ca_file);
+    spec.crl_file = jsonStr(obj, allocator, &.{"crl_file"}, spec.crl_file);
     if (obj.get("scenario")) |value| {
         if (value != .string) {
             spec.invalid_options = true;
@@ -866,7 +877,7 @@ pub fn parseJobSpecFromHttp(allocator: std.mem.Allocator, req: []const u8) Parse
     spec.min_qps = jsonNum(obj, "min_qps", spec.min_qps);
     spec.max_error_rate = jsonNum(obj, "max_error_rate", spec.max_error_rate);
 
-    inline for (.{ "distributed", "verify_tls", "prefer_ipv6" }) |name| {
+    inline for (.{ "distributed", "verify_tls", "allow_mldsa", "prefer_ipv6" }) |name| {
         if (obj.get(name)) |value| {
             if (value != .bool) {
                 spec.invalid_options = true;
@@ -997,6 +1008,19 @@ test "jobs: parseJobSpecFromHttp reads aliases, numbers, distributed and nodes" 
     const nobody = parseJobSpecFromHttp(a, "GET /x HTTP/1.1\r\n\r\n");
     const default_spec: ParsedJobSpec = .{};
     try std.testing.expectEqual(default_spec.concurrency, nobody.concurrency); // 无 body=全默认
+}
+
+test "jobs: parseJobSpecFromHttp reads ca_file, allow_mldsa and crl_file" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const req = "POST /api/jobs HTTP/1.1\r\n\r\n" ++
+        "{\"target_url\":\"https://127.0.0.1/\",\"protocol\":\"h3\",\"verify_tls\":true," ++
+        "\"ca_file\":\"/tmp/pqc.pem\",\"allow_mldsa\":true,\"crl_file\":\"/tmp/pqc.crl\"}";
+    const spec = parseJobSpecFromHttp(arena.allocator(), req);
+    try std.testing.expectEqualStrings("/tmp/pqc.pem", spec.ca_file);
+    try std.testing.expect(spec.allow_mldsa);
+    try std.testing.expect(spec.verify_tls);
+    try std.testing.expectEqualStrings("/tmp/pqc.crl", spec.crl_file);
 }
 
 test "jobs: jobSpecTooLong mirrors the fixed storage sizes" {

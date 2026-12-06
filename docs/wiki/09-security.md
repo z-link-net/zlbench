@@ -80,10 +80,12 @@ X-API-Token: <token>
 
 - 压测常针对自签名测试端点，默认 `SSL_VERIFY_NONE`；未启用校验时运行前打印明确告警。
 - 对 `https` / `wss` / `grpcs` 目标传 `--verify-tls` 即启用**证书链校验 + 系统根证书 +
-  主机名匹配**。
-- **HTTP/3 例外**：H3 走手写 TLS（仅密钥派生 + Finished 校验），**不具备任何证书校验能力**，
-  因此 `--h3 --verify-tls` 被 **fail-closed 拒绝**，而非静默忽略。见
-  [已知限制](12-known-limitations.md)。
+  主机名匹配**；HTTP/3 客户端复用 zlquic/zlcore 的证书校验路径，同样生效。
+- HTTP/3 实验性 ML-DSA-65 证书（自签、自签 CA 链或中间 CA 链）还需 `--ca-file <pem>`
+  与 `--allow-mldsa`；缺少任一参数即 fail-closed 拒绝。若服务端下发 OCSP staple，
+  H3 客户端会校验 CertID、good/revoked/unknown 状态、有效期与 CA 签名；
+  `--crl-file` 可启用 CRL 吊销检查。WebUI 的 TLS 选项同样提供 CA file、
+  Allow ML-DSA-65 与 CRL file，仅 HTTP/3 生效。见 [已知限制](12-known-limitations.md)。
 
 ---
 
@@ -111,6 +113,6 @@ X-API-Token: <token>
 | 控制面绑定 | 127.0.0.1 | 非回环需 `ZLBENCH_API_TOKEN`，否则拒启 |
 | API 鉴权 | 回环免令牌 | 设令牌后写操作需 Bearer/X-API-Token（常量时间） |
 | 目标白名单 | 空=限主机，仍拦元数据 | `ZLBENCH_TARGET_ALLOWLIST` |
-| TLS 校验 | 关（告警） | `--verify-tls`（H3 拒绝） |
+| TLS 校验 | 关（告警） | `--verify-tls`；ML-DSA 自签加 `--ca-file` + `--allow-mldsa` |
 | env 文件权限 | 安装器强制 0600 | 过宽即安装失败 |
 | 元数据/链路本地 | 永远拒绝 | 不可放宽 |

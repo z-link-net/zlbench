@@ -74,9 +74,9 @@ per-worker epoll、失败即 fail-closed 记账**。
   客户端解码方向（响应头）的动态索引引用、encoder stream 插入指令解析、RIC/KIC 同步。
   **不实现**：客户端编码方向动态插入（请求头仍用静态表）、decoder stream 的 Section Ack /
   Stream Cancel（基准测试连接生命周期短，无需 ACK）。
-- **QUIC TLS 1.3**（`proto/quic_client_tls.zig`）：纯 Zig 手写 TLS，仅做密钥派生 +
-  Finished 校验（`std.crypto` 的 HKDF/HMAC/SHA256）。**不具备证书校验能力**，因此
-  `--h3 --verify-tls` 被 fail-closed 拒绝，而非静默忽略。
+- **QUIC TLS 1.3**（`proto/quic_client_tls.zig`）：纯 Zig 手写 TLS，密钥派生 +
+  Finished 校验，并复用 zlquic 的证书链/主机名校验。`--h3 --verify-tls` 可用；
+  实验性 ML-DSA-65 自签证书需再传 `--ca-file` 与 `--allow-mldsa`。
 
 > H3 互操作冒烟：`scripts/h3_interop_smoke.sh` + aioquic（内部 pylsqpack 严格解码器）
 > 验证静态表编码的请求 HEADERS 可被对端完整解出。仅证明冒烟覆盖的方向，不证明整体

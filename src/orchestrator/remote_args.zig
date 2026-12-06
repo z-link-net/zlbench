@@ -32,6 +32,9 @@ pub const RemoteParams = struct {
     tolerate_errors: bool,
     show_latency: bool,
     verify_tls: bool,
+    ca_file: ?[]const u8,
+    allow_mldsa: bool,
+    crl_file: ?[]const u8,
     tcp_fast_open: bool,
     start_at_ns: u64,
     sock_buf_kb: u32,
@@ -61,6 +64,9 @@ pub const RemoteParams = struct {
             .tolerate_errors = cfg.tolerate_errors,
             .show_latency = cfg.show_latency,
             .verify_tls = cfg.verify_tls,
+            .ca_file = cfg.ca_file,
+            .allow_mldsa = cfg.allow_mldsa,
+            .crl_file = cfg.crl_file,
             .tcp_fast_open = cfg.tcp_fast_open,
             .start_at_ns = start_at_ns,
             .sock_buf_kb = cfg.sock_buf_kb,
@@ -138,6 +144,15 @@ fn appendOptionalRemoteArgs(p: RemoteParams, sink: anytype) !void {
     if (p.tolerate_errors) try sink.add("--tolerate-errors");
     if (p.show_latency) try sink.add("--latency");
     if (p.verify_tls) try sink.add("--verify-tls");
+    if (p.ca_file) |path| {
+        try sink.add("--ca-file");
+        try sink.add(path);
+    }
+    if (p.allow_mldsa) try sink.add("--allow-mldsa");
+    if (p.crl_file) |path| {
+        try sink.add("--crl-file");
+        try sink.add(path);
+    }
     if (p.tcp_fast_open) try sink.add("--tcp-fast-open");
     if (p.sock_buf_kb > 0) {
         try sink.add("--sock-buf");

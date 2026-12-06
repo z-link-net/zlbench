@@ -39,7 +39,7 @@ gRPC 消息前缀：1 字节压缩标志 + 4 字节大端长度，其后接 Prot
 
 **fail-closed（失败即阻断）**
 zlbench 的核心工程口径：任何不确定/越界/未验证的情况都**默认拒绝并显式失败**，而不是
-静默放行或假装成功。典型：非回环无令牌拒启、`--h3 --verify-tls` 拒绝、sha 不符拒绝 deploy、
+静默放行或假装成功。典型：非回环无令牌拒启、`--allow-mldsa` 缺少 `--ca-file`/`--verify-tls` 拒绝、sha 不符拒绝 deploy、
 `steps` 未接线拒绝、饱和样本判无效。见 [安全姿态](09-security.md)、[已知限制](12-known-limitations.md)。
 
 **HPACK**

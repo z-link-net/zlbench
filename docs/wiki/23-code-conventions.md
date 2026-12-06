@@ -47,12 +47,12 @@ pub fn maintain(conn: *anyopaque, now: u64) void { ... }
 
 ```zig
 // ✅ 好：显式拒绝
-if (h3 and verify_tls) {
-    return error.H3VerifyTlsNotSupported;
+if (allow_mldsa and ca_file == null) {
+    return error.MlDsaRequiresCaFile;
 }
 
 // ❌ 坏：静默忽略
-if (h3 and verify_tls) {
+if (allow_mldsa and ca_file == null) {
     // ignore
 }
 ```

@@ -80,6 +80,9 @@ pub const Http3Conn = struct {
     bind_ip: ?[]const u8 = null,
     host: []const u8,
     verify_tls: bool = false,
+    ca_file: ?[]const u8 = null,
+    allow_mldsa: bool = false,
+    crl_file: ?[]const u8 = null,
     path: []const u8,
 
     /// 内核 socket 收发缓冲（0 = 协议默认 4MB）。由 worker 按 --sock-buf 注入。

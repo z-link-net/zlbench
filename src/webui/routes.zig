@@ -871,8 +871,20 @@ fn validateJob(allocator: std.mem.Allocator, fd: c_int, spec: jobs.ParsedJobSpec
         "invalid load, transport or cluster node options"
     else if (spec.protocol == null or spec.dns_resolver == null)
         "unsupported protocol or DNS resolver"
-    else if (spec.verify_tls and spec.protocol == .h3)
-        "verify_tls is unavailable for HTTP/3"
+    else if (spec.ca_file.len > 0 and spec.protocol != .h3)
+        "ca_file is only supported for HTTP/3"
+    else if (spec.allow_mldsa and spec.protocol != .h3)
+        "allow_mldsa is only supported for HTTP/3"
+    else if (spec.ca_file.len > 0 and !spec.verify_tls)
+        "ca_file requires verify_tls"
+    else if (spec.allow_mldsa and !spec.verify_tls)
+        "allow_mldsa requires verify_tls"
+    else if (spec.allow_mldsa and spec.ca_file.len == 0)
+        "allow_mldsa requires ca_file"
+    else if (spec.crl_file.len > 0 and spec.protocol != .h3)
+        "crl_file is only supported for HTTP/3"
+    else if (spec.crl_file.len > 0 and (!spec.verify_tls or !spec.allow_mldsa or spec.ca_file.len == 0))
+        "crl_file requires verify_tls, allow_mldsa and ca_file"
     else if (spec.global_rate_limit != null and
         (spec.global_rate_limit.? == 0 or spec.rate_limit != null or !spec.distributed or
             (!std.mem.eql(u8, spec.scenario, "blast")) or

@@ -33,6 +33,9 @@ pub fn initNativeClient(self: *Http3Conn, m: *metrics.WorkerMetrics) !void {
     self.tls = try quic_tls.QuicClientTls.initBare();
     self.tls.alpn = "h3";
     self.tls.verify_tls = self.verify_tls;
+    self.tls.ca_file = self.ca_file;
+    self.tls.policy.allow_mldsa = self.allow_mldsa;
+    self.tls.policy.crl_file = self.crl_file;
     self.tls.peer_name = self.host;
 
     const conn = try NativeConnection.initClient(

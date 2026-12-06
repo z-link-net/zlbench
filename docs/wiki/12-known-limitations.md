@@ -11,8 +11,9 @@ zlbench 诚实标注当前实现边界，避免能力被误读。本文汇总所
   （`proto/qpack_dyn.zig`）；请求头仍用静态表编码。
 - **不实现**：trailers 动态编码、push、DATAGRAM、连接迁移、decoder stream 的
   Section Ack / Stream Cancel。
-- **无证书校验**：H3 走手写 TLS（仅密钥派生 + Finished 校验），故 `--h3 --verify-tls`
-  被 **fail-closed 拒绝**，而非静默忽略。
+- **证书校验需显式开启**：H3 与 H1/H2 都支持 `--verify-tls`；H3 的 ML-DSA-65
+  证书（自签、叶+CA 或中间 CA 链）还需 `--ca-file` + `--allow-mldsa`，缺少参数时 fail-closed 拒绝；
+  服务端下发 OCSP staple 时客户端会校验证书状态与签名；`--crl-file` 可启用 CRL 吊销检查。
 - 互操作证据：`scripts/h3_interop_smoke.sh` + aioquic（内部 pylsqpack 严格解码器）——
   静态表编码的请求 HEADERS 可被对端完整解出（4 个伪头逐字正确），本机回环双向零失败。
   **但这只证明冒烟覆盖的方向**（单响应形态、本机回环、不校验证书），不证明整体 RFC 符合度。
@@ -36,8 +37,8 @@ zlbench 诚实标注当前实现边界，避免能力被误读。本文汇总所
 ## 3. TLS 证书校验默认关闭（opt-in）
 
 - 默认 `SSL_VERIFY_NONE`（压测常针对自签名测试端点）；未启用时运行前打印明确告警。
-- 需要校验时对 `https`/`wss`/`grpcs` 显式传 `--verify-tls`（证书链 + 系统根 + 主机名匹配）。
-- H3 例外见 §1。
+- 需要校验时对 `https`/`wss`/`grpcs` 显式传 `--verify-tls`（证书链 + 系统根 + 主机名匹配），H3 同样生效。
+- H3 的 ML-DSA-65 证书（自签、叶+CA 或中间 CA 链）需再传 `--ca-file` 与 `--allow-mldsa`，见 §1。
 
 ---
 

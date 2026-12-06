@@ -162,6 +162,9 @@ pub const Worker = struct {
                 initialized += 1;
                 conn.sock_buf_bytes = sockBufBytes(config);
                 conn.verify_tls = config.verify_tls;
+                conn.ca_file = config.ca_file;
+                conn.allow_mldsa = config.allow_mldsa;
+                conn.crl_file = config.crl_file;
             }
             w.http3_conns = conns;
         } else if (config.proto == .h2) {

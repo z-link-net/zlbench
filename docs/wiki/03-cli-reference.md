@@ -98,7 +98,10 @@ H3 报告保留 `client_retrans_segs` 作为宿主 TCP 诊断，H3 饱和判定�
 | `--payload-size <int>` | 负载大小 |
 | `--sock-buf <KB>` | socket 缓冲区 KB（0 = 内核自动；高 BDP 链路调大） |
 | `--tfo` | TCP Fast Open |
-| `--verify-tls` | 对 https/wss/grpcs 启用证书链校验 + 系统根 + 主机名匹配（H3 下 fail-closed 拒绝） |
+| `--verify-tls` | 对 https/wss/grpcs 启用证书链校验 + 系统根 + 主机名匹配（HTTP/3 同样生效） |
+| `--ca-file <pem>` | HTTP/3 自定义 CA；需与 `--verify-tls` 同用 |
+| `--allow-mldsa` | HTTP/3 实验性 ML-DSA-65 证书校验（自签、叶+CA 或中间 CA 链；若服务端下发 OCSP staple 会一并校验）；需同时提供 `--verify-tls` 与 `--ca-file` |
+| `--crl-file <pem>` | HTTP/3 ML-DSA CRL 吊销检查（PEM/DER）；需同时提供 `--verify-tls`、`--allow-mldsa` 与 `--ca-file` |
 
 ### 分布式与集群
 

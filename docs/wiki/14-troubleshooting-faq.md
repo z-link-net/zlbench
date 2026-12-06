@@ -91,9 +91,9 @@ CI 用退出码 2 阻断流水线；REST API 用 HTTP 412 表达同一语义。�
 
 ## 5. HTTP/3
 
-### `--h3 --verify-tls` 被拒绝
-- **根因（设计）**：H3 手写 TLS 无证书校验能力，fail-closed 拒绝而非静默忽略。
-- **口径**：H3 实验性，生产关键路径选 H1/H2。见 [已知限制](12-known-limitations.md) §1。
+### `--h3 --verify-tls` 校验失败
+- **根因**：证书链、主机名或系统根不匹配；ML-DSA-65 自签证书未提供 `--ca-file` 或未开 `--allow-mldsa`。
+- **口径**：先确认 `--ca-file` 指向服务端证书/CA，再确认 `host` 与证书 CN/SAN 一致。见 [已知限制](12-known-limitations.md) §1。
 
 ### H3 `error.InvalidStaticIndex` / 解头失败
 - **根因**：QPACK 仅覆盖静态表 + 客户端解码方向动态表；对端用了未实现特性即 fail-closed。
@@ -141,7 +141,7 @@ A：不要。二进制自包含（静态链接 OpenSSL）。`scripts/`、`ci/` �
 A：`-c 100`、`-d 10s`、GET、协议按 scheme/端口 auto。见 [快速上手](02-quickstart.md)。
 
 **Q：怎么压 HTTPS/wss/grpcs 且校验证书？**
-A：传 `--verify-tls`（默认关闭会告警）。H3 不支持校验。见 [安全](09-security.md) §7。
+A：传 `--verify-tls`（默认关闭会告警）。H3 同样支持；ML-DSA 自签证书再加 `--ca-file` 与 `--allow-mldsa`。见 [安全](09-security.md) §7。
 
 **Q：怎么让结论可复现/可追溯？**
 A：报告自带 run_id + git_sha + CPU/内核/sysctl + 随机种子（`--seed`）。见 [度量](07-metrics-measurement.md) §8。
