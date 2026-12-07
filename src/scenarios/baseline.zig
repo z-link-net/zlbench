@@ -159,6 +159,26 @@ fn checkBaseline(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, args: []co
         }
     }
 
+    // Single-run baselines store latency as { "latency_ms": { "p99": N } };
+    // read the same shape used for the current result so P99 regressions gate.
+    if (base_p99 == 0.0) {
+        if (base_root.object.get("latency_ms")) |lat| {
+            if (lat.object.get("p99")) |p| {
+                base_p99 = switch (p) {
+                    .float => |f| f,
+                    .integer => |int| @as(f64, @floatFromInt(int)),
+                    else => 0.0,
+                };
+            }
+        } else if (base_root.object.get("p99_ms")) |p| {
+            base_p99 = switch (p) {
+                .float => |f| f,
+                .integer => |int| @as(f64, @floatFromInt(int)),
+                else => 0.0,
+            };
+        }
+    }
+
     const qps_diff_pct = if (base_qps > 0) ((cur_qps - base_qps) / base_qps) * 100.0 else 0.0;
     const p99_diff_pct = if (base_p99 > 0) ((cur_p99 - base_p99) / base_p99) * 100.0 else 0.0;
 

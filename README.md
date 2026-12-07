@@ -189,6 +189,12 @@ zig build test --summary all
 ./zig-out/bin/zlbench ui --port 8091
 #    跨机（必须带令牌，否则直接拒绝启动）：
 #    ZLBENCH_API_TOKEN=<token> ./zig-out/bin/zlbench ui --port 8091 --host 0.0.0.0
+
+# 9. HTTP/3 基线固化（QUIC-02）：固定 H3 负载 → 保存原始 JSON → 生成回归基线
+#    默认 1000 连接 × 10 streams × 60s；输出到 <repo>/benchmarks/h3/
+../scripts/capture_h3_baseline.sh https://192.168.2.148:8443/
+#    可用 H3_CONNECTIONS / H3_STREAMS / H3_DURATION / H3_WARMUP 覆盖；
+#    H3_BASELINE_CHECK=1 时同时用刚生成的基线做 fail-closed 回归门禁。
 ```
 
 ---
@@ -300,10 +306,12 @@ SSH 发压端在 `zlbench version --json` 声明 `ssh_live_telemetry: 1` 时上�
 
 诚实标注当前实现边界，避免能力被误读：
 
-- **TLS 证书校验（默认关闭，opt-in）**：压测常针对自签名测试端点，默认 `SSL_VERIFY_NONE`。
+- **TLS 证书校验（默认关闭，opt-in）**：压测常针对自签名测试端点，默认不校验证书。
   对 `https`/`wss`/`grpcs` 目标传入 `--verify-tls` 即启用**证书链校验 + 系统根证书 + 主机名匹配**；
-  未启用时运行前会打印明确告警。**HTTP/3 例外**：H3 走手写 TLS（仅密钥派生 + Finished 校验），
-  不具备任何证书校验能力，因此 `--h3 --verify-tls` 被 fail-closed 拒绝，而不是被静默忽略。
+  未启用时运行前会打印明确告警。HTTP/3 同样支持 `--verify-tls`；实验性 ML-DSA-65 证书
+  （自签、叶+CA 或中间 CA 链）需额外传 `--ca-file <pem>`（叶证书或 CA 证书）与 `--allow-mldsa`，
+  若服务端下发 OCSP staple 会一并校验；`--crl-file <pem>` 可启用 CRL 吊销检查，
+  否则按策略拒绝。
 - **控制面绑定口径（默认回环 + fail-closed）**：`zlbench ui` 与 `zlbench agent` **默认只监听
   `127.0.0.1`**。显式 `--host` 绑定非回环地址却未设置 `ZLBENCH_API_TOKEN` 时，**启动即拒绝
   （退出码 2）** 并打印补偿动作 —— 把一台能对外发压的机器裸露给整个网络，代价远高于一次启动失败。

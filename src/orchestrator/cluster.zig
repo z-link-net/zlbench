@@ -22,58 +22,18 @@ pub const nodesDescription = cluster_deploy.nodesDescription;
 pub const runClusterStatus = cluster_deploy.runClusterStatus;
 pub const runClusterDeploy = cluster_deploy.runClusterDeploy;
 
-pub const NodeResult = struct {
-    generator: ?metrics.GeneratorMetrics = null,
-    worker_cpu_ids: ?[]?u16 = null,
-    endpoint: Endpoint,
-    conns: usize,
-    success: bool,
-    qps: f64 = 0.0,
-    mb_s: f64 = 0.0,
-    duration_s: f64 = 0.0,
-    drain_duration_s: f64 = 0.0,
-    requests_sent: u64 = 0,
-    requests_completed: u64 = 0,
-    requests_failed: u64 = 0,
-    requests_aborted_at_stop: u64 = 0,
-    requests_drained_completed: u64 = 0,
-    requests_drained_failed: u64 = 0,
-    requests_drained_non_2xx: u64 = 0,
-    bytes_sent: u64 = 0,
-    bytes_received: u64 = 0,
-    // 远端直方图原始分布：桶必须参与合并，否则聚合分位只能落到 max_ns 兜底
-    latency_count: u64 = 0,
-    latency_sum_ns: u128 = 0,
-    latency_min_ns: u64 = 0,
-    latency_max_ns: u64 = 0,
-    latency_buckets: ?[]const u8 = null,
-    failure_latency: ?metrics.LatencyHistogram = .{},
-    /// 远端自报的 valid；聚合阶段与本地守恒检查取 AND
-    remote_valid: bool = false,
-    /// 远端进程客户端资源采样。CPU 百分比为进程占用，100 表示占满一核。
-    client_samples: u64 = 0,
-    client_softnet_drops: ?u64 = null,
-    client_cpu_pct_peak: f64 = 0.0,
-    client_saturation: []const u8 = "unknown",
-    status_2xx: u64 = 0,
-    status_3xx: u64 = 0,
-    status_4xx: u64 = 0,
-    status_5xx: u64 = 0,
-    status_other: u64 = 0,
-    errors_connect: u64 = 0,
-    errors_timeout: u64 = 0,
-    errors_read_write: u64 = 0,
-    p50_ms: f64 = 0.0,
-    p90_ms: f64 = 0.0,
-    p99_ms: f64 = 0.0,
-    max_ms: f64 = 0.0,
-    error_msg: ?[]const u8 = null,
-};
-
 /// URL 字符白名单校验（fail-closed）：只允许 URL 安全字符，杜绝 shell 元字符
 /// （单引号可逃逸 '{s}' 包裹、$ ` ; | & 等）注入远端命令。
 /// 传输/引号/诊断原语统一收口到 remote_exec（评审 P2-13）：cluster 与 capacity
 /// 共用同一实现，避免"某条分发路径自己忘了转义/丢了 stderr"。此处保留原名做兼容转发。
+const cluster_types = @import("cluster_types.zig");
+pub const NodeResult = cluster_types.NodeResult;
+pub const LiveInterval = cluster_types.LiveInterval;
+pub const live_clock_budget_ns = cluster_types.live_clock_budget_ns;
+pub const ClockCheck = cluster_types.ClockCheck;
+pub const LiveEndpoint = cluster_types.LiveEndpoint;
+pub const LiveObserver = cluster_types.LiveObserver;
+
 pub const isSafeUrlForShell = remote_exec.isSafeUrlForShell;
 pub const SshOpts = remote_exec.SshOpts;
 pub const execSsh = remote_exec.execSsh;
@@ -82,8 +42,6 @@ const remoteDiagnostics = remote_exec.diagnostics;
 const Argv = remote_exec.Argv;
 const CommandSpec = remote_exec.CommandSpec;
 const renderCommand = remote_exec.renderCommand;
-
-
 
 const remote_args = @import("remote_args.zig");
 const RemoteParams = remote_args.RemoteParams;
@@ -201,47 +159,6 @@ fn probeRemoteVersion(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, ep: E
 }
 
 /// 分布式执行工作上下文
-pub const LiveInterval = struct {
-    t_s: f64,
-    interval_s: f64,
-    qps: f64,
-    errors: u64,
-    bytes: u64,
-    p99_ms: f64,
-    outcomes: ?metrics.RequestOutcomes = null,
-    requests: ?u64 = null,
-    window_start_ns: u64 = 0,
-    window_end_ns: u64 = 0,
-    rss_kb: ?u64 = null,
-    fds: ?u64 = null,
-    histogram: ?metrics.LatencyHistogram = null,
-
-    pub fn jsonStringify(self: *const LiveInterval, writer: anytype) !void {
-        try writer.write(.{
-            .t_s = self.t_s,
-            .interval_s = self.interval_s,
-            .qps = self.qps,
-            .errors = self.errors,
-            .bytes = self.bytes,
-            .p99_ms = self.p99_ms,
-            .outcomes = self.outcomes,
-            .requests = self.requests,
-            .window_start_ns = self.window_start_ns,
-            .window_end_ns = self.window_end_ns,
-            .rss_kb = self.rss_kb,
-            .fds = self.fds,
-        });
-    }
-};
-
-pub const live_clock_budget_ns = 150_000_000;
-
-pub const ClockCheck = struct {
-    min_offset_ns: i64,
-    max_offset_ns: i64,
-    out_of_budget: bool,
-};
-
 const ClockReading = struct {
     monotonic_before_ns: u64,
     wall_ns: u64,
@@ -310,23 +227,6 @@ test "cluster: a controller wall-clock step does not produce an offset bound" {
     try std.testing.expect(readClockCheck(obj, start, stepped) == null);
 }
 
-pub const LiveEndpoint = struct {
-    index: usize,
-    host: []const u8,
-    bind_ip: []const u8,
-    conns: usize,
-    state: enum { queued, dispatching, scheduled, running, warming_up, measuring, draining, stopping, disconnected, stopped, failed, completed },
-    sample: ?LiveInterval = null,
-    sample_received_ns: u64 = 0,
-    previous_sample: ?LiveInterval = null,
-    sample_loss: ?timeseries.SampleLoss = null,
-    previous_sample_received_ns: u64 = 0,
-    selected_count: usize = 0,
-    clock_check: ?ClockCheck = null,
-    clock_status: enum { reference, verified, unverified, out_of_budget } = .unverified,
-    clock_probe_count: usize = 0,
-};
-
 fn stateFromPhase(phase: runner.Phase) @FieldType(LiveEndpoint, "state") {
     return switch (phase) {
         .scheduled => .scheduled,
@@ -336,12 +236,6 @@ fn stateFromPhase(phase: runner.Phase) @FieldType(LiveEndpoint, "state") {
         .stopping => .stopping,
     };
 }
-
-pub const LiveObserver = struct {
-    ctx: *anyopaque,
-    publish: *const fn (*anyopaque, LiveEndpoint) void,
-    backfill_agent_samples: bool = false,
-};
 
 const WorkerCtx = struct {
     allocator: std.mem.Allocator,
