@@ -289,12 +289,12 @@ pub const Config = struct {
     // WebUI 实时交互控制台参数 (Option F)
     ui_port: u16 = 8091,
     /// b5f: 默认只听回环。对外暴露必须显式 --host，且强制要求 ZLBENCH_API_TOKEN。
-    ui_bind_ip: []const u8 = "127.0.0.1",
+    ui_bind_ip: []const u8 = "127.0.0.1", // allow-hardcoded: secure default bind, overridable by CLI/env
 
     // Enterprise Agent Daemon 参数 (v1.0.0)
     agent_port: u16 = 9091,
     /// b5f: 同 ui —— 默认回环，跨机调度需显式 --host 0.0.0.0 + 令牌。
-    agent_bind_ip: []const u8 = "127.0.0.1",
+    agent_bind_ip: []const u8 = "127.0.0.1", // allow-hardcoded: secure default bind, overridable by CLI/env
     /// 评审 P2-10：单个 agent 进程可同时承载的任务数（默认 1 = 旧语义）。
     /// 也可用 ZLBENCH_AGENT_MAX_TASKS 给，CLI 显式值优先。
     agent_max_tasks: usize = 1,

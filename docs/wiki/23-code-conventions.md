@@ -330,7 +330,9 @@ test "bucketIndex returns max for >=30s" { ... }
 | `src/config/` | `config.zig` | 配置结构/校验 |
 | | `toml.zig` | TOML 解析器 |
 | `src/webui/` | `webui.zig` | façade |
-| | `routes.zig` | HTTP 路由 |
+| | `routes.zig` | HTTP 路由（集群/状态/WS/提交） |
+| | `routes_jobs.zig` | Job 列表/详情/证据/导出 |
+| | `routes_dispatch.zig` | 连接读取/鉴权/路径分发 |
 | | `jobs.zig` | 任务状态机 |
 | | `job_store.zig` | 任务落盘 |
 | | `http_util.zig` | 收分片/鉴权/响应 |

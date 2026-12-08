@@ -113,13 +113,19 @@ http_util.zig  收分片 / 鉴权 / 响应封装 / 静态资源装载
    ▲
 jobs.zig     任务状态机：内存面板 + 落盘恢复 + 请求体解析
    ▲
-routes.zig   HTTP 路由与端点（REST API、导出、阻塞式压测、WS）
+routes_jobs.zig  Job 列表/详情/证据/导出（REST 读侧）
+   ▲
+routes.zig   HTTP 路由与端点（集群、状态、WS、提交、阻塞式压测）
+   ▲
+routes_dispatch.zig  连接读取、鉴权、路径分发
    ▲
 webui.zig    façade：只持有 startServer（监听 / accept / 线程派发）
 ```
 
 - **`webui.zig`** 是对外唯一入口（façade），只负责 `startServer`：监听、accept、
   按连接派发线程。路由、任务、鉴权全部下沉。
+- **`routes_dispatch.zig`** 负责读取请求/鉴权/路径分发；**`routes_jobs.zig`** 承接 Job
+  列表、详情、证据与导出，`routes.zig` 保留集群/状态/WS/提交等端点。
 - **`job_store.zig`** 解决"历史只活在内存"的问题：ui 重启/崩溃自愈后，`/api/v1/jobs`
   的历史从落盘 JSONL 回放恢复；非终态（QUEUED/RUNNING）在恢复时落成为 FAILED
   （进程已没了，那条任务事实上就是没跑完）。写失败只 WARN，绝不中断压测。
