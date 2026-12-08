@@ -15,6 +15,7 @@ const std = @import("std");
 const time = @import("../stats/time.zig");
 const soak_report = @import("soak_report.zig");
 const metrics = @import("../stats/metrics.zig");
+const os_paths = @import("../os_paths.zig");
 const c = @cImport({
     @cInclude("fcntl.h");
     @cInclude("unistd.h");
@@ -396,7 +397,7 @@ test "job_store: formatLine preserves control bytes in endpoint data" {
 }
 
 fn tmpStorePath(buf: []u8, tag: []const u8) []const u8 {
-    return std.fmt.bufPrint(buf, "/tmp/zlbench-jobs-{s}-{d}.jsonl", .{ tag, time.nanoTimestamp() }) catch unreachable; // unreachable-proof: buf is sized for the /tmp path
+    return std.fmt.bufPrint(buf, os_paths.tmp_jobs_fmt, .{ tag, time.nanoTimestamp() }) catch unreachable; // unreachable-proof: buf is sized for the /tmp path
 }
 
 fn unlinkPath(path: []const u8) void {

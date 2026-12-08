@@ -6,6 +6,7 @@
 const std = @import("std");
 const time = @import("time.zig");
 const build_options = @import("build_options");
+const os_paths = @import("../os_paths.zig");
 
 /// Prometheus 文本格式标签值转义：反斜杠/双引号/换行必须转义，否则破坏 exposition 解析。
 /// buf 不足返回 null（fail-closed，绝不写出非法标签）。
@@ -72,7 +73,7 @@ const c = @cImport({
 });
 
 pub fn executableSha256() ?[64]u8 {
-    const fd = c.open("/proc/self/exe", c.O_RDONLY | c.O_CLOEXEC);
+    const fd = c.open(os_paths.proc_self_exe, c.O_RDONLY | c.O_CLOEXEC);
     if (fd < 0) return null;
     defer _ = c.close(fd);
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
@@ -116,7 +117,7 @@ fn readU64(path: []const u8) u64 {
 /// /proc/cpuinfo 的 "model name"；ARM 上退化为 "Hardware"/"Processor"。
 fn readCpuModel(dst: *Str) void {
     var buf: [8192]u8 = undefined;
-    const text = readFileInto("/proc/cpuinfo", &buf);
+    const text = readFileInto(os_paths.proc_cpuinfo, &buf);
     if (text.len == 0) {
         dst.set("unknown");
         return;
@@ -135,7 +136,7 @@ fn readCpuModel(dst: *Str) void {
 
 fn readMemTotalKb() u64 {
     var buf: [8192]u8 = undefined;
-    const text = readFileInto("/proc/meminfo", &buf);
+    const text = readFileInto(os_paths.proc_meminfo, &buf);
     if (text.len == 0) return 0;
     const idx = std.mem.indexOf(u8, text, "MemTotal:") orelse return 0;
     var i = idx + "MemTotal:".len;
@@ -224,19 +225,19 @@ pub const Environment = struct {
         // 不引入随机数，出问题时可从日志反推时间点。
         env.run_id.setFormat("{x:0>12}{x:0>6}", .{ wall / std.time.ns_per_ms, @as(u32, @intCast(std.c.getpid())) });
 
-        readValue("/proc/sys/kernel/hostname", &env.host);
-        readValue("/proc/sys/kernel/osrelease", &env.kernel);
+        readValue(os_paths.proc_sys_kernel_hostname, &env.host);
+        readValue(os_paths.proc_sys_kernel_osrelease, &env.kernel);
         readCpuModel(&env.cpu_model);
         env.cpu_count = std.Thread.getCpuCount() catch 0;
         env.mem_total_kb = readMemTotalKb();
 
-        env.somaxconn = readU64("/proc/sys/net/core/somaxconn");
-        env.tcp_max_syn_backlog = readU64("/proc/sys/net/ipv4/tcp_max_syn_backlog");
-        env.netdev_max_backlog = readU64("/proc/sys/net/core/netdev_max_backlog");
-        env.rmem_max_kb = readU64("/proc/sys/net/core/rmem_max") / 1024;
-        env.wmem_max_kb = readU64("/proc/sys/net/core/wmem_max") / 1024;
-        readValue("/proc/sys/net/ipv4/ip_local_port_range", &env.ip_local_port_range);
-        env.tcp_tw_reuse = readU64("/proc/sys/net/ipv4/tcp_tw_reuse");
+        env.somaxconn = readU64(os_paths.proc_sys_net_core_somaxconn);
+        env.tcp_max_syn_backlog = readU64(os_paths.proc_sys_net_ipv4_tcp_max_syn_backlog);
+        env.netdev_max_backlog = readU64(os_paths.proc_sys_net_core_netdev_max_backlog);
+        env.rmem_max_kb = readU64(os_paths.proc_sys_net_core_rmem_max) / 1024;
+        env.wmem_max_kb = readU64(os_paths.proc_sys_net_core_wmem_max) / 1024;
+        readValue(os_paths.proc_sys_net_ipv4_ip_local_port_range, &env.ip_local_port_range);
+        env.tcp_tw_reuse = readU64(os_paths.proc_sys_net_ipv4_tcp_tw_reuse);
         return env;
     }
 

@@ -6,7 +6,7 @@ pub const TargetConfig = struct {
     ip: ?[]const u8 = null,
     port: u16 = 8080,
     protocol: []const u8 = "auto",
-    iface: []const u8 = "ens16f1",
+    iface: []const u8 = "",
     ports: []const u16 = &.{8080},
 };
 
@@ -345,31 +345,30 @@ pub const ZlbenchConfig = struct {
         \\
         \\[target]
         \\# 被测服务完整访问 URL
-        \\url = "http://192.168.2.148:8080/"
+        \\url = "http://192.0.2.10:8080/"
         \\# 被测目标主机 IP 与基础端口
-        \\ip = "192.168.2.148"
+        \\ip = "192.0.2.10"
         \\port = 8080
         \\# 协议选择: "h1" (HTTP/1.1), "h2" (HTTP/2), "h3" (HTTP/3), "auto"
         \\protocol = "auto"
         \\# 压测机侧网卡名（多 IP 打流/绑定源地址时使用，可省略）
-        \\iface = "ens16f1"
         \\# 多端口分流压测时的目标端口列表
         \\ports = [8080, 8081, 8082, 8083]
         \\
         \\[cluster]
         \\# 控制机发起管理或打流时绑定的源网卡 IP
-        \\bind_ip = "192.168.2.149"
+        \\bind_ip = "192.0.2.11"
         \\# 集群发压节点列表
-        \\hosts = ["192.168.2.31", "192.168.2.32"]
+        \\hosts = ["192.0.2.31", "192.0.2.32"]
         \\
         \\# 发压机节点与 VIP 源地址配置 (分布式 6-IP 打流)
         \\[[cluster.generators]]
-        \\ip = "192.168.2.31"
-        \\vips = ["192.168.2.34", "192.168.2.35"]
+        \\ip = "192.0.2.31"
+        \\vips = ["192.0.2.34", "192.0.2.35"]
         \\
         \\[[cluster.generators]]
-        \\ip = "192.168.2.32"
-        \\vips = ["192.168.2.36", "192.168.2.37"]
+        \\ip = "192.0.2.32"
+        \\vips = ["192.0.2.36", "192.0.2.37"]
         \\
         \\[ladder]
         \\# 自动化阶梯扫描并发梯度（逐步打满）
@@ -428,7 +427,7 @@ test "config: config parse from string" {
     var cfg = try ZlbenchConfig.parseContent(allocator, ZlbenchConfig.template());
     defer cfg.deinit();
 
-    try std.testing.expectEqualStrings("http://192.168.2.148:8080/", cfg.target.url);
+    try std.testing.expectEqualStrings("http://192.0.2.10:8080/", cfg.target.url);
     try std.testing.expectEqual(@as(u16, 8080), cfg.target.port);
     try std.testing.expectEqual(@as(usize, 5), cfg.ladder.gradients.len);
     try std.testing.expectEqual(@as(usize, 5000), cfg.ladder.gradients[0]);
@@ -439,18 +438,18 @@ test "config: config parse from string" {
 
     // Verify cluster generators & endpoints
     try std.testing.expectEqual(@as(usize, 2), cfg.cluster.generators.len);
-    try std.testing.expectEqualStrings("192.168.2.31", cfg.cluster.generators[0].ip);
-    try std.testing.expectEqualStrings("192.168.2.32", cfg.cluster.generators[1].ip);
+    try std.testing.expectEqualStrings("192.0.2.31", cfg.cluster.generators[0].ip);
+    try std.testing.expectEqualStrings("192.0.2.32", cfg.cluster.generators[1].ip);
 
     const endpoints = try cfg.cluster.getEndpoints(allocator);
     defer allocator.free(endpoints);
     try std.testing.expectEqual(@as(usize, 6), endpoints.len);
-    try std.testing.expectEqualStrings("192.168.2.31", endpoints[0].bind_ip);
-    try std.testing.expectEqualStrings("192.168.2.34", endpoints[1].bind_ip);
-    try std.testing.expectEqualStrings("192.168.2.35", endpoints[2].bind_ip);
-    try std.testing.expectEqualStrings("192.168.2.32", endpoints[3].bind_ip);
-    try std.testing.expectEqualStrings("192.168.2.36", endpoints[4].bind_ip);
-    try std.testing.expectEqualStrings("192.168.2.37", endpoints[5].bind_ip);
+    try std.testing.expectEqualStrings("192.0.2.31", endpoints[0].bind_ip);
+    try std.testing.expectEqualStrings("192.0.2.34", endpoints[1].bind_ip);
+    try std.testing.expectEqualStrings("192.0.2.35", endpoints[2].bind_ip);
+    try std.testing.expectEqualStrings("192.0.2.32", endpoints[3].bind_ip);
+    try std.testing.expectEqualStrings("192.0.2.36", endpoints[4].bind_ip);
+    try std.testing.expectEqualStrings("192.0.2.37", endpoints[5].bind_ip);
 }
 
 test "config: local userspace generator is opt-in in filtered endpoints" {

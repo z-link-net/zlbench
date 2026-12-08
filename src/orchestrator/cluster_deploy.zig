@@ -4,6 +4,7 @@ const config_mod = @import("../config/config.zig");
 const address = @import("../proto/address.zig");
 const time = @import("../stats/time.zig");
 const remote_exec = @import("remote_exec.zig");
+const os_paths = @import("../os_paths.zig");
 
 pub const ZlbenchConfig = config_mod.ZlbenchConfig;
 const execSsh = remote_exec.execSsh;
@@ -171,7 +172,7 @@ pub fn parseSha256Hex(text: []const u8) ?[64]u8 {
 
 fn sha256OfLocal(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ?[64]u8 {
     const res = std.process.run(allocator, io, .{
-        .argv = &.{ "/usr/bin/sha256sum", path },
+        .argv = &.{ os_paths.bin_sha256sum, path },
         .stdout_limit = .limited(4096),
         .stderr_limit = .limited(4096),
     }) catch return null;
@@ -181,8 +182,13 @@ fn sha256OfLocal(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ?[6
     return parseSha256Hex(res.stdout);
 }
 
-fn remoteSha256(allocator: std.mem.Allocator, bind_ip: ?[]const u8, host: []const u8) ?[64]u8 {
-    const res = execSsh(allocator, bind_ip, host, "sha256sum /usr/local/bin/zlbench 2>/dev/null || echo MISSING", .{}) catch return null;
+fn remoteSha256(allocator: std.mem.Allocator, bind_ip: ?[]const u8, host: []const u8, remote_bin: []const u8) ?[64]u8 {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf.deinit(allocator);
+    buf.appendSlice(allocator, "sha256sum") catch return null;
+    remote_exec.appendShellArg(&buf, allocator, remote_bin) catch return null;
+    buf.appendSlice(allocator, " 2>/dev/null || echo MISSING") catch return null;
+    const res = execSsh(allocator, bind_ip, host, buf.items, .{}) catch return null;
     defer allocator.free(res.stdout);
     defer allocator.free(res.stderr);
     return parseSha256Hex(res.stdout);
@@ -197,8 +203,8 @@ pub fn runClusterDeploy(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, opt
         if (std.Io.Dir.cwd().statFile(io, "./zig-out/bin/zlbench", .{})) |_| {
             break :blk "./zig-out/bin/zlbench";
         } else |_| {}
-        if (std.Io.Dir.cwd().statFile(io, "/usr/local/bin/zlbench", .{})) |_| {
-            break :blk "/usr/local/bin/zlbench";
+        if (std.Io.Dir.cwd().statFile(io, zl_cfg.cluster.remote_bin, .{})) |_| {
+            break :blk zl_cfg.cluster.remote_bin;
         } else |_| {}
         printStderr("Error: cannot find compiled 'zlbench' binary to deploy. Run 'zig build -Doptimize=ReleaseFast' first.\n", .{});
         std.process.exit(1);
@@ -231,7 +237,7 @@ pub fn runClusterDeploy(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, opt
 
     for (hosts) |host| {
         if (local_hash) |lh| {
-            if (remoteSha256(allocator, zl_cfg.cluster.bind_ip, host)) |rh| {
+            if (remoteSha256(allocator, zl_cfg.cluster.bind_ip, host, zl_cfg.cluster.remote_bin)) |rh| {
                 if (std.mem.eql(u8, &lh, &rh)) {
                     printStderr("  [=] {s}: already up to date (sha256 verified)\n", .{host});
                     up_to_date += 1;
@@ -243,7 +249,7 @@ pub fn runClusterDeploy(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, opt
         var argv: std.ArrayListUnmanaged([]const u8) = .empty;
         defer argv.deinit(allocator);
 
-        try argv.append(allocator, "/usr/bin/scp");
+        try argv.append(allocator, os_paths.bin_scp);
         var b_buf: [64]u8 = undefined;
         if (zl_cfg.cluster.bind_ip) |bip| {
             if (bip.len > 0) {
@@ -289,7 +295,7 @@ pub fn runClusterDeploy(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, opt
         }
 
         if (local_hash) |lh| {
-            const rh = remoteSha256(allocator, zl_cfg.cluster.bind_ip, host) orelse {
+            const rh = remoteSha256(allocator, zl_cfg.cluster.bind_ip, host, zl_cfg.cluster.remote_bin) orelse {
                 printStderr("  [x] {s}: copied but remote sha256 unavailable — refusing to trust deploy\n", .{host});
                 failed += 1;
                 continue;

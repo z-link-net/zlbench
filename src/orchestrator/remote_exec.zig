@@ -4,6 +4,7 @@
 //! 本模块只负责传输与引号，不关心场景语义；cluster/capacity 必须经由此处下发命令。
 const std = @import("std");
 const time = @import("../stats/time.zig");
+const os_paths = @import("../os_paths.zig");
 const c = @cImport({
     @cInclude("fcntl.h");
     @cInclude("unistd.h");
@@ -78,7 +79,7 @@ pub fn execSsh(
     var argv: std.ArrayListUnmanaged([]const u8) = .empty;
     defer argv.deinit(allocator);
 
-    try argv.append(allocator, "/usr/bin/ssh");
+    try argv.append(allocator, os_paths.bin_ssh);
     if (bind_ip) |bip| {
         if (bip.len > 0) {
             try argv.append(allocator, "-b");
@@ -480,7 +481,7 @@ test "remote_exec: streaming telemetry preserves diagnostics and the final stdou
     defer threaded.deinit();
     const cancel: std.atomic.Value(bool) = .init(false);
     const shell = "printf 'notice\\nFRAME pha' >&2; sleep 0.03; printf 'se\\nFRAME sample\\ntail' >&2; printf 'report\\n'";
-    const result = try runCancelableObserved(allocator, threaded.io(), &.{ "/bin/sh", "-c", shell }, &cancel, .signal, 1024, 1024, .{
+    const result = try runCancelableObserved(allocator, threaded.io(), &.{ os_paths.bin_sh, "-c", shell }, &cancel, .signal, 1024, 1024, .{
         .ctx = &capture,
         .prefix = "FRAME ",
         .on_line = Capture.onLine,

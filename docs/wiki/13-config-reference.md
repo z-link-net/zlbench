@@ -17,7 +17,7 @@
 | `ip` | string? | `null` | 目标主机 IP（可空，从 url 解析） |
 | `port` | int | `8080` | 基础端口。`<1` 或 `>65535` → **`error.InvalidPort`** |
 | `protocol` | string | `"auto"` | `h1` / `h2` / `h3` / `auto`（大小写不敏感，见 CLI §3） |
-| `iface` | string | `"ens16f1"` | 压测机侧网卡名（多 IP 打流/绑定源地址用，可省略） |
+| `iface` | string | `""`（未设置） | 压测机侧网卡名（多 IP 打流/绑定源地址用，可省略；不会回落到写死的环境网卡名） |
 | `ports` | int[] | `[8080]` | 多端口分流的目标端口列表。每个端口都校验 `1..65535`，否则 `InvalidPort` |
 
 ---

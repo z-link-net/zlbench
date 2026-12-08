@@ -154,10 +154,10 @@ zig build test --summary all
 
 ```bash
 # 1. 基础极速压测
-./zig-out/bin/zlbench http://192.168.2.148:8080/
+./zig-out/bin/zlbench http://192.0.2.10:8080/
 
 # 2. 分布式 6-IP 协同发压 (6000 并发)
-./zig-out/bin/zlbench run -D -c 6000 http://192.168.2.148:8080/
+./zig-out/bin/zlbench run -D -c 6000 http://192.0.2.10:8080/
 #    加 --json 时，除聚合字段外还输出 "nodes" 数组：每个 endpoint 一行
 #    {host, bind_ip, conns, success, qps, p99_ms, requests_sent/completed/failed,
 #     status_2xx, errors_connect/timeout/read_write, error_msg}，
@@ -165,16 +165,16 @@ zig build test --summary all
 
 # 3. 自动化并发阶梯扫描与 SLA 门禁 (5k, 10k, 20k)
 #    每档默认 repeat=3，输出 mean ± 95%CI，相邻档 CI 重叠时判定为噪声平台（不谎报拐点）
-./zig-out/bin/zlbench ladder -D -g 5000,10000,20000 http://192.168.2.148:8080/
+./zig-out/bin/zlbench ladder -D -g 5000,10000,20000 http://192.0.2.10:8080/
 
 # 3b. 单机压测并导出区间时序（每秒 QPS/P50/P99/RSS/fd/CPU），供画图或对账
-./zig-out/bin/zlbench run -c 512 -d 60s --timeseries run.csv http://192.168.2.148:8080/
+./zig-out/bin/zlbench run -c 512 -d 60s --timeseries run.csv http://192.0.2.10:8080/
 
 # 4. 动态自适应容量拐点发现与安全熔断
-./zig-out/bin/zlbench adaptive -D --max-conns 50000 http://192.168.2.148:8080/
+./zig-out/bin/zlbench adaptive -D --max-conns 50000 http://192.0.2.10:8080/
 
 # 5. C10k~C100k+ 连接容量与保活分级验证
-./zig-out/bin/zlbench capacity -D -c 10000 http://192.168.2.148:8080/
+./zig-out/bin/zlbench capacity -D -c 10000 http://192.0.2.10:8080/
 
 # 6. 集群状态探测与一键部署
 ./zig-out/bin/zlbench cluster status
@@ -192,7 +192,7 @@ zig build test --summary all
 
 # 9. HTTP/3 基线固化（QUIC-02）：固定 H3 负载 → 保存原始 JSON → 生成回归基线
 #    默认 1000 连接 × 10 streams × 60s；输出到 <repo>/benchmarks/h3/
-../scripts/capture_h3_baseline.sh https://192.168.2.148:8443/
+../scripts/capture_h3_baseline.sh https://192.0.2.10:8443/
 #    可用 H3_CONNECTIONS / H3_STREAMS / H3_DURATION / H3_WARMUP 覆盖；
 #    H3_BASELINE_CHECK=1 时同时用刚生成的基线做 fail-closed 回归门禁。
 ```
@@ -206,8 +206,8 @@ zig build test --summary all
 ### 1. 便携式 cURL 门禁脚本 (`ci/curl_perf_gate.sh`)
 ```bash
 # 语法: bash ci/curl_perf_gate.sh <项目名> <目标URL> <并发数> <持续时间s> <P99延迟上限ms>
-ZLBENCH_HOST="http://192.168.2.149:8091" bash ci/curl_perf_gate.sh \
-  payment-service http://192.168.2.148:8080/pay 2000 10 20
+ZLBENCH_HOST="http://192.0.2.11:8091" bash ci/curl_perf_gate.sh \
+  payment-service http://192.0.2.10:8080/pay 2000 10 20
 ```
 > **Fail-Closed 保证**：若 P99 > 20ms 或 QPS 不达标，ZLBench 返回 `HTTP 412`，脚本自动退出并返回状态码 `2`，中断流水线。
 
@@ -223,11 +223,11 @@ jobs:
     steps:
       - name: Trigger ZLBench Performance Gate
         run: |
-          RESP=$(curl -s -w "\n%{http_code}" -X POST http://192.168.2.149:8091/api/v1/benchmark \
+          RESP=$(curl -s -w "\n%{http_code}" -X POST http://192.0.2.11:8091/api/v1/benchmark \
             -H "Content-Type: application/json" \
             -d '{
               "project": "${{ github.repository }}",
-              "url": "http://192.168.2.148:8080/",
+              "url": "http://192.0.2.10:8080/",
               "concurrency": 2000,
               "duration_s": 10,
               "sla_p99_ms": 20
@@ -247,11 +247,11 @@ performance-gate:
   image: curlimages/curl:latest
   script:
     - |
-      curl -f -s -X POST http://192.168.2.149:8091/api/v1/benchmark \
+      curl -f -s -X POST http://192.0.2.11:8091/api/v1/benchmark \
         -H "Content-Type: application/json" \
         -d '{
           "project": "'"$CI_PROJECT_NAME"'",
-          "url": "http://192.168.2.148:8080/",
+          "url": "http://192.0.2.10:8080/",
           "concurrency": 1000,
           "duration_s": 10,
           "sla_p99_ms": 20

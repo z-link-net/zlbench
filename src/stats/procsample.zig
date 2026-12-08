@@ -1,5 +1,6 @@
 const std = @import("std");
 const affinity = @import("affinity.zig");
+const os_paths = @import("../os_paths.zig");
 
 const c = @cImport({
     @cInclude("dirent.h");
@@ -123,12 +124,12 @@ pub fn fdLimit() u64 {
 /// 便捷入口：读一次 /proc/self/status 的 VmRSS（KB）。失败返回 0。
 pub fn readRssKb() u64 {
     var buf: [16384]u8 = undefined;
-    return parseVmRssKb(readFile("/proc/self/status", &buf));
+    return parseVmRssKb(readFile(os_paths.proc_self_status, &buf));
 }
 
 /// 统计 /proc/self/fd 条目数（扣除 opendir 自身的目录句柄）。
 pub fn countOpenFds() u64 {
-    const dir = c.opendir("/proc/self/fd");
+    const dir = c.opendir(os_paths.proc_self_fd_dir);
     if (dir == null) return 0;
     defer _ = c.closedir(dir.?);
 
@@ -170,10 +171,10 @@ pub const Sampler = struct {
         var out = ClientSample{};
         var buf: [16384]u8 = undefined;
 
-        out.rss_kb = parseVmRssKb(readFile("/proc/self/status", &buf));
+        out.rss_kb = parseVmRssKb(readFile(os_paths.proc_self_status, &buf));
         out.fds = countOpenFds();
 
-        const ticks = parseStatTicks(readFile("/proc/self/stat", &buf));
+        const ticks = parseStatTicks(readFile(os_paths.proc_self_stat, &buf));
         if (self.prev_ticks != 0 and ticks >= self.prev_ticks and interval_s > 0) {
             const delta = ticks - self.prev_ticks;
             out.cpu_ticks_delta = delta;
@@ -181,8 +182,8 @@ pub const Sampler = struct {
         }
         self.prev_ticks = ticks;
 
-        out.softnet_drops = parseSoftnetDrops(readFile("/proc/net/softnet_stat", &buf));
-        out.retrans_segs = parseRetransSegs(readFile("/proc/net/snmp", &buf));
+        out.softnet_drops = parseSoftnetDrops(readFile(os_paths.proc_net_softnet_stat, &buf));
+        out.retrans_segs = parseRetransSegs(readFile(os_paths.proc_net_snmp, &buf));
         return out;
     }
 };

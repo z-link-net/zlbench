@@ -1,4 +1,5 @@
 const std = @import("std");
+const os_paths = @import("../os_paths.zig");
 pub const config_mod = @import("../config/config.zig");
 pub const ZlbenchConfig = config_mod.ZlbenchConfig;
 pub const cluster = @import("../orchestrator/cluster.zig");
@@ -52,7 +53,7 @@ pub fn runLocalDoctor(allocator: std.mem.Allocator, target_iface: ?[]const u8) !
     errdefer items.deinit(allocator);
 
     // 1. Linux Kernel 版本
-    if (readTrimFile(allocator, "/proc/sys/kernel/osrelease")) |rel| {
+    if (readTrimFile(allocator, os_paths.proc_sys_kernel_osrelease)) |rel| {
         var status: CheckStatus = .pass;
         var rec: ?[]const u8 = null;
         if (std.mem.startsWith(u8, rel, "3.") or std.mem.startsWith(u8, rel, "4.")) {
@@ -80,7 +81,7 @@ pub fn runLocalDoctor(allocator: std.mem.Allocator, target_iface: ?[]const u8) !
         .recommendation = if (cpu_count < 4) "Benchmark machine has < 4 cores; high load may cause CPU contention" else null,
     });
 
-    if (readTrimFile(allocator, "/sys/devices/system/node/online")) |numa_online| {
+    if (readTrimFile(allocator, os_paths.sys_devices_system_node_online)) |numa_online| {
         const is_multi = std.mem.indexOfScalar(u8, numa_online, '-') != null or std.mem.indexOfScalar(u8, numa_online, ',') != null;
         try items.append(allocator, .{
             .category = "CPU/NUMA",
@@ -92,7 +93,7 @@ pub fn runLocalDoctor(allocator: std.mem.Allocator, target_iface: ?[]const u8) !
     }
 
     // 3. 最大文件句柄上限 (nofile / ulimit -n)
-    if (readTrimFile(allocator, "/proc/self/limits")) |limits| {
+    if (readTrimFile(allocator, os_paths.proc_self_limits)) |limits| {
         if (std.mem.indexOf(u8, limits, "Max open files")) |idx| {
             const line_end = std.mem.indexOfScalar(u8, limits[idx..], '\n') orelse limits[idx..].len;
             const line = limits[idx .. idx + line_end];
@@ -122,7 +123,7 @@ pub fn runLocalDoctor(allocator: std.mem.Allocator, target_iface: ?[]const u8) !
     }
 
     // 4. HugePages 大页内存
-    if (readTrimFile(allocator, "/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages")) |hp| {
+    if (readTrimFile(allocator, os_paths.sys_kernel_mm_hugepages_2mb)) |hp| {
         const hp_val = std.fmt.parseInt(u64, hp, 10) catch 0;
         var status: CheckStatus = .pass;
         var rec: ?[]const u8 = null;
@@ -140,7 +141,7 @@ pub fn runLocalDoctor(allocator: std.mem.Allocator, target_iface: ?[]const u8) !
     }
 
     // 5. TCP 内核调优参数
-    if (readTrimFile(allocator, "/proc/sys/net/ipv4/tcp_tw_reuse")) |tw| {
+    if (readTrimFile(allocator, os_paths.proc_sys_net_ipv4_tcp_tw_reuse)) |tw| {
         const is_ok = std.mem.eql(u8, tw, "1") or std.mem.eql(u8, tw, "2");
         try items.append(allocator, .{
             .category = "TCP Stack",
@@ -151,7 +152,7 @@ pub fn runLocalDoctor(allocator: std.mem.Allocator, target_iface: ?[]const u8) !
         });
     }
 
-    if (readTrimFile(allocator, "/proc/sys/net/core/somaxconn")) |so| {
+    if (readTrimFile(allocator, os_paths.proc_sys_net_core_somaxconn)) |so| {
         const so_val = std.fmt.parseInt(u64, so, 10) catch 0;
         try items.append(allocator, .{
             .category = "TCP Stack",
@@ -163,91 +164,92 @@ pub fn runLocalDoctor(allocator: std.mem.Allocator, target_iface: ?[]const u8) !
     }
 
     // 6. 网络接口 (NIC) 状态
-    const iface = target_iface orelse "ens16f1";
-    var if_path_buf: [256]u8 = undefined;
+    if (target_iface) |iface| {
+        var if_path_buf: [256]u8 = undefined;
 
-    // MTU
-    const mtu_path = std.fmt.bufPrint(&if_path_buf, "/sys/class/net/{s}/mtu", .{iface}) catch "";
-    if (mtu_path.len > 0) {
-        if (readTrimFile(allocator, mtu_path)) |mtu| {
-            try items.append(allocator, .{
-                .category = "Network Interface",
-                .name = try std.fmt.allocPrint(allocator, "{s} MTU", .{iface}),
-                .value = mtu,
-                .status = .pass,
-                .recommendation = null,
-            });
-        }
-    }
-
-    // Link Speed
-    const spd_path = std.fmt.bufPrint(&if_path_buf, "/sys/class/net/{s}/speed", .{iface}) catch "";
-    if (spd_path.len > 0) {
-        if (readTrimFile(allocator, spd_path)) |spd| {
-            const spd_val = std.fmt.parseInt(i64, spd, 10) catch -1;
-            var val_str: []const u8 = spd;
-            if (spd_val >= 1000) {
-                val_str = try std.fmt.allocPrint(allocator, "{d} Gbps", .{@divTrunc(spd_val, 1000)});
-            } else if (spd_val > 0) {
-                val_str = try std.fmt.allocPrint(allocator, "{d} Mbps", .{spd_val});
+        // MTU
+        const mtu_path = std.fmt.bufPrint(&if_path_buf, os_paths.sys_class_net_mtu_fmt, .{iface}) catch "";
+        if (mtu_path.len > 0) {
+            if (readTrimFile(allocator, mtu_path)) |mtu| {
+                try items.append(allocator, .{
+                    .category = "Network Interface",
+                    .name = try std.fmt.allocPrint(allocator, "{s} MTU", .{iface}),
+                    .value = mtu,
+                    .status = .pass,
+                    .recommendation = null,
+                });
             }
-            try items.append(allocator, .{
-                .category = "Network Interface",
-                .name = try std.fmt.allocPrint(allocator, "{s} Link Speed", .{iface}),
-                .value = val_str,
-                .status = if (spd_val >= 10000) .pass else .warn,
-                .recommendation = if (spd_val < 10000) "10GbE+ NIC recommended for benchmark saturation without hardware bottlenecks" else null,
-            });
         }
-    }
 
-    // NIC NUMA Node
-    const nic_numa_path = std.fmt.bufPrint(&if_path_buf, "/sys/class/net/{s}/device/numa_node", .{iface}) catch "";
-    if (nic_numa_path.len > 0) {
-        if (readTrimFile(allocator, nic_numa_path)) |node| {
-            try items.append(allocator, .{
-                .category = "Network Interface",
-                .name = try std.fmt.allocPrint(allocator, "{s} NUMA Affinity", .{iface}),
-                .value = try std.fmt.allocPrint(allocator, "Node {s}", .{node}),
-                .status = .pass,
-                .recommendation = null,
-            });
-        }
-    }
-
-    // P2-10: NIC 驱动与固件信息
-    const nic_driver_path = std.fmt.bufPrint(&if_path_buf, "/sys/class/net/{s}/device/driver/module/version", .{iface}) catch "";
-    if (nic_driver_path.len > 0) {
-        if (readTrimFile(allocator, nic_driver_path)) |drv_ver| {
-            try items.append(allocator, .{
-                .category = "Network Interface",
-                .name = try std.fmt.allocPrint(allocator, "{s} Driver Version", .{iface}),
-                .value = drv_ver,
-                .status = .pass,
-                .recommendation = null,
-            });
-        }
-    }
-
-    // P2-10: NIC PCI 地址（设备 ID）
-    const nic_pci_path = std.fmt.bufPrint(&if_path_buf, "/sys/class/net/{s}/device/uevent", .{iface}) catch "";
-    if (nic_pci_path.len > 0) {
-        if (readTrimFile(allocator, nic_pci_path)) |uevent| {
-            // 提取 PCI ID
-            var pci_id: []const u8 = "N/A";
-            if (std.mem.indexOf(u8, uevent, "PCI_ID=")) |id_idx| {
-                const line_end = std.mem.indexOfScalar(u8, uevent[id_idx..], '\n') orelse uevent[id_idx..].len;
-                pci_id = try allocator.dupe(u8, uevent[id_idx + 7 .. id_idx + line_end]);
-            } else {
-                pci_id = try allocator.dupe(u8, uevent[0..@min(uevent.len, 48)]);
+        // Link Speed
+        const spd_path = std.fmt.bufPrint(&if_path_buf, os_paths.sys_class_net_speed_fmt, .{iface}) catch "";
+        if (spd_path.len > 0) {
+            if (readTrimFile(allocator, spd_path)) |spd| {
+                const spd_val = std.fmt.parseInt(i64, spd, 10) catch -1;
+                var val_str: []const u8 = spd;
+                if (spd_val >= 1000) {
+                    val_str = try std.fmt.allocPrint(allocator, "{d} Gbps", .{@divTrunc(spd_val, 1000)});
+                } else if (spd_val > 0) {
+                    val_str = try std.fmt.allocPrint(allocator, "{d} Mbps", .{spd_val});
+                }
+                try items.append(allocator, .{
+                    .category = "Network Interface",
+                    .name = try std.fmt.allocPrint(allocator, "{s} Link Speed", .{iface}),
+                    .value = val_str,
+                    .status = if (spd_val >= 10000) .pass else .warn,
+                    .recommendation = if (spd_val < 10000) "10GbE+ NIC recommended for benchmark saturation without hardware bottlenecks" else null,
+                });
             }
-            try items.append(allocator, .{
-                .category = "Network Interface",
-                .name = try std.fmt.allocPrint(allocator, "{s} PCI Device ID", .{iface}),
-                .value = pci_id,
-                .status = .pass,
-                .recommendation = null,
-            });
+        }
+
+        // NIC NUMA Node
+        const nic_numa_path = std.fmt.bufPrint(&if_path_buf, os_paths.sys_class_net_numa_fmt, .{iface}) catch "";
+        if (nic_numa_path.len > 0) {
+            if (readTrimFile(allocator, nic_numa_path)) |node| {
+                try items.append(allocator, .{
+                    .category = "Network Interface",
+                    .name = try std.fmt.allocPrint(allocator, "{s} NUMA Affinity", .{iface}),
+                    .value = try std.fmt.allocPrint(allocator, "Node {s}", .{node}),
+                    .status = .pass,
+                    .recommendation = null,
+                });
+            }
+        }
+
+        // P2-10: NIC 驱动与固件信息
+        const nic_driver_path = std.fmt.bufPrint(&if_path_buf, os_paths.sys_class_net_driver_version_fmt, .{iface}) catch "";
+        if (nic_driver_path.len > 0) {
+            if (readTrimFile(allocator, nic_driver_path)) |drv_ver| {
+                try items.append(allocator, .{
+                    .category = "Network Interface",
+                    .name = try std.fmt.allocPrint(allocator, "{s} Driver Version", .{iface}),
+                    .value = drv_ver,
+                    .status = .pass,
+                    .recommendation = null,
+                });
+            }
+        }
+
+        // P2-10: NIC PCI 地址（设备 ID）
+        const nic_pci_path = std.fmt.bufPrint(&if_path_buf, os_paths.sys_class_net_uevent_fmt, .{iface}) catch "";
+        if (nic_pci_path.len > 0) {
+            if (readTrimFile(allocator, nic_pci_path)) |uevent| {
+                // 提取 PCI ID
+                var pci_id: []const u8 = "N/A";
+                if (std.mem.indexOf(u8, uevent, "PCI_ID=")) |id_idx| {
+                    const line_end = std.mem.indexOfScalar(u8, uevent[id_idx..], '\n') orelse uevent[id_idx..].len;
+                    pci_id = try allocator.dupe(u8, uevent[id_idx + 7 .. id_idx + line_end]);
+                } else {
+                    pci_id = try allocator.dupe(u8, uevent[0..@min(uevent.len, 48)]);
+                }
+                try items.append(allocator, .{
+                    .category = "Network Interface",
+                    .name = try std.fmt.allocPrint(allocator, "{s} PCI Device ID", .{iface}),
+                    .value = pci_id,
+                    .status = .pass,
+                    .recommendation = null,
+                });
+            }
         }
     }
 
@@ -255,7 +257,7 @@ pub fn runLocalDoctor(allocator: std.mem.Allocator, target_iface: ?[]const u8) !
     var gpu_idx: u8 = 0;
     while (gpu_idx < 8) : (gpu_idx += 1) {
         var drm_buf: [128]u8 = undefined;
-        const drm_path = std.fmt.bufPrint(&drm_buf, "/sys/class/drm/card{d}/device/uevent", .{gpu_idx}) catch break;
+        const drm_path = std.fmt.bufPrint(&drm_buf, os_paths.sys_class_drm_card_uevent_fmt, .{gpu_idx}) catch break;
         if (readTrimFile(allocator, drm_path)) |uevent| {
             // 提取 GPU 厂商信息
             var gpu_name: []const u8 = "GPU";
@@ -304,7 +306,7 @@ pub fn runLocalDoctor(allocator: std.mem.Allocator, target_iface: ?[]const u8) !
     }
 
     // 7. BPF 文件系统状态
-    if (readTrimFile(allocator, "/proc/mounts")) |mounts| {
+    if (readTrimFile(allocator, os_paths.proc_mounts)) |mounts| {
         const has_bpf = std.mem.indexOf(u8, mounts, "bpf /sys/fs/bpf") != null;
         try items.append(allocator, .{
             .category = "eBPF/XDP",
@@ -409,7 +411,8 @@ pub fn runDoctor(
     defer arena.deinit();
     const arena_alloc = arena.allocator();
 
-    const iface = opt_iface orelse zl_cfg.target.iface;
+    const iface_cfg = opt_iface orelse zl_cfg.target.iface;
+    const iface: ?[]const u8 = if (iface_cfg.len > 0) iface_cfg else null;
 
     if (!distributed) {
         const local_items = try runLocalDoctor(arena_alloc, iface);
