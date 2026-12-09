@@ -99,7 +99,7 @@ pub fn startServer(allocator: std.mem.Allocator, host: []const u8, port: u16, zl
     // 横幅必须显示真实绑定地址：绑全部接口时打印 [::] 并显式告警，
     // 不得把 0.0.0.0 显示成 127.0.0.1（会掩盖控制面对网络的暴露面）。
     var banner_buf: [80]u8 = undefined;
-    const bind_all = std.mem.eql(u8, host, "0.0.0.0") or std.mem.eql(u8, host, "::") or host.len == 0;
+    const bind_all = std.mem.eql(u8, host, "0.0.0.0") or std.mem.eql(u8, host, "::") or host.len == 0; // allow-hardcoded: 全接口绑定语义判定
     const banner_host = blk: {
         if (bind_all) break :blk "[::]";
         if (std.mem.indexOfScalar(u8, host, ':') != null) {

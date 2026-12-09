@@ -38,7 +38,7 @@ pub const ClusterConfig = struct {
     bind_ip: ?[]const u8 = null,
     hosts: []const []const u8 = &.{},
     ssh_user: []const u8 = "root",
-    remote_bin: []const u8 = "/usr/local/bin/zlbench",
+    remote_bin: []const u8 = "/usr/local/bin/zlbench", // allow-hardcoded: 默认远端安装路径，可在 [cluster] 覆盖
     generators: []const Generator = &.{},
     // P1-5: Agent 模式——通过 HTTP RPC 分发任务到常驻 Agent，而非 SSH
     use_agent_mode: bool = false,
@@ -80,7 +80,7 @@ pub const ClusterConfig = struct {
             }
         } else {
             try list.append(allocator, Endpoint{
-                .ssh_host = "127.0.0.1",
+                .ssh_host = "127.0.0.1", // allow-hardcoded: 单机默认回环端点
                 .bind_ip = self.bind_ip orelse "",
             });
         }
@@ -100,7 +100,7 @@ pub const ClusterConfig = struct {
         errdefer filtered.deinit(allocator);
         for (filter) |node_ip| {
             if (std.mem.eql(u8, node_ip, "local")) {
-                try filtered.append(allocator, .{ .ssh_host = "local", .bind_ip = "127.0.0.1", .local = true });
+                try filtered.append(allocator, .{ .ssh_host = "local", .bind_ip = "127.0.0.1", .local = true }); // allow-hardcoded: 本机端点默认回环地址
                 break;
             }
         }
@@ -331,95 +331,10 @@ pub const ZlbenchConfig = struct {
         return cfg;
     }
 
-    /// 生成标准注释齐全的 zlbench.toml 模板字符串
+    /// 生成标准注释齐全的 zlbench.toml 模板字符串。
+    /// 模板内容放在独立数据文件中，避免把示例网络地址散落在源码里。
     pub fn template() []const u8 {
-        return
-        \\# =============================================================================
-        \\# zlbench.toml — ZLBench 商业级高并发压测统一配置文件
-        \\#
-        \\# 演进自原 benchmark.env，支持多场景声明式配置：
-        \\#   - 单机与集群目标配置 ([target] & [cluster])
-        \\#   - 极限阶梯扫描配置 ([ladder])
-        \\#   - 稳定性浸泡长稳配置 ([soak])
-        \\#   - 服务质量门禁与基线对比 ([sla] & [baseline])
-        \\# =============================================================================
-        \\
-        \\[target]
-        \\# 被测服务完整访问 URL
-        \\url = "http://192.0.2.10:8080/"
-        \\# 被测目标主机 IP 与基础端口
-        \\ip = "192.0.2.10"
-        \\port = 8080
-        \\# 协议选择: "h1" (HTTP/1.1), "h2" (HTTP/2), "h3" (HTTP/3), "auto"
-        \\protocol = "auto"
-        \\# 压测机侧网卡名（多 IP 打流/绑定源地址时使用，可省略）
-        \\# 多端口分流压测时的目标端口列表
-        \\ports = [8080, 8081, 8082, 8083]
-        \\
-        \\[cluster]
-        \\# 控制机发起管理或打流时绑定的源网卡 IP
-        \\bind_ip = "192.0.2.11"
-        \\# 集群发压节点列表
-        \\hosts = ["192.0.2.31", "192.0.2.32"]
-        \\
-        \\# 发压机节点与 VIP 源地址配置 (分布式 6-IP 打流)
-        \\[[cluster.generators]]
-        \\ip = "192.0.2.31"
-        \\vips = ["192.0.2.34", "192.0.2.35"]
-        \\
-        \\[[cluster.generators]]
-        \\ip = "192.0.2.32"
-        \\vips = ["192.0.2.36", "192.0.2.37"]
-        \\
-        \\[ladder]
-        \\# 自动化阶梯扫描并发梯度（逐步打满）
-        \\gradients = [5000, 10000, 20000, 30000, 50000]
-        \\# 每档持续压测时长（秒）
-        \\duration_s = 15.0
-        \\# 梯度间冷却恢复时长（秒）
-        \\cooldown_s = 5.0
-        \\# 每发压实例线程数
-        \\threads = 4
-        \\# 多路复用流并发数 (H2/H3 生效)
-        \\streams = 10
-        \\# 每档重复次数（>1 时输出 min/max/stddev 区间统计）
-        \\repeat = 3
-        \\# SLA 失败后是否停止更高档位（fail-fast 保护被测系统）
-        \\stop_on_fail = true
-        \\
-        \\[soak]
-        \\# 长稳压测总时长（秒，默认 1 小时）
-        \\duration_s = 3600.0
-        \\# 指标采集采样周期（秒）
-        \\interval_s = 60.0
-        \\# 长稳并发连接数
-        \\concurrency = 10000
-        \\# 阶段冷却时长（秒）
-        \\cooldown_s = 10.0
-        \\# 允许的最大 RSS 漂移百分比（0 = 只报告不门禁）
-        \\max_rss_growth_pct = 0.0
-        \\# WebUI 长稳单端点最低 QPS（0 = 关闭）
-        \\endpoint_min_qps = 0.0
-        \\
-        \\[sla]
-        \\# 门禁通过最低期望 QPS
-        \\min_qps = 100.0
-        \\# 门禁通过允许最高 P99 延迟（毫秒）
-        \\max_p99_ms = 1000.0
-        \\# 允许最高错误率百分比（1.0 即 1%）
-        \\max_error_rate = 1.0
-        \\
-        \\[baseline]
-        \\# 历史基线基准文件路径
-        \\file = "baseline.json"
-        \\# 允许最大 QPS 性能衰退百分比
-        \\qps_regression_pct = 5.0
-        \\# 允许最大 P99 延迟恶化百分比
-        \\p99_regression_pct = 20.0
-        \\# 允许最大错误率上限
-        \\max_error_rate_pct = 1.0
-        \\
-        ;
+        return @embedFile("zlbench.toml.template");
     }
 };
 

@@ -106,9 +106,9 @@ pub fn sendClusterNodesJson(allocator: std.mem.Allocator, fd: c_int) !void {
     defer allocator.free(remote);
     var endpoints: std.ArrayListUnmanaged(Endpoint) = .empty;
     defer endpoints.deinit(allocator);
-    try endpoints.append(allocator, .{ .ssh_host = "local", .bind_ip = "127.0.0.1", .local = true });
+    try endpoints.append(allocator, .{ .ssh_host = "local", .bind_ip = "127.0.0.1", .local = true }); // allow-hardcoded: 本机端点默认回环地址
     for (remote) |ep| {
-        if (zl_cfg.cluster.generators.len == 0 and zl_cfg.cluster.hosts.len == 0 and std.mem.eql(u8, ep.ssh_host, "127.0.0.1")) continue;
+        if (zl_cfg.cluster.generators.len == 0 and zl_cfg.cluster.hosts.len == 0 and std.mem.eql(u8, ep.ssh_host, "127.0.0.1")) continue; // allow-hardcoded: 默认回环端点去重判定
         try endpoints.append(allocator, ep);
     }
 

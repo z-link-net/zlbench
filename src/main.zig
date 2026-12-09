@@ -163,7 +163,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 } else if (std.mem.eql(u8, config.sub_args[0], "info")) {
                     const endpoints = try zl_cfg.cluster.getEndpoints(allocator);
                     defer allocator.free(endpoints);
-                    std.debug.print("Cluster Controller Bind IP: {s}\n", .{zl_cfg.cluster.bind_ip orelse "0.0.0.0"});
+                    std.debug.print("Cluster Controller Bind IP: {s}\n", .{zl_cfg.cluster.bind_ip orelse "0.0.0.0"}); // allow-hardcoded: 未配置时的显示兜底
                     std.debug.print("Configured Cluster Endpoints ({d} total):\n", .{endpoints.len});
                     for (endpoints, 0..) |ep, idx| {
                         std.debug.print("  [{d}] Host: {s:<15} | Bind IP: {s}\n", .{ idx + 1, ep.ssh_host, ep.bind_ip });

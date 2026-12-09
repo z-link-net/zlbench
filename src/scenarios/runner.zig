@@ -303,7 +303,7 @@ fn testRunnerWorkerAllocation(allocator: std.mem.Allocator) !void {
         .threads = 2,
         .duration_s = 0.001,
         .timeout_s = 0.001,
-        .target_ip = "127.0.0.1",
+        .target_ip = "127.0.0.1", // allow-hardcoded: 单元测试本地回环地址
         .url = try cli.ParsedUrl.parse("http://127.0.0.1:1/"),
     }, true);
 }

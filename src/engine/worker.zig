@@ -646,7 +646,7 @@ test "worker: H3 cutoff separates unsubmitted and measured streams from warmup" 
 fn testWorkerInitialization(allocator: std.mem.Allocator, proto: cli.Protocol) !void {
     const w = try Worker.init(allocator, 0, 2, .{
         .proto = proto,
-        .target_ip = "127.0.0.1",
+        .target_ip = "127.0.0.1", // allow-hardcoded: 单元测试本地回环地址
         .url = try cli.ParsedUrl.parse("https://127.0.0.1/"),
     });
     w.deinit();
