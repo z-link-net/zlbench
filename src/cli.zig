@@ -81,14 +81,15 @@ pub const Subcommand = enum {
         if (std.mem.eql(u8, s, "ladder")) return .ladder;
         if (std.mem.eql(u8, s, "soak")) return .soak;
         if (std.mem.eql(u8, s, "baseline")) return .baseline;
-        if (std.mem.eql(u8, s, "cluster")) return .cluster;
+        // 可选子命令按构建开关裁剪：关闭后不再被识别，避免落到入口分派时才发现缺失。
+        if (std.mem.eql(u8, s, "cluster")) return if (build_options.orchestrator) .cluster else null;
         if (std.mem.eql(u8, s, "capacity")) return .capacity;
         if (std.mem.eql(u8, s, "doctor")) return .doctor;
         if (std.mem.eql(u8, s, "chaos")) return .chaos;
         if (std.mem.eql(u8, s, "report")) return .report;
         if (std.mem.eql(u8, s, "adaptive")) return .adaptive;
-        if (std.mem.eql(u8, s, "ui") or std.mem.eql(u8, s, "web")) return .ui;
-        if (std.mem.eql(u8, s, "agent")) return .agent;
+        if (std.mem.eql(u8, s, "ui") or std.mem.eql(u8, s, "web")) return if (build_options.webui) .ui else null;
+        if (std.mem.eql(u8, s, "agent")) return if (build_options.agent) .agent else null;
         // P3-15: 事务链
         if (std.mem.eql(u8, s, "transaction")) return .transaction;
         if (std.mem.eql(u8, s, "tx")) return .transaction;
@@ -390,11 +391,13 @@ test "cli: Config subcommand init and version" {
     try std.testing.expectEqual(Subcommand.init, cfg_init.subcommand);
     try std.testing.expectEqual(@as(usize, 2), cfg_init.sub_args.len);
     // cluster deploy 的可选位置参数是"本地二进制路径"，-C 绝不能混进去（评审实测踩到的坑）
-    var cfg_dep = try Config.parseArgs(std.testing.allocator, &.{ "zlbench", "cluster", "deploy", "-C", "my.toml" });
-    defer cfg_dep.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("my.toml", cfg_dep.config_file.?);
-    try std.testing.expectEqual(@as(usize, 1), cfg_dep.sub_args.len);
-    try std.testing.expectEqualStrings("deploy", cfg_dep.sub_args[0]);
+    if (comptime build_options.orchestrator) {
+        var cfg_dep = try Config.parseArgs(std.testing.allocator, &.{ "zlbench", "cluster", "deploy", "-C", "my.toml" });
+        defer cfg_dep.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings("my.toml", cfg_dep.config_file.?);
+        try std.testing.expectEqual(@as(usize, 1), cfg_dep.sub_args.len);
+        try std.testing.expectEqualStrings("deploy", cfg_dep.sub_args[0]);
+    }
     // -o/-f 这类子命令自有参数必须原样留着（init 依赖它们）
     var cfg_init2 = try Config.parseArgs(std.testing.allocator, &.{ "zlbench", "init", "-o", "x.toml", "-f", "-C", "y.toml" });
     defer cfg_init2.deinit(std.testing.allocator);

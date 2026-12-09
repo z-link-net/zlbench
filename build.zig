@@ -77,9 +77,17 @@ pub fn build(b: *std.Build) void {
     // 版本单一来源：优先 -Dversion，否则默认 0.5.0（与 build.zig.zon 对齐）
     const version = b.option([]const u8, "version", "zlbench display version (default: 0.5.0)") orelse "0.5.0";
     const git_sha = detectGitSha(b);
+    // 可选子系统：默认全开（全功能构建）；自定义裁剪由用户显式关闭，例如
+    // `zig build -Dwebui=false -Dagent=false -Dorchestrator=false` 得到最小构建。
+    const enable_webui = b.option(bool, "webui", "Build the web UI subcommand (default: true)") orelse true;
+    const enable_agent = b.option(bool, "agent", "Build the agent daemon subcommand (default: true)") orelse true;
+    const enable_orchestrator = b.option(bool, "orchestrator", "Build the cluster orchestrator subcommand (default: true)") orelse true;
     const build_opts = b.addOptions();
     build_opts.addOption([]const u8, "version", version);
     build_opts.addOption([]const u8, "git_sha", git_sha);
+    build_opts.addOption(bool, "webui", enable_webui);
+    build_opts.addOption(bool, "agent", enable_agent);
+    build_opts.addOption(bool, "orchestrator", enable_orchestrator);
 
     // 依赖 zlcore (posix backend) 与 zlquic (pure Zig native engine，零 ngtcp2 依赖)
     const Backend = enum { posix, zlstack };

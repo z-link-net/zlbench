@@ -16,9 +16,7 @@ pub const capacity = @import("scenarios/capacity.zig");
 pub const chaos = @import("scenarios/chaos.zig");
 pub const report = @import("report/report.zig");
 pub const adaptive = @import("scenarios/adaptive.zig");
-pub const webui = @import("webui/webui.zig");
-pub const agent_mod = @import("agent/agent.zig");
-pub const agent_cluster = @import("orchestrator/agent_cluster.zig");
+const lib = @import("lib.zig");
 pub const signals = @import("signals.zig");
 const build_options = @import("build_options");
 const ZLBENCH_VERSION = build_options.version;
@@ -75,6 +73,12 @@ fn ignoreSigPipe() void {
         .flags = 0,
     };
     _ = std.c.sigaction(std.c.SIG.PIPE, &sa, null);
+}
+
+/// 裁剪构建里访问被关闭的子命令时给出明确失败，而不是静默退回其它子命令。
+fn featureDisabled(comptime name: []const u8, comptime subcommand: []const u8) noreturn {
+    std.debug.print("Error: this build was compiled without {s} support (-D{s}=false); subcommand '{s}' is unavailable\n", .{ name, name, subcommand });
+    std.process.exit(1);
 }
 
 pub fn main(init: std.process.Init.Minimal) !void {
@@ -145,28 +149,32 @@ pub fn main(init: std.process.Init.Minimal) !void {
             return;
         },
         .cluster => {
-            var zl_cfg = try config_mod.ZlbenchConfig.loadDefaultOrFile(allocator, config.config_file);
-            defer zl_cfg.deinit();
+            if (comptime build_options.orchestrator) {
+                var zl_cfg = try config_mod.ZlbenchConfig.loadDefaultOrFile(allocator, config.config_file);
+                defer zl_cfg.deinit();
 
-            if (config.sub_args.len == 0 or std.mem.eql(u8, config.sub_args[0], "status") or std.mem.eql(u8, config.sub_args[0], "ping")) {
-                try cluster.runClusterStatus(allocator, zl_cfg);
-                return;
-            } else if (std.mem.eql(u8, config.sub_args[0], "deploy") or std.mem.eql(u8, config.sub_args[0], "sync")) {
-                const local_bin = if (config.sub_args.len > 1) config.sub_args[1] else null;
-                try cluster.runClusterDeploy(allocator, zl_cfg, local_bin);
-                return;
-            } else if (std.mem.eql(u8, config.sub_args[0], "info")) {
-                const endpoints = try zl_cfg.cluster.getEndpoints(allocator);
-                defer allocator.free(endpoints);
-                std.debug.print("Cluster Controller Bind IP: {s}\n", .{zl_cfg.cluster.bind_ip orelse "0.0.0.0"});
-                std.debug.print("Configured Cluster Endpoints ({d} total):\n", .{endpoints.len});
-                for (endpoints, 0..) |ep, idx| {
-                    std.debug.print("  [{d}] Host: {s:<15} | Bind IP: {s}\n", .{ idx + 1, ep.ssh_host, ep.bind_ip });
+                if (config.sub_args.len == 0 or std.mem.eql(u8, config.sub_args[0], "status") or std.mem.eql(u8, config.sub_args[0], "ping")) {
+                    try lib.orchestrator.runClusterStatus(allocator, zl_cfg);
+                    return;
+                } else if (std.mem.eql(u8, config.sub_args[0], "deploy") or std.mem.eql(u8, config.sub_args[0], "sync")) {
+                    const local_bin = if (config.sub_args.len > 1) config.sub_args[1] else null;
+                    try lib.orchestrator.runClusterDeploy(allocator, zl_cfg, local_bin);
+                    return;
+                } else if (std.mem.eql(u8, config.sub_args[0], "info")) {
+                    const endpoints = try zl_cfg.cluster.getEndpoints(allocator);
+                    defer allocator.free(endpoints);
+                    std.debug.print("Cluster Controller Bind IP: {s}\n", .{zl_cfg.cluster.bind_ip orelse "0.0.0.0"});
+                    std.debug.print("Configured Cluster Endpoints ({d} total):\n", .{endpoints.len});
+                    for (endpoints, 0..) |ep, idx| {
+                        std.debug.print("  [{d}] Host: {s:<15} | Bind IP: {s}\n", .{ idx + 1, ep.ssh_host, ep.bind_ip });
+                    }
+                    return;
+                } else {
+                    cli.Config.printClusterHelp();
+                    return;
                 }
-                return;
             } else {
-                cli.Config.printClusterHelp();
-                return;
+                featureDisabled("orchestrator", "cluster");
             }
         },
         .doctor => {
@@ -275,16 +283,24 @@ pub fn main(init: std.process.Init.Minimal) !void {
             return;
         },
         .ui => {
-            var zl_cfg = try config_mod.ZlbenchConfig.loadDefaultOrFile(allocator, config.config_file);
-            defer zl_cfg.deinit();
+            if (comptime build_options.webui) {
+                var zl_cfg = try config_mod.ZlbenchConfig.loadDefaultOrFile(allocator, config.config_file);
+                defer zl_cfg.deinit();
 
-            try webui.startServer(allocator, config.ui_bind_ip, config.ui_port, zl_cfg);
+                try lib.webui.startServer(allocator, config.ui_bind_ip, config.ui_port, zl_cfg);
+            } else {
+                featureDisabled("webui", "ui");
+            }
             return;
         },
         .agent => {
-            const port = config.agent_port;
-            // 评审 P2-10：并发额度可配（CLI --max-tasks / ZLBENCH_AGENT_MAX_TASKS）
-            try agent_mod.startAgentDaemon(allocator, config.agent_bind_ip, port, config.agent_max_tasks);
+            if (comptime build_options.agent) {
+                const port = config.agent_port;
+                // 评审 P2-10：并发额度可配（CLI --max-tasks / ZLBENCH_AGENT_MAX_TASKS）
+                try lib.agent.startAgentDaemon(allocator, config.agent_bind_ip, port, config.agent_max_tasks);
+            } else {
+                featureDisabled("agent", "agent");
+            }
             return;
         },
         // P3-15: 事务链子命令
@@ -720,8 +736,12 @@ test {
     _ = @import("scenarios/ladder.zig");
     _ = @import("scenarios/soak.zig");
     _ = @import("scenarios/baseline.zig");
-    _ = @import("orchestrator/cluster.zig");
-    _ = @import("orchestrator/remote_exec.zig");
+    // 可选子系统按构建开关收集测试；核心分布式运行时经 scenarios 仍是必需依赖。
+    if (comptime build_options.orchestrator) {
+        _ = @import("orchestrator/cluster.zig");
+        _ = @import("orchestrator/remote_exec.zig");
+        _ = @import("orchestrator/agent_cluster.zig");
+    }
     _ = @import("report/report.zig");
     _ = @import("report/csv.zig");
     _ = @import("proto/address.zig");
@@ -730,18 +750,23 @@ test {
     _ = @import("proto/protobuf.zig");
     _ = @import("scenarios/template.zig");
     _ = @import("scenarios/transaction.zig");
-    _ = @import("orchestrator/agent_cluster.zig");
-    _ = @import("webui/job_store.zig");
-    _ = @import("webui/futex.zig");
-    _ = @import("webui/http_util.zig");
-    _ = @import("webui/jobs.zig");
-    _ = @import("webui/routes.zig");
-    _ = @import("webui/live_aggregate.zig");
-    _ = @import("agent/agent.zig");
+    if (comptime build_options.webui) {
+        _ = @import("webui/job_store.zig");
+        _ = @import("webui/futex.zig");
+        _ = @import("webui/http_util.zig");
+        _ = @import("webui/jobs.zig");
+        _ = @import("webui/routes.zig");
+        _ = @import("webui/live_aggregate.zig");
+    }
+    if (comptime build_options.agent) {
+        _ = @import("agent/agent.zig");
+    }
     _ = @import("scenarios/capacity.zig");
     _ = @import("scenarios/chaos.zig");
     _ = @import("scenarios/adaptive.zig");
     _ = @import("security/guard.zig");
-    _ = @import("webui/webui.zig");
+    if (comptime build_options.webui) {
+        _ = @import("webui/webui.zig");
+    }
     _ = @import("tests/integration_test.zig");
 }

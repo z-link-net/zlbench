@@ -82,7 +82,8 @@ pub const WorkerCtx = struct {
         });
     }
 
-    fn observeClock(self: *WorkerCtx, check: ClockCheck) void {
+    /// 记录一次时钟探测，并保留预算外的那一次作为对外状态。
+    pub fn observeClock(self: *WorkerCtx, check: ClockCheck) void {
         self.clock_probe_count += 1;
         if (self.clock_check == null or !self.clock_check.?.out_of_budget) self.clock_check = check;
     }

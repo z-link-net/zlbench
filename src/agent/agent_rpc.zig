@@ -30,9 +30,25 @@ const c = @cImport({
     @cInclude("unistd.h");
 });
 
+const StartTask = *const fn (allocator: std.mem.Allocator, url: []const u8, proto: []const u8, spec: agent_task_spec.TaskSpec, slot: *TaskSlot, st: *AgentState) void;
+
 pub const Deps = struct {
-    start_task: *const fn (allocator: std.mem.Allocator, url: []const u8, proto: []const u8, spec: agent_task_spec.TaskSpec, slot: *TaskSlot, st: *AgentState) void,
+    start_task: StartTask,
 };
+
+/// 线程入口：`std.Thread.spawn` 要求 comptime 函数，把运行时注入的任务函数
+/// 指针作为参数传入，由本入口在子线程内调用，保持依赖注入边界。
+fn startTaskThread(
+    allocator: std.mem.Allocator,
+    url: []const u8,
+    proto: []const u8,
+    spec: agent_task_spec.TaskSpec,
+    slot: *TaskSlot,
+    st: *AgentState,
+    start_task: StartTask,
+) void {
+    start_task(allocator, url, proto, spec, slot, st);
+}
 
 pub fn handle(allocator: std.mem.Allocator, fd: c_int, st: *AgentState, deps: Deps) !void {
     defer _ = c.close(fd);
@@ -251,7 +267,7 @@ fn handleDispatch(allocator: std.mem.Allocator, fd: c_int, req: []const u8, st: 
     }
     owned_spec.extra_args = owned_extra;
 
-    const thread = std.Thread.spawn(.{}, deps.start_task, .{ allocator, owned_url, owned_proto, owned_spec, slot, st }) catch {
+    const thread = std.Thread.spawn(.{}, startTaskThread, .{ allocator, owned_url, owned_proto, owned_spec, slot, st, deps.start_task }) catch {
         for (owned_extra) |a| allocator.free(a);
         if (owned_extra.len > 0) allocator.free(owned_extra);
         allocator.free(owned_url);
