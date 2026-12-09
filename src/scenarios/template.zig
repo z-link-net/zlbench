@@ -1,3 +1,4 @@
+//! 场景模板辅助：UUID 生成与变量替换。
 const std = @import("std");
 const time = @import("../stats/time.zig");
 const swallowed = @import("../swallowed.zig");

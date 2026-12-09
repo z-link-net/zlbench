@@ -1,3 +1,4 @@
+//! WebUI 线程同步原语：基于 futex 的等待/唤醒封装。
 const std = @import("std");
 pub const static = @import("static.zig");
 pub const time = @import("../stats/time.zig");
@@ -19,7 +20,7 @@ const c = @cImport({
 /// 比纯自旋锁在大规模并发下节能且吞吐稳定；临界区很短时首次仍走快速 cmpxchg 无争用路径。
 pub const FutexMutex = struct {
     state: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
-    // 0 = unlocked, 1 = locked (fast path, no waiters), 2 = locked + contended (has waiters)
+    // 0 = 未加锁，1 = 已加锁（快路径，无等待者），2 = 已加锁且有竞争（存在等待者）
 
     const SPIN_HINT: u32 = 32;
 
@@ -82,7 +83,7 @@ test "futex: Mutex and WebUI static asset validity" {
     lock.lock();
     lock.unlock();
 
-    // Verify embedded SPA assets
+    // 校验嵌入的 SPA 资源
     try std.testing.expect(static.INDEX_HTML.len > 1000);
     try std.testing.expect(std.mem.indexOf(u8, static.INDEX_HTML, "ZLBench Platform") != null);
     try std.testing.expect(std.mem.indexOf(u8, static.INDEX_HTML, "perfCanvas") != null);

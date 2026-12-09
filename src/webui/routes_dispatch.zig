@@ -1,4 +1,4 @@
-// WebUI HTTP 连接分发：读取请求、鉴权、按路径调用 routes.zig 中的处理器。
+//! WebUI HTTP 连接分发：读取请求、鉴权、按路径调用 routes.zig 中的处理器。
 // 自 routes.zig 拆分（2026-12-08）：路由处理器与连接/分发逻辑分离。
 const std = @import("std");
 const routes = @import("routes.zig");

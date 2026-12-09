@@ -1,3 +1,4 @@
+//! WebUI 编译期嵌入的静态资源。
 const std = @import("std");
 
 /// WebUI 编译期嵌入资源。

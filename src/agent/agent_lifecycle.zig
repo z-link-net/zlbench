@@ -21,7 +21,7 @@ pub fn storeReport(slot: *TaskSlot, report: []const u8) void {
     slot.report_buf = std.heap.c_allocator.dupe(u8, report) catch return;
 }
 
-/// Signal the task while retaining its slot until the child exits and reports.
+/// 通知任务停止，但在子进程退出并上报前保留其槽位。
 pub fn requestStopLocked(slot: *TaskSlot) void {
     if (!slot.running) return;
     slot.stop_requested.store(true, .release);

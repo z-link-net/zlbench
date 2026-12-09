@@ -1,3 +1,4 @@
+//! CLI 公共定义与辅助：配置/版本/地址解析等运行期入口。
 const std = @import("std");
 pub const config_mod = @import("config/config.zig");
 pub const ZlbenchConfig = config_mod.ZlbenchConfig;

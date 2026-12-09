@@ -1,4 +1,4 @@
-//! Cluster topology status checks, VIP validation, and SHA256-verified binary deployment.
+//! 集群拓扑状态检查、VIP 校验与 SHA256 校验的二进制部署。
 const std = @import("std");
 const config_mod = @import("../config/config.zig");
 const address = @import("../proto/address.zig");

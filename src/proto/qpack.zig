@@ -1,3 +1,4 @@
+//! HTTP/3 QPACK 头部编解码（RFC 9204）。
 const std = @import("std");
 
 /// 响应头解码的临时区：threadlocal 复用，避免每个响应都在栈上压 32KB 帧。
@@ -8,8 +9,8 @@ const qpack_decoder = zlquic.http3.qpack;
 const qpack_huffman = zlquic.http3.huffman;
 pub const qpack_dyn = @import("qpack_dyn.zig");
 
-/// Write an RFC 9204 prefixed integer, including continuation bytes when the
-/// value does not fit in the first octet's prefix.
+/// 写入 RFC 9204 前缀整数；当值不能放入首字节前缀时
+/// 一并写入续接字节。
 fn writePrefixedInteger(buf: []u8, idx: *usize, prefix_bits: u4, first_byte: u8, value: usize) !void {
     const max_value: usize = (@as(usize, 1) << prefix_bits) - 1;
     if (idx.* >= buf.len) return error.BufferTooSmall;
@@ -92,7 +93,7 @@ pub const Qpack = struct {
             buf[idx] = 0xd4;
             idx += 1;
         } else {
-            // Literal with name reference 15 (:method -> 0x50 | 15 = 0x5f)
+            // 带名称引用的字面量 15（:method -> 0x50 | 15 = 0x5f）
             try writePrefixedInteger(buf, &idx, 4, 0x50, 15);
             try writeString(buf, &idx, method);
         }
@@ -133,7 +134,7 @@ pub const Qpack = struct {
                 const name = std.mem.trim(u8, hdr[0..colon], " \t");
                 const val = std.mem.trim(u8, hdr[colon + 1 ..], " \t");
                 if (name.len == 0) continue;
-                // Literal Header Field with Literal Name (0x20)
+                // 带字面量名称的字面量头字段（0x20）
                 try writePrefixedInteger(buf, &idx, 3, 0x20, name.len);
                 if (name.len > buf.len - idx) return error.BufferTooSmall;
                 for (name, 0..) |c, ci| {
@@ -148,8 +149,8 @@ pub const Qpack = struct {
     }
 
     /// 从响应头数据中快速探测 HTTP 状态码
-    /// Decode a bounded response field section. Dynamic-table encodings are
-    /// supported when a DynTable is provided; otherwise rejected.
+    /// 解码有界响应字段段。提供 DynTable 时支持动态表编码，
+    /// 否则拒绝。
     pub fn decodeStatus(data: []const u8, allocator: std.mem.Allocator) !u16 {
         const decoded = try decodeResponseHeaders(data, allocator);
         return decoded.status orelse error.MissingStatus;
@@ -223,14 +224,14 @@ pub const Qpack = struct {
         while (pos < data.len) {
             const b = data[pos];
             if ((b & 0xc0) == 0xc0) {
-                // Indexed Field Line - Static (11Txxxxx, T=1)
+                // 索引字段行 — 静态（11Txxxxx，T=1）
                 const integer = try decodePrefixedInteger(data, pos, 6);
                 pos = integer.next;
                 if (integer.value >= qpack_decoder.STATIC_TABLE.len) return error.InvalidStaticIndex;
                 const entry = qpack_decoder.STATIC_TABLE[integer.value];
                 try applyHeader(&result, &saw_regular, entry.name, entry.value);
             } else if ((b & 0xd0) == 0x50) {
-                // Literal Field Line with Name Reference - Static (0101xxxx)
+                // 带名称引用的字面量字段行 — 静态（0101xxxx）
                 const integer = try decodePrefixedInteger(data, pos, 4);
                 pos = integer.next;
                 if (integer.value >= qpack_decoder.STATIC_TABLE.len) return error.InvalidStaticIndex;
@@ -244,7 +245,7 @@ pub const Qpack = struct {
                     saw_regular = true;
                 }
             } else if ((b & 0xe0) == 0x20) {
-                // Literal Field Line without Name Reference (001xxxxx)
+                // 不带名称引用的字面量字段行（001xxxxx）
                 const name = try decodeString(data, pos, 3, 0x08, a, &owned);
                 pos = name.next;
                 if (isNeededHeader(name.bytes)) {
@@ -263,7 +264,7 @@ pub const Qpack = struct {
                 const entry = dyn_table.?.lookup(integer.value) orelse return error.InvalidDynamicIndex;
                 try applyHeader(&result, &saw_regular, entry.name, entry.value);
             } else if ((b & 0xf0) == 0x40) {
-                // Literal Field Line with Name Reference - Dynamic (0100xxxx)
+                // 带名称引用的字面量字段行 — 动态（0100xxxx）
                 if (dyn_table == null) return error.UnsupportedDynamicQpack;
                 const integer = try decodePrefixedInteger(data, pos, 4);
                 pos = integer.next;
@@ -368,7 +369,7 @@ test "qpack: Qpack encodeRequest with POST, headers, and content-length" {
     const headers = [_][]const u8{ "Authorization: Bearer test", "X-Custom: val" };
     const len = try Qpack.encodeRequest(&buf, "POST", "example.com", "/api/v1", &headers, 128);
     try std.testing.expect(len > 15);
-    // prefix
+    // 前缀
     try std.testing.expectEqual(@as(u8, 0x00), buf[0]);
     try std.testing.expectEqual(@as(u8, 0x00), buf[1]);
     // :method POST -> 0xd4
@@ -384,8 +385,8 @@ test "qpack: QPACK encodes large literal lengths with prefixed integer continuat
 
     var buf: [2048]u8 = undefined;
     const len = try Qpack.encodeRequest(&buf, "GET", "example.com", "/", &.{header}, 0);
-    // Fixed request prefix and authority occupy 18 bytes for these inputs.
-    // The name length is 7 + 2; the value length is 127 + (1 | 0x80) + 7.
+    // 对这些输入，固定请求前缀与 authority 占用 18 字节。
+    // 名称长度为 7 + 2；值长度为 127 + (1 | 0x80) + 7。
     try std.testing.expectEqual(@as(usize, 1056), len);
     const name_len_pos = 18;
     try std.testing.expectEqual(@as(u8, 0x27), buf[name_len_pos]);

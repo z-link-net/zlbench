@@ -1,3 +1,4 @@
+//! 无堆分配的 Protobuf 编解码原语，供 gRPC 使用。
 const std = @import("std");
 
 pub const WireType = enum(u3) {

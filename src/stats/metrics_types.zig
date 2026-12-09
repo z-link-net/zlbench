@@ -1,3 +1,4 @@
+//! 指标基础类型：延迟直方图与请求结果计数。
 const std = @import("std");
 
 /// 纳秒级高精度延迟直方图与基准指标统计器
@@ -25,11 +26,11 @@ pub const RequestOutcomes = struct {
 pub const LatencyHistogram = struct {
     // 桶配置：0~1000us (每10us一桶, 100桶), 1ms~100ms (每1ms一桶, 100桶), 100ms~10s (每50ms一桶, 200桶), >10s (100桶)
     // 采用更通用且连续的对数/分段线性桶：
-    // Bucket 0: < 100us
+    // 桶 0：< 100us
     // Buckets 1..100: 100us ~ 10ms (步长 100us, 100 桶)
     // Buckets 101..1090: 10ms ~ 1000ms (步长 1ms, 990 桶，消除 ±5ms 阶梯误差)
     // Buckets 1091..1290: 1s ~ 30s (步长 150ms, 200 桶)
-    // Bucket 1291: >= 30s
+    // 桶 1291：>= 30s
     pub const BUCKET_COUNT = 1536;
     buckets: [BUCKET_COUNT]u64 = [_]u64{0} ** BUCKET_COUNT,
     min_ns: u64 = std.math.maxInt(u64),
@@ -100,7 +101,7 @@ pub const LatencyHistogram = struct {
     }
 
     /// 获取特定百分位延迟（如 50.0, 90.0, 99.0, 99.9）单位为纳秒
-    /// P3-12: 使用线性插值在相邻桶之间平滑百分位值，消除阶梯误差
+    /// 使用线性插值在相邻桶之间平滑百分位值，消除阶梯误差（P3-12）
     pub fn percentile(self: *const LatencyHistogram, p: f64) u64 {
         if (self.count == 0) return 0;
         const target = @as(u64, @intFromFloat(@ceil(@as(f64, @floatFromInt(self.count)) * (p / 100.0))));

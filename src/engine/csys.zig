@@ -29,8 +29,8 @@ pub const ClientSslOptions = struct {
     session_cache_size: c_long = 0,
 };
 
-/// Create and configure a client-side OpenSSL SSL_CTX uniformly across engines.
-/// Defaults to SSL_VERIFY_NONE for self-signed benchmark targets unless verify_tls is set.
+/// 为各引擎统一创建并配置客户端侧的 OpenSSL SSL_CTX。
+/// 默认对自签名压测目标使用 SSL_VERIFY_NONE，除非设置了 verify_tls。
 pub fn createClientSslCtx(opts: ClientSslOptions) ?*c.SSL_CTX {
     const ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return null;
     if (opts.verify_tls) {

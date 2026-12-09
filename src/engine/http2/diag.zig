@@ -1,4 +1,4 @@
-//! Opt-in diagnostics for HTTP/2 stream failures and connection cleanup.
+//! HTTP/2 流失败与连接清理的可选诊断。
 const c = @cImport({
     @cInclude("stdlib.h");
 });

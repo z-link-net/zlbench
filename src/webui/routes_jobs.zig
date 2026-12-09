@@ -1,4 +1,4 @@
-// WebUI Job/详情/导出路由：任务列表、详情、证据、stop 与报告导出。
+//! WebUI Job/详情/导出路由：任务列表、详情、证据、stop 与报告导出。
 // 自 routes.zig 拆分（2026-12-08）：按 job/detail/export 聚合，降低 routes.zig 体积。
 const std = @import("std");
 const jobs = @import("jobs.zig");

@@ -1,3 +1,4 @@
+//! 环境体检：MTU、链路速率、NUMA 与 GPU 等硬件/系统检查。
 const std = @import("std");
 const os_paths = @import("../os_paths.zig");
 pub const config_mod = @import("../config/config.zig");
@@ -181,7 +182,7 @@ pub fn runLocalDoctor(allocator: std.mem.Allocator, target_iface: ?[]const u8) !
             }
         }
 
-        // Link Speed
+        // 链路速率
         const spd_path = std.fmt.bufPrint(&if_path_buf, os_paths.sys_class_net_speed_fmt, .{iface}) catch "";
         if (spd_path.len > 0) {
             if (readTrimFile(allocator, spd_path)) |spd| {
@@ -202,7 +203,7 @@ pub fn runLocalDoctor(allocator: std.mem.Allocator, target_iface: ?[]const u8) !
             }
         }
 
-        // NIC NUMA Node
+        // 网卡 NUMA 节点
         const nic_numa_path = std.fmt.bufPrint(&if_path_buf, os_paths.sys_class_net_numa_fmt, .{iface}) catch "";
         if (nic_numa_path.len > 0) {
             if (readTrimFile(allocator, nic_numa_path)) |node| {

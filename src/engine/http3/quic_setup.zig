@@ -1,4 +1,4 @@
-//! Native zlquic client connection setup and HTTP/3 control/QPACK unidirectional streams.
+//! 原生 zlquic 客户端连接建立与 HTTP/3 控制/QPACK 单向流。
 const std = @import("std");
 const http3 = @import("../http3.zig");
 const callbacks = @import("callbacks.zig");

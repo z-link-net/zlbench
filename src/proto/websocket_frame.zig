@@ -1,3 +1,4 @@
+//! WebSocket 帧结构、编解码与握手密钥计算。
 const std = @import("std");
 
 pub const Opcode = enum(u4) {
@@ -59,12 +60,12 @@ pub fn encodeFrame(header: FrameHeader, payload: []const u8, out: []u8) !usize {
     var offset: usize = 0;
     if (out.len < 14 + payload.len) return error.BufferTooSmall;
 
-    // Byte 0: FIN + Opcode
+    // 第 0 字节：FIN + Opcode
     const byte0: u8 = (if (header.fin) @as(u8, 0x80) else 0) | @intFromEnum(header.opcode);
     out[offset] = byte0;
     offset += 1;
 
-    // Byte 1: Mask bit (client frame must be masked = 0x80) + payload len indicator
+    // 第 1 字节：Mask 位（客户端帧必须掩码 = 0x80）+ 载荷长度指示
     const mask_bit: u8 = if (header.masked) 0x80 else 0;
     if (payload.len < 126) {
         out[offset] = mask_bit | @as(u8, @intCast(payload.len));

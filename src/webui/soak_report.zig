@@ -1,3 +1,4 @@
+//! WebUI 长稳报告：趋势汇总与判定。
 const std = @import("std");
 const cluster = @import("../orchestrator/cluster.zig");
 const Window = @import("live_aggregate.zig").Window;

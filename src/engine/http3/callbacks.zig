@@ -1,4 +1,4 @@
-//! Native zlquic client callbacks: TLS handshake progression, HTTP/3 stream RX, and close handling.
+//! 原生 zlquic 客户端回调：TLS 握手推进、HTTP/3 流接收与关闭处理。
 const std = @import("std");
 const http3 = @import("../http3.zig");
 const handshake_diag = @import("handshake_diag.zig");
@@ -53,7 +53,7 @@ pub fn onCryptoData(ctx: ?*anyopaque, conn: *NativeConnection, level: CryptoLeve
 pub fn onStreamData(ctx: ?*anyopaque, _: *NativeConnection, stream_id: i64, data: []const u8, fin: bool) anyerror!void {
     const self: *Http3Conn = @ptrCast(@alignCast(ctx orelse return));
 
-    // Unidirectional streams from server (odd/2-bit set): QPACK encoder/decoder or control stream.
+    // 服务器发起的单向流（奇数流、2 位流类型已置位）：QPACK 编码器/解码器或控制流。
     if ((stream_id & 0x02) != 0) {
         if (data.len > 0) {
             var pos: usize = 0;

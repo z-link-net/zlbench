@@ -1,3 +1,4 @@
+//! HTTP/2 压测引擎：连接生命周期、帧泵与流控。
 const std = @import("std");
 pub const metrics = @import("../stats/metrics.zig");
 pub const cli = @import("../cli.zig");
@@ -321,7 +322,7 @@ pub const Http2Conn = struct {
 
     fn onTlsDone(self: *Http2Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) !void {
         // 组装 HTTP/2 Preface + SETTINGS Frame
-        // Client Preface (24B): "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+        // 客户端 Preface（24B）："PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
         const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
         @memcpy(self.send_buf[0..preface.len], preface);
         var offset: usize = preface.len;

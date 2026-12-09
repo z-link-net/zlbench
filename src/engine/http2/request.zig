@@ -23,7 +23,7 @@ pub fn fillStreams(self: *Http2Conn, m: *metrics.WorkerMetrics) void {
         const has_pending_data = slot.active and slot.data_sent < data_len;
         if (slot.active and !has_pending_data) continue;
         if (!slot.active) {
-            // Stream ID limit (RFC 7540 §5.1.1): client stream IDs cannot exceed 2^31 - 1
+            // 流 ID 上限（RFC 7540 §5.1.1）：客户端流 ID 不能超过 2^31 - 1
             if (!canOpenStream(
                 self.next_stream_id,
                 self.active_stream_count,
@@ -43,8 +43,8 @@ pub fn fillStreams(self: *Http2Conn, m: *metrics.WorkerMetrics) void {
                 self.awaiting_rate = false;
                 m.awaiting_rate_count -= 1;
             }
-            // Stamp each request at its own dispatch boundary. A slow previous
-            // slot must not give later slots a pre-cutoff timestamp.
+            // 在各自派发边界为每个请求打时间戳。慢的前一个
+            // 槽位不得让后续槽位拿到早于截止点的时间戳。
             const dispatch_ns = time.nanoTimestamp();
             const sched_ns = m.last_acquired_sched_ns;
             const stream_id = self.next_stream_id;
@@ -122,7 +122,7 @@ pub fn writeDataFrames(self: *Http2Conn, slot: *StreamSlot) void {
 
 pub fn flushSend(self: *Http2Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) anyerror!bool {
     while (self.send_pos < self.send_len) {
-        // Already committed slots must finish writing during the bounded drain.
+        // 已提交的槽位必须在有界排空期间完成写入。
         const to_send = self.send_len - self.send_pos;
         const ptr = self.send_buf[self.send_pos..].ptr;
 

@@ -1,3 +1,4 @@
+//! 极简 TOML 解析器：section、键值与数组，供配置文件加载使用。
 const std = @import("std");
 
 pub const TomlValue = union(enum) {

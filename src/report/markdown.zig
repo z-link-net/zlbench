@@ -1,3 +1,4 @@
+//! Markdown 报告生成：单轮运行指标表。
 const std = @import("std");
 const report_mod = @import("report.zig");
 const metrics_mod = @import("../stats/metrics.zig");

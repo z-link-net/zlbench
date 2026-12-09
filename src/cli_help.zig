@@ -1,4 +1,4 @@
-//! CLI help text for zlbench and its subcommands.
+//! zlbench 及其子命令的 CLI 帮助文本。
 const std = @import("std");
 
 fn writeStderr(bytes: []const u8) void {

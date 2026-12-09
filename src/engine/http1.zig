@@ -1,3 +1,4 @@
+//! HTTP/1.1 压测引擎：连接生命周期与事件泵。
 const std = @import("std");
 pub const metrics = @import("../stats/metrics.zig");
 pub const cli = @import("../cli.zig");

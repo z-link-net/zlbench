@@ -1,3 +1,4 @@
+//! 指标聚合：跨 worker/生成器合并与报告明细释放。
 const std = @import("std");
 const environ_mod = @import("environ.zig");
 const swallowed = @import("../swallowed.zig");

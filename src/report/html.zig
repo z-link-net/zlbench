@@ -1,3 +1,4 @@
+//! HTML 报告生成：KPI、SVG 图表与指标明细表。
 const std = @import("std");
 const report_mod = @import("report.zig");
 const metrics_mod = @import("../stats/metrics.zig");
@@ -62,7 +63,7 @@ pub fn writeRunHtml(writer: anytype, meta: report_mod.ReportMetadata, agg: *cons
     const y5 = base_y - (p999_ms / max_val) * plot_h;
     const y6 = base_y - (max_ms / max_val) * plot_h;
 
-    // Part 1: HTML Head, Styles, Header & KPI Cards
+    // 第 1 部分：HTML Head、样式、页头与 KPI 卡片
     try writer.print(
         \\<!DOCTYPE html>
         \\<html lang="en">
@@ -282,7 +283,7 @@ pub fn writeRunHtml(writer: anytype, meta: report_mod.ReportMetadata, agg: *cons
         try writer.print("</ul></section>\n", .{});
     }
 
-    // Part 2a: SVG Chart
+    // 第 2a 部分：SVG 图表
     try writer.print(
         \\  <div class="grid-charts">
         \\    <div class="card">
@@ -362,7 +363,7 @@ pub fn writeRunHtml(writer: anytype, meta: report_mod.ReportMetadata, agg: *cons
         max_ms,
     });
 
-    // Part 2b: Status Bar Table
+    // 第 2b 部分：状态栏表格
     try writer.print(
         \\    <div class="card">
         \\      <div class="card-title">HTTP Status & Errors</div>
@@ -441,7 +442,7 @@ pub fn writeRunHtml(writer: anytype, meta: report_mod.ReportMetadata, agg: *cons
     // Part 2.6: 区间时序折线（P3-2）
     if (meta.timeline.len >= 2) try writeTimelineChart(writer, meta.timeline);
 
-    // Part 3: Detailed Metrics Table & Footer
+    // 第 3 部分：详细指标表与页脚
     try writer.print(
         \\  <div class="card">
         \\    <div class="card-title">Detailed Metrics & Latency Percentiles</div>

@@ -1,3 +1,4 @@
+//! Agent 常驻 daemon 主体：任务槽管理、RPC 服务与压测子进程编排。
 const std = @import("std");
 const build_options = @import("build_options");
 const http_request = @import("../proto/http_request.zig");
@@ -402,7 +403,7 @@ test "agent: agent stop targets one slot by id and never touches siblings" {
     try std.testing.expect(!st.slots[1].stop_requested.load(.acquire));
     try std.testing.expectEqual(AgentTaskStatus.RUNNING, st.slots[0].status);
     try std.testing.expectEqual(AgentTaskStatus.RUNNING, st.slots[1].status);
-    // The slot remains active until its worker stores the terminal report.
+    // 槽位保持活跃，直到其 worker 存入终态报告。
     try std.testing.expect(st.slots[0].running);
     try std.testing.expectEqual(@as(usize, 2), st.busyCountLocked());
     st.slots[0].running = false;

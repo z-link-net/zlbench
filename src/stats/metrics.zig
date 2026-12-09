@@ -1,3 +1,4 @@
+//! 指标聚合入口：再导出类型、worker 与聚合统计。
 const std = @import("std");
 const stdout_mod = @import("stdout.zig");
 const metrics_types = @import("metrics_types.zig");
@@ -205,10 +206,10 @@ test "metrics: coordinated omission records wait plus service latency when rate 
         .rate_tokens = 1.0,
         .rate_last_ns = 100_000_000,
     };
-    // Acquire at t = 100ms
+    // 在 t = 100ms 获取
     try std.testing.expect(worker.tryAcquireRequestAt(100_000_000));
-    // Scheduled emission was 100ms, but actual dispatch happened at 120ms (20ms wait)
-    // Response completes at 125ms (5ms service time)
+    // 计划发射为 100ms，但实际派发发生在 120ms（等待 20ms）
+    // 响应在 125ms 完成（服务时间 5ms）
     const completion_ns: u64 = 125_000_000;
     const emit_ns: u64 = 120_000_000;
     const sched_ns = worker.last_acquired_sched_ns;

@@ -1,3 +1,4 @@
+//! 从 zlbench CLI 文本输出解析为结构化结果。
 const std = @import("std");
 const jobs = @import("jobs.zig");
 const metrics_mod = @import("../stats/metrics.zig");

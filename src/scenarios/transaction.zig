@@ -1,3 +1,4 @@
+//! 事务场景：多步骤请求编排与响应值提取。
 const std = @import("std");
 const tmpl = @import("template.zig");
 const time = @import("../stats/time.zig");

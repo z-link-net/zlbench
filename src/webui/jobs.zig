@@ -1,3 +1,4 @@
+//! WebUI 任务管理：提交、运行、状态与结果查询。
 const std = @import("std");
 pub const cli = @import("../cli.zig");
 pub const runner = @import("../scenarios/runner.zig");
@@ -269,7 +270,7 @@ pub fn fillJobFromRecord(j: *BenchmarkJob, r: *const job_store.Record) bool {
     };
     j.last_agg = r.report;
     if (j.last_agg) |*agg| {
-        // Backed by the parsed record, whose arena is freed after recovery.
+        // 由解析后的记录支撑，其 arena 在恢复后释放。
         agg.validity_reason = "restored";
         agg.client_saturation = if (std.mem.eql(u8, agg.client_saturation, "critical"))
             "critical"
@@ -296,7 +297,7 @@ pub fn loadBaselines(allocator: std.mem.Allocator) ![]job_store.Record {
     return job_store.loadBaselines(allocator, path);
 }
 
-/// Caller owns the snapshot arena.
+/// 调用方拥有快照 arena。
 pub fn snapshotJob(allocator: std.mem.Allocator, id: []const u8) !?BenchmarkJob {
     {
         global_ui_state.lock.lock();
@@ -449,7 +450,7 @@ fn restoreSoakReport(allocator: std.mem.Allocator, source: []const u8) ?[]u8 {
 
 /// 并发请求计数器：限制同时处理的客户端连接数，防止恶意/误操作耗尽 fd/线程资源。
 /// 上限可通过环境变量 ZLBENCH_MAX_CONCURRENT 覆盖（默认 64）。
-/// P3-6: 落库前先校验字段不超过 BenchmarkJob 定长缓冲容量，
+/// 落库前先校验字段不超过 BenchmarkJob 定长缓冲容量，（P3-6）
 /// 避免 target_url/project/scenario 被静默截断致报表与实际压测目标不一致（fail-closed）。
 /// 写入定长槽：超长返回 false，调用方必须拒绝该 job 而不是静默截断
 /// （评审 P3-14）——被截断的 job_id / target_url 会让 GET /api/jobs/<id> 与审计记录对不上号。
@@ -666,7 +667,7 @@ fn publishEndpoint(_: *anyopaque, update: cluster.LiveEndpoint) void {
     }
     var entry = update;
     if (entry.sample != null) entry.sample_received_ns = time.nanoTimestamp();
-    // Latch a confirmed skew even if the pair returns within budget later.
+    // 即便该对之后回到预算内，也锁定已确认的时钟偏差。
     defer state.live_clock_out_of_budget = state.live_clock_out_of_budget or
         live_aggregate.clockOutOfBudget(state.live_endpoints.items);
     for (state.live_endpoints.items) |*current| {

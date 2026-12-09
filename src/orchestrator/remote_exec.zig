@@ -11,7 +11,7 @@ const c = @cImport({
     @cInclude("errno.h");
 });
 
-// Set once at process entry so SSH subprocesses see the controller's agent and environment.
+// 在进程入口设置一次，使 SSH 子进程能看到控制器的 agent 与环境。
 pub var controller_environ: std.process.Environ = .empty;
 
 /// URL 会落到远端 shell 命令行，先做白名单收口；不在白名单一律拒绝（fail-closed）。
@@ -96,7 +96,7 @@ pub fn execSsh(
     try argv.append(allocator, hk_arg);
     try argv.append(allocator, host);
     if (opts.cancel_requested) |cancel| {
-        // Reserve SSH stdin for lifetime control. EOF also stops work if the controller disappears.
+        // 保留 SSH stdin 用于生命周期控制；控制器消失时 EOF 也会停止工作。
         const controlled_cmd = try std.fmt.allocPrint(allocator, "exec 3<&0; {s} </dev/null & run_pid=$!; " ++
             "({s}kill -TERM \"$run_pid\" 2>/dev/null || :) & watch_pid=$!; " ++
             "wait \"$run_pid\"; status=$?; kill \"$watch_pid\" 2>/dev/null || :; " ++
@@ -237,8 +237,8 @@ const ClockStream = struct {
         var buf: [32]u8 = undefined;
         const request = std.fmt.bufPrint(&buf, "clock-{d}\n", .{self.sequence}) catch return;
         self.observer.on_send(self.observer.ctx);
-        // A frame fits within PIPE_BUF, so a nonblocking write either fits
-        // completely or reports backpressure without delaying cancellation.
+        // 一帧可放入 PIPE_BUF，因此非阻塞写入要么完整
+        // 写入，要么返回背压而不拖延取消。
         const sent = c.write(stdin.handle, request.ptr, request.len);
         if (sent < 0 or @as(usize, @intCast(sent)) != request.len) {
             if (sent < 0 and std.c._errno().* == c.EPIPE) self.ready = false;

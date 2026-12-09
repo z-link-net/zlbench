@@ -1,3 +1,4 @@
+//! 混沌场景：注入 kill 等故障验证恢复能力。
 const std = @import("std");
 pub const cli = @import("../cli.zig");
 pub const config_mod = @import("../config/config.zig");
@@ -529,10 +530,10 @@ test "chaos: ChaosType.parse handles all chaos types" {
     try std.testing.expectEqual(ChaosType.flood, ChaosType.parse("flood").?);
     try std.testing.expectEqual(ChaosType.partial, ChaosType.parse("partial").?);
     try std.testing.expectEqual(ChaosType.slowloris, ChaosType.parse("slowloris").?);
-    // Case insensitive
+    // 不区分大小写
     try std.testing.expectEqual(ChaosType.kill, ChaosType.parse("KILL").?);
     try std.testing.expectEqual(ChaosType.flood, ChaosType.parse("FLOOD").?);
-    // Invalid
+    // 非法
     try std.testing.expectEqual(@as(?ChaosType, null), ChaosType.parse("unknown"));
     try std.testing.expectEqual(@as(?ChaosType, null), ChaosType.parse(""));
 }

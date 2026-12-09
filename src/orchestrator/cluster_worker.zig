@@ -1,5 +1,5 @@
-// Worker execution, agent RPC, endpoint probing, and remote report parsing.
-// Split out of cluster.zig; behavior preserved verbatim.
+//! 集群节点 worker 执行：本地引擎、agent RPC、端点探测与远端报告解析。
+// 从 cluster.zig 拆出，行为保持原样。
 const std = @import("std");
 const cli = @import("../cli.zig");
 const metrics = @import("../stats/metrics.zig");

@@ -1,3 +1,4 @@
+//! WebUI HTTP 工具：静态文件映射、鉴权与请求辅助。
 const std = @import("std");
 pub const static = @import("static.zig");
 pub const config_mod = @import("../config/config.zig");

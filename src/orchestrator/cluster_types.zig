@@ -1,5 +1,5 @@
-//! Shared orchestrator data types (NodeResult, live progress, clock checks).
-//! Kept separate from cluster.zig so the execution logic stays reviewable.
+//! 编排共享数据类型（NodeResult、实时进度、时钟检查）。
+//! 与 cluster.zig 分离，便于审查执行逻辑。
 
 const metrics = @import("../stats/metrics.zig");
 const timeseries = @import("../report/timeseries.zig");

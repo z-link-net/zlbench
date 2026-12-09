@@ -1,3 +1,4 @@
+//! HTTP/3 压测引擎：Http3Conn 状态机与 QUIC 收发。
 const std = @import("std");
 pub const metrics = @import("../stats/metrics.zig");
 pub const cli = @import("../cli.zig");
@@ -99,7 +100,7 @@ pub const Http3Conn = struct {
     ready_slots: std.DynamicBitSetUnmanaged,
     ready_count: usize,
     awaiting_rate: bool = false,
-    // The worker owns the connection. Mutating ngtcp2 invalidates its deadline.
+    // 连接由 worker 持有；改动 ngtcp2 会使其 deadline 失效。
     expiry_ns: ?u64 = null,
     // 复用的 msghdr/iovec 表：mmsghdr 的 hdr 字段（name/namelen/flags）只需
     // 初始化一次，避免每轮 fillStreams/driveSend/driveRead 都清零 16x64B
@@ -345,7 +346,7 @@ pub const Http3Conn = struct {
         if (self.pending_packets == null) self.pending_packets = try self.allocator.create([16]PendingPacket);
     }
 
-    /// Retain unsent datagrams, which ngtcp2 has already registered in flight.
+    /// 保留未发送的数据报：ngtcp2 已将其登记为在途。
     pub fn flushPendingPackets(self: *Http3Conn, m: *metrics.WorkerMetrics) void {
         self.flushPendingPacketsWith(m, struct {
             fn send(fd: c_int, msgs: *[16]linux.mmsghdr, count: u32) usize {
@@ -511,7 +512,7 @@ pub const Http3Conn = struct {
     }
 
     pub fn hasIncompleteRequests(self: *const Http3Conn) bool {
-        // Each free slot is ready. The remaining ready slots hold a request with bytes still to offer.
+        // 每个空闲槽位都就绪；其余 ready 槽位持有仍有字节待发送的请求。
         return self.ready_count > self.stream_slots.len - self.active_stream_count;
     }
 
@@ -574,7 +575,7 @@ pub const Http3Conn = struct {
         while (true) {
             const nrecvd = linux.recvmmsg(self.fd, &self.recv_msgs, BATCH_SIZE, linux.MSG.DONTWAIT, null);
             const err = linux.errno(nrecvd);
-            // Use the same receive-burst timestamp as the existing byte accounting.
+            // 使用与现有字节记账相同的接收突发时间戳。
             if (!have_now) now = time.nanoTimestamp();
             const counted = m.isMeasurementOpenAt(now);
             if (counted) {

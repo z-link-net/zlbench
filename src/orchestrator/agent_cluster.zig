@@ -1,3 +1,4 @@
+//! Agent 集群节点管理与健康/指标汇总。
 const std = @import("std");
 const time = @import("../stats/time.zig");
 

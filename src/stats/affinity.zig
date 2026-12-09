@@ -1,3 +1,4 @@
+//! CPU 亲和性：读取与统计 sched_getaffinity 掩码。
 const std = @import("std");
 const linux = std.os.linux;
 const Mask = linux.cpu_set_t;

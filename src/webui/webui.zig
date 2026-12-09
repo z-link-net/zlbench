@@ -1,3 +1,4 @@
+//! WebUI 服务：HTTP 监听、连接接受与生命周期。
 const std = @import("std");
 pub const config_mod = @import("../config/config.zig");
 pub const time = @import("../stats/time.zig");

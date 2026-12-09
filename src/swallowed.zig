@@ -1,4 +1,4 @@
-// swallowed.zig — zlbench 压测引擎/工具路径的吞错计数点。
+//! zlbench 压测引擎/工具路径的吞错计数点。
 //
 // 规范：禁止裸 `catch {}`。连接驱动、协议回调、清理等失败没有返回通道时，
 // 至少累加原子计数，避免压测结果被静默偏差污染。
@@ -44,8 +44,8 @@ pub fn totalCount() u64 {
     return total;
 }
 
-/// Format non-zero swallowed error counters into `buf` as `site=count ...`.
-/// Returns an empty slice when all counters are zero.
+/// 把非零吞错计数器格式化为 `site=count ...` 写入 `buf`。
+/// 全部计数为零时返回空切片。
 pub fn formatNonZero(buf: []u8) []const u8 {
     var pos: usize = 0;
     inline for (@typeInfo(Site).@"enum".fields) |f| {

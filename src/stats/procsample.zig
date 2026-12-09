@@ -1,3 +1,4 @@
+//! 发压进程自身资源快照：RSS、CPU、fd 与重传等。
 const std = @import("std");
 const affinity = @import("affinity.zig");
 const os_paths = @import("../os_paths.zig");

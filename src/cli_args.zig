@@ -203,7 +203,7 @@ pub fn parse(
                 config.method = "POST";
             }
         } else if (std.mem.eql(u8, arg, "--payload-size")) {
-            // P2-8: WebSocket payload size (bytes)
+            // P2-8: WebSocket 载荷大小（字节）
             _ = try nextArg(args, &i);
             config.payload_size = try std.fmt.parseInt(usize, args[i], 10);
         } else if (std.mem.eql(u8, arg, "--tfo") or std.mem.eql(u8, arg, "--tcp-fast-open")) {

@@ -1,3 +1,4 @@
+//! 报告聚合入口：稳定性判定与多格式导出。
 const std = @import("std");
 pub const html = @import("html.zig");
 pub const prometheus = @import("prometheus.zig");
@@ -149,7 +150,7 @@ pub fn exportRunReports(
     try exportRunReportsFull(allocator, html_path, prom_path, md_path, null, null, meta, agg);
 }
 
-/// P2-11: 完整导出支持 CSV 和 JUnit XML 格式
+/// 完整导出支持 CSV 和 JUnit XML 格式（P2-11）
 pub fn exportRunReportsFull(
     allocator: std.mem.Allocator,
     html_path: ?[]const u8,
@@ -310,7 +311,7 @@ test "report: report formatting generators" {
         .sla_pass = true,
     };
 
-    // Test HTML generation
+    // 测试 HTML 生成
     {
         var bw = BufferWriter{ .allocator = allocator };
         defer bw.deinit();
@@ -323,7 +324,7 @@ test "report: report formatting generators" {
         try std.testing.expect(std.mem.indexOf(u8, out, "<svg") != null);
     }
 
-    // Test Markdown generation
+    // 测试 Markdown 生成
     {
         var bw = BufferWriter{ .allocator = allocator };
         defer bw.deinit();
@@ -334,7 +335,7 @@ test "report: report formatting generators" {
         try std.testing.expect(std.mem.indexOf(u8, out, "HTTP/1.1") != null);
     }
 
-    // Test Prometheus metrics generation
+    // 测试 Prometheus 指标生成
     {
         var bw = BufferWriter{ .allocator = allocator };
         defer bw.deinit();
@@ -345,7 +346,7 @@ test "report: report formatting generators" {
         try std.testing.expect(std.mem.indexOf(u8, out, "zlbench_qps") != null);
     }
 
-    // Test Grafana Dashboard generation and JSON syntax validity
+    // 测试 Grafana 面板生成与 JSON 语法有效性
     {
         var bw = BufferWriter{ .allocator = allocator };
         defer bw.deinit();
@@ -354,13 +355,13 @@ test "report: report formatting generators" {
         try std.testing.expect(out.len > 0);
         try std.testing.expect(std.mem.indexOf(u8, out, "\"title\": \"ZLBench Performance & SLA Monitoring Dashboard\"") != null);
 
-        // Verify JSON parse validity
+        // 校验 JSON 解析有效性
         const parsed = try std.json.parseFromSlice(std.json.Value, allocator, out, .{});
         defer parsed.deinit();
         try std.testing.expect(parsed.value == .object);
     }
 
-    // Test Ladder Step reports
+    // 测试阶梯步报告
     {
         const steps = [_]LadderStepData{
             .{

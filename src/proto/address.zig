@@ -1,3 +1,4 @@
+//! 地址解析：IPv4/IPv6 双栈 DNS 与 sockaddr 转换。
 const std = @import("std");
 const time = @import("../stats/time.zig");
 

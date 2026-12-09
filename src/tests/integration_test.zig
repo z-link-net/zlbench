@@ -1,4 +1,4 @@
-//! Mock 服务端集成测试
+//! Mock 服务端集成测试。
 //!
 //! 在 `zig build test` 中启动一个轻量 mock HTTP/1 服务端线程，
 //! 然后用 zlbench 的 HTTP/1 引擎发起真实请求，验证端到端流程：
@@ -142,9 +142,9 @@ test "integration: integration HTTP/1 mock server end-to-end" {
     try std.testing.expect(result.requests_completed > 0);
 }
 
-// ============================================================
+// ============================================================================
 // P3-13: WebSocket mock 服务端集成测试
-// ============================================================
+// ============================================================================
 
 const ws_frame = @import("../proto/websocket_frame.zig");
 
@@ -343,9 +343,9 @@ test "integration: integration WebSocket mock server end-to-end" {
     server_thread.join();
 }
 
-// ============================================================
+// ============================================================================
 // P3-13: DDSketch 合并集成测试
-// ============================================================
+// ============================================================================
 
 test "integration: integration DDSketch merge from multiple histograms" {
     const ddsketch = @import("../stats/ddsketch.zig");
@@ -382,9 +382,9 @@ test "integration: integration DDSketch merge from multiple histograms" {
     try std.testing.expect(p99 > 0);
 }
 
-// ============================================================
+// ============================================================================
 // P3-13: Chaos JSON 输出集成测试
-// ============================================================
+// ============================================================================
 
 test "integration: integration chaos JSON output includes type-specific fields" {
     const chaos = @import("../scenarios/chaos.zig");
@@ -445,9 +445,9 @@ test "integration: integration chaos JSON output includes type-specific fields" 
     // test runner 消息通道，因此测试中只验证结构体字段，不调用 printChaosJson。
 }
 
-// ============================================================
+// ============================================================================
 // P3-13: CSV/JUnit XML 报告集成测试
-// ============================================================
+// ============================================================================
 
 test "integration: integration CSV and JUnit XML report generation" {
     const report = @import("../report/report.zig");

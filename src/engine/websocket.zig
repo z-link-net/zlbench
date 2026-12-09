@@ -1,3 +1,4 @@
+//! WebSocket 压测引擎：握手、帧收发与连接状态机。
 const std = @import("std");
 const ws_frame = @import("../proto/websocket_frame.zig");
 const metrics_mod = @import("../stats/metrics.zig");

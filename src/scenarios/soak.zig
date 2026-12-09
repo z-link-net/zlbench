@@ -1,3 +1,4 @@
+//! 长稳场景：长时间运行并采集区间指标与饱和信号。
 const std = @import("std");
 pub const cli = @import("../cli.zig");
 pub const metrics = @import("../stats/metrics.zig");

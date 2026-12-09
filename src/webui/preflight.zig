@@ -1,3 +1,4 @@
+//! WebUI 运行前预检：并行探测节点可用性。
 const std = @import("std");
 const cluster = @import("../orchestrator/cluster.zig");
 const time = @import("../stats/time.zig");

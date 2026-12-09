@@ -65,8 +65,8 @@ pub const DynTable = struct {
         while (pos < data.len) {
             const b = data[pos];
             if ((b & 0x80) != 0) {
-                // 1xxxxxxx: Insert With Name Reference (RFC 9204 §4.3.2)
-                // T bit (bit 6): 1=static, 0=dynamic
+                // 1xxxxxxx：带名称引用的插入（RFC 9204 §4.3.2）
+                // T 位（第 6 位）：1=静态，0=动态
                 const is_static = (b & 0x40) != 0;
                 const name_idx_int = try decodePrefixedInteger(data, pos, 6);
                 pos = name_idx_int.next;
@@ -90,7 +90,7 @@ pub const DynTable = struct {
 
                 try self.insert(name, name_owned, val_str.bytes, allocator);
             } else if ((b & 0xc0) == 0x40) {
-                // 01xxxxxx: Insert With Literal Name (RFC 9204 §4.3.1)
+                // 01xxxxxx：带字面量名称的插入（RFC 9204 §4.3.1）
                 const name_str = try decodeString(data, pos + 1, allocator);
                 pos = name_str.next;
                 errdefer allocator.free(name_str.bytes);
@@ -101,7 +101,7 @@ pub const DynTable = struct {
 
                 try self.insert(name_str.bytes, true, val_str.bytes, allocator);
             } else if ((b & 0xe0) == 0x20) {
-                // 001xxxxx: Set Dynamic Table Capacity (RFC 9204 §4.3.3)
+                // 001xxxxx：设置动态表容量（RFC 9204 §4.3.3）
                 const cap_int = try decodePrefixedInteger(data, pos, 5);
                 pos = cap_int.next;
                 self.max_capacity = @intCast(cap_int.value);
@@ -218,7 +218,9 @@ pub const DynTable = struct {
     }
 };
 
-// --- 变长整数解码（RFC 9204 §4.1.1）---
+// ============================================================================
+// 变长整数解码（RFC 9204 §4.1.1）
+// ============================================================================
 
 const PrefixedInteger = struct { value: usize, next: usize };
 

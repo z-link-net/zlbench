@@ -1,3 +1,4 @@
+//! HTTP/2 HPACK 静态编解码（RFC 7541）。
 const std = @import("std");
 pub const zlquic = @import("zlquic");
 const hpack_huffman = zlquic.http3.huffman;
@@ -131,7 +132,7 @@ pub const Hpack = struct {
         while (pos < data.len) {
             const b = data[pos];
             if ((b & 0x80) != 0) {
-                // 1. Indexed Header Field (§6.1): 7-bit prefix integer
+                // 1. 索引头字段（§6.1）：7 位前缀整数
                 const res = decodePrefixedInteger(data, pos, 7) catch return 0;
                 pos = res.next;
                 switch (res.value) {
@@ -145,11 +146,11 @@ pub const Hpack = struct {
                     else => {},
                 }
             } else if ((b & 0xc0) == 0x40) {
-                // 2. Literal Header Field with Incremental Indexing (§6.2.1): 6-bit prefix integer
+                // 2. 带增量索引的字面量头字段（§6.2.1）：6 位前缀整数
                 const res = decodePrefixedInteger(data, pos, 6) catch return 0;
                 pos = res.next;
                 if (res.value == 0) {
-                    // New Name string follows, then Value string
+                    // 随后是新的 Name 字符串，再是 Value 字符串
                     const name_res = decodeSmallString(data, pos) catch return 0;
                     pos = name_res.next;
                     const val_res = decodeSmallString(data, pos) catch return 0;
@@ -159,21 +160,21 @@ pub const Hpack = struct {
                         if (s != 0) return s;
                     }
                 } else if (res.value >= 8 and res.value <= 14) {
-                    // Indexed name for :status
+                    // 为 :status 使用索引名称
                     const val_res = decodeSmallString(data, pos) catch return 0;
                     pos = val_res.next;
                     const s = parseStatusDigits(val_res.slice());
                     if (s != 0) return s;
                 } else {
-                    // Other indexed name, skip value string
+                    // 其他索引名称，跳过 value 字符串
                     pos = skipString(data, pos) catch return 0;
                 }
             } else if ((b & 0xe0) == 0x20) {
-                // 3. Dynamic Table Size Update (§6.3): 5-bit prefix integer
+                // 3. 动态表大小更新（§6.3）：5 位前缀整数
                 const res = decodePrefixedInteger(data, pos, 5) catch return 0;
                 pos = res.next;
             } else if ((b & 0xf0) == 0x00 or (b & 0xf0) == 0x10) {
-                // 4. Literal Header Field without Indexing / Never Indexed (§6.2.2 & §6.2.3): 4-bit prefix integer
+                // 4. 不带索引/从不索引的字面量头字段（§6.2.2 与 §6.2.3）：4 位前缀整数
                 const res = decodePrefixedInteger(data, pos, 4) catch return 0;
                 pos = res.next;
                 if (res.value == 0) {
@@ -301,24 +302,24 @@ test "hpack: Hpack parseStatus decodes static indexed status codes" {
 }
 
 test "hpack: Hpack parseStatus decodes literal status with indexed name" {
-    // 0x48 = Literal with incremental indexing, name index 8 (:status)
-    // 0x03 = Raw string length 3
-    // "302" = Status 302
+    // 0x48 = 带增量索引的字面量，名称索引 8（:status）
+    // 0x03 = 原始字符串长度 3
+    // "302" = 状态码 302
     const data_302 = [_]u8{ 0x48, 0x03, '3', '0', '2' };
     try std.testing.expectEqual(@as(u16, 302), Hpack.parseStatus(&data_302));
 
-    // 0x08 = Literal without indexing, name index 8 (:status)
-    // 0x03 = Raw string length 3
-    // "503" = Status 503
+    // 0x08 = 不带索引的字面量，名称索引 8（:status）
+    // 0x03 = 原始字符串长度 3
+    // "503" = 状态码 503
     const data_503 = [_]u8{ 0x08, 0x03, '5', '0', '3' };
     try std.testing.expectEqual(@as(u16, 503), Hpack.parseStatus(&data_503));
 }
 
 test "hpack: Hpack parseStatus ignores embedded 0x88 byte inside another header" {
-    // 0x76 (index 54: server), raw string length 5: 't','e','s','t',0x88
-    // then followed by :status 204 (0x89)
+    // 0x76（索引 54：server），原始字符串长度 5：'t','e','s','t',0x88
+    // 其后跟随 :status 204（0x89）
     const data = [_]u8{ 0x76, 0x05, 't', 'e', 's', 't', 0x88, 0x89 };
-    // Should NOT match 200 from the embedded 0x88; should decode 204!
+    // 不应匹配内嵌 0x88 得到的 200；应解码为 204！
     try std.testing.expectEqual(@as(u16, 204), Hpack.parseStatus(&data));
 }
 

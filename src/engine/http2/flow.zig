@@ -70,7 +70,7 @@ test "flow: H2 WINDOW_UPDATE queued at threshold" {
     try std.testing.expectEqual(@as(u8, 0x04), conn.send_buf[2]); // length=4
     try std.testing.expectEqual(@as(u8, 0x08), conn.send_buf[3]); // type WINDOW_UPDATE
     try std.testing.expectEqual(@as(u8, 0x00), conn.send_buf[5]); // stream_id=0
-    // increment 32768 = 0x00008000
+    // 增量 32768 = 0x00008000
     try std.testing.expectEqual(@as(u8, 0x00), conn.send_buf[9]);
     try std.testing.expectEqual(@as(u8, 0x80), conn.send_buf[11]);
     try std.testing.expectEqual(@as(u8, 0x00), conn.send_buf[12]);

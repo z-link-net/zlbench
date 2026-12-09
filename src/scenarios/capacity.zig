@@ -1,3 +1,4 @@
+//! 容量场景：逐步加压寻找吞吐拐点。
 const std = @import("std");
 pub const cli = @import("../cli.zig");
 pub const config_mod = @import("../config/config.zig");
@@ -233,7 +234,7 @@ fn startReconnect(
 }
 
 /// 执行单机连接容量评测
-/// P2-7: 新增 is_tls 参数支持 TLS 连接容量测试
+/// 新增 is_tls 参数支持 TLS 连接容量测试（P2-7）
 pub fn runLocalCapacity(
     allocator: std.mem.Allocator,
     target_url: cli.ParsedUrl,

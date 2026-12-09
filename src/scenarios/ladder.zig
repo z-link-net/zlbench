@@ -1,3 +1,4 @@
+//! 阶梯场景：按梯度升压并做统计显著性判定。
 const std = @import("std");
 const signals = @import("../signals.zig");
 pub const cli = @import("../cli.zig");

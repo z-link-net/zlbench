@@ -1,3 +1,4 @@
+//! 基线场景：采集/校验结果与历史基线的 SLA 对比。
 const std = @import("std");
 pub const config_mod = @import("../config/config.zig");
 pub const ZlbenchConfig = config_mod.ZlbenchConfig;
@@ -159,8 +160,8 @@ fn checkBaseline(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, args: []co
         }
     }
 
-    // Single-run baselines store latency as { "latency_ms": { "p99": N } };
-    // read the same shape used for the current result so P99 regressions gate.
+    // 单轮基线把延迟存为 { "latency_ms": { "p99": N } }；
+    // 读取与当前结果相同的结构，以便 P99 回归能够门禁。
     if (base_p99 == 0.0) {
         if (base_root.object.get("latency_ms")) |lat| {
             if (lat.object.get("p99")) |p| {

@@ -1,3 +1,4 @@
+//! zlbench 可执行入口：子命令分派与模块装配。
 const std = @import("std");
 pub const cli = @import("cli.zig");
 pub const metrics = @import("stats/metrics.zig");

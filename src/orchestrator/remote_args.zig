@@ -1,4 +1,4 @@
-//! Distributed task parameter snapshot and serialization for both SSH argv and Agent JSON RPC.
+//! 分布式任务参数快照及其在 SSH argv 与 Agent JSON RPC 间的序列化。
 const std = @import("std");
 const cli = @import("../cli.zig");
 const remote_exec = @import("remote_exec.zig");
@@ -7,10 +7,10 @@ const Argv = remote_exec.Argv;
 const renderCommand = remote_exec.renderCommand;
 pub const appendNum = remote_exec.appendNum;
 
-/// Node-level timeout grace period (seconds) on top of test duration + warmup.
+/// 在测试时长 + warmup 之上追加的节点级超时宽限（秒）。
 pub const NODE_TIMEOUT_GRACE_S: f64 = 60.0;
 
-/// Single source of truth for distributed task parameters across SSH argv and Agent JSON.
+/// SSH argv 与 Agent JSON 两路分布式任务参数的单一真源。
 pub const RemoteParams = struct {
     url: []const u8,
     conns: usize,

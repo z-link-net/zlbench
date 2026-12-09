@@ -1,3 +1,4 @@
+//! 分布式压测编排：节点部署、远端执行与结果聚合。
 const std = @import("std");
 pub const cli = @import("../cli.zig");
 pub const metrics = @import("../stats/metrics.zig");
@@ -90,8 +91,8 @@ const RemoteProbe = struct {
 fn verifyRemoteBuilds(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, endpoints: []const Endpoint, config: cli.Config, probes: ?[]RemoteProbe) !void {
     if (zl_cfg.cluster.use_agent_mode) return;
     const local_sha = build_options.git_sha;
-    // In long-running WebUI mode (probes != null), always re-verify SHA since we
-    // already SSH to collect clock/telemetry probes; only cache across CLI steps.
+    // 在长时间运行的 WebUI 模式（probes != null）下，始终重新校验 SHA，因为
+    // 我们本就要 SSH 采集时钟/遥测探针；仅在 CLI 步骤间缓存。
     const check_sha = zl_cfg.cluster.sha_check and !std.mem.eql(u8, local_sha, "unknown") and
         !(probes == null and config.selected_nodes == null and sha_gate_passed.load(.acquire));
     if (!check_sha and probes == null) return;

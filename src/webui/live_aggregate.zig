@@ -1,3 +1,4 @@
+//! WebUI 实时聚合：跨 endpoint 窗口合并与时钟偏差过滤。
 const std = @import("std");
 const cluster = @import("../orchestrator/cluster.zig");
 const metrics = @import("../stats/metrics.zig");
@@ -86,7 +87,7 @@ pub fn summarize(endpoints: []const cluster.LiveEndpoint, now_ns: u64) ?Aggregat
 }
 
 pub fn clockOutOfBudget(endpoints: []const cluster.LiveEndpoint) bool {
-    // Include the controller's reference offset and compare only proven separation.
+    // 计入控制器的参考偏移，只比较已被证明的间隔。
     var latest_lower: i64 = 0;
     var earliest_upper: i64 = 0;
     for (endpoints) |node| {

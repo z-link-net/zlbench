@@ -25,7 +25,7 @@ pub fn parseSampleCursor(path: []const u8) !?u64 {
     return result;
 }
 
-/// An absent ID preserves the legacy default. A malformed ID must never select it.
+/// 缺失的 ID 沿用旧默认值；非法 ID 绝不能选中该槽位。
 pub fn parseTaskIdParam(path: []const u8) error{InvalidTaskId}!?u64 {
     const q = std.mem.indexOfScalar(u8, path, '?') orelse return null;
     var it = std.mem.splitScalar(u8, path[q + 1 ..], '&');

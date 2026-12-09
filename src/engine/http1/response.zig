@@ -559,7 +559,9 @@ test "response: H1 chunked trailer line split across reads" {
     try std.testing.expectEqual(@as(usize, 0), conn.recv_len);
 }
 
-// ---- 评审 P3-15：解析边界样本（chunk-extension / obs-fold / TE 混淆）----
+// ============================================================================
+// 评审 P3-15：解析边界样本（chunk-extension / obs-fold / TE 混淆）
+// ============================================================================
 
 test "response: chunkSizeFromLine accepts extensions/case/OWS and rejects garbage" {
     try std.testing.expectEqual(@as(?usize, 5), chunkSizeFromLine("5"));

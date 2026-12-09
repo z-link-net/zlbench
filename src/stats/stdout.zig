@@ -1,3 +1,4 @@
+//! stdout 机器可读输出入口：保证 JSON 完整写出。
 const std = @import("std");
 
 /// 向 stdout (fd=1) 写入完整字节串。

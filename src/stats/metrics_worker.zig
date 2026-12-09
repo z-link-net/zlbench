@@ -1,3 +1,4 @@
+//! 单 worker 线程私有指标与 H3 待发计数。
 const std = @import("std");
 const time = @import("time.zig");
 const metrics_types = @import("metrics_types.zig");

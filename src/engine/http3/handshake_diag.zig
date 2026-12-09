@@ -1,4 +1,4 @@
-//! Opt-in diagnostics for the HTTP/3 QUIC/TLS handshake.
+//! HTTP/3 QUIC/TLS 握手的可选诊断。
 const std = @import("std");
 const c = @cImport({
     @cInclude("stdlib.h");
@@ -9,7 +9,7 @@ pub fn enabled() bool {
     return value[0] != 0 and value[0] != '0';
 }
 
-/// `a` and `b` are event-specific counters only; never pass TLS or key material.
+/// `a` 与 `b` 仅用于事件相关计数；绝不能传入 TLS 或密钥材料。
 pub fn log(conn_id: usize, event: []const u8, a: u64, b: u64) void {
     if (!enabled()) return;
     std.debug.print("[H3_HANDSHAKE_DIAG] conn={d} event={s} a={d} b={d}\n", .{ conn_id, event, a, b });

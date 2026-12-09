@@ -1,3 +1,4 @@
+//! gRPC over HTTP/2 压测引擎：一元与流式 RPC 编解码及传输。
 const std = @import("std");
 const proto_buf = @import("../proto/protobuf.zig");
 const hpack = @import("../proto/hpack.zig");
@@ -131,8 +132,8 @@ const RequestFrames = struct {
 };
 
 /// 组装并排队一条 RPC 的 HEADERS + DATA 帧
-/// P2-10: 多流并发——分配一个新流槽位
-/// P2-9: 支持 server-streaming 和 client-streaming
+/// 多流并发——分配一个新流槽位（P2-10）
+/// 支持 server-streaming 和 client-streaming（P2-9）
 fn queueRpc(conn: *GrpcConn, rf: *const RequestFrames) bool {
     if (conn.next_stream_id > 0x7FFFFFF0) {
         conn.phase = .dead; // 流号耗尽：交给重连逻辑
@@ -316,7 +317,9 @@ pub fn runGrpcEngine(
     const epoll_fd = try csys.createEpoll();
     defer _ = c.close(epoll_fd);
 
-    // ===== 预生成 gRPC 请求内容 =====
+    // ============================================================================
+    // 预生成 gRPC 请求内容
+    // ============================================================================
     var rf = RequestFrames{};
     const raw_body = if (cfg.data) |d| d else "\x08\x01"; // 默认 Protobuf: field 1 = 1
     rf.framed_len = proto_buf.encodeGrpcMessage(raw_body, &rf.framed_msg) catch return error.PayloadTooLarge;
@@ -339,7 +342,9 @@ pub fn runGrpcEngine(
         rf.framed_len,
     ) catch return error.HeadersTooLarge;
 
-    // ===== 建立连接 =====
+    // ============================================================================
+    // 建立连接
+    // ============================================================================
     const conns = try allocator.alloc(GrpcConn, conns_count);
     defer allocator.free(conns);
     // P2-10: 多流并发——从 cfg.streams 读取每连接最大并发流数（上限 8 个槽位）

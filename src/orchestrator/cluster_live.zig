@@ -65,7 +65,7 @@ pub fn runViaAgent(self: anytype) !void {
     );
     defer self.allocator.free(dispatch);
 
-    // Allocate all report space before admitting work on the agent.
+    // 在 agent 上放行工作之前先分配好全部报告空间。
     const backfill = if (self.observer) |watch| watch.backfill_agent_samples else false;
     const page_budget: usize = if (backfill) 5 * timeseries.max_histogram_row_bytes else 0;
     const response = try self.allocator.alloc(u8, 4 * 1024 * 1024 + 8192 + page_budget);

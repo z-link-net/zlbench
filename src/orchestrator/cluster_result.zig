@@ -32,8 +32,8 @@ pub const ClockReading = struct {
             start.monotonic_before_ns == 0 or start.monotonic_after_ns < start.monotonic_before_ns or
             end.monotonic_before_ns < start.monotonic_after_ns or end.monotonic_after_ns < end.monotonic_before_ns)
             return false;
-        // Each wall read falls between two monotonic reads. The elapsed wall
-        // time must fit the range of possible monotonic durations.
+        // 每次墙钟读取都落在两次单调时钟读取之间。经过的墙钟
+        // 时间必须落在可能的单调时长范围内。
         const elapsed = end.wall_ns - start.wall_ns;
         return elapsed >= end.monotonic_before_ns - start.monotonic_after_ns and
             elapsed <= end.monotonic_after_ns - start.monotonic_before_ns;
@@ -50,7 +50,7 @@ pub fn clockCheck(remote_wall_ns: u64, started: ?ClockReading, ended: ?ClockRead
     const start = started orelse return null;
     const end = ended orelse return null;
     if (remote_wall_ns == 0 or !end.followsWithoutStep(start)) return null;
-    // The peer sampled between the controller's sending and receiving timestamps.
+    // 对端在控制器发送与接收时间戳之间完成采样。
     const min = std.math.cast(i64, @as(i128, remote_wall_ns) - @as(i128, end.wall_ns)) orelse return null;
     const max = std.math.cast(i64, @as(i128, remote_wall_ns) - @as(i128, start.wall_ns)) orelse return null;
     return .{ .min_offset_ns = min, .max_offset_ns = max, .out_of_budget = min > live_clock_budget_ns or max < -live_clock_budget_ns };

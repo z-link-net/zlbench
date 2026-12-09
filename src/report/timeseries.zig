@@ -1,3 +1,4 @@
+//! 时序采样落盘与回读，用于曲线与拐点定位。
 const std = @import("std");
 const time = @import("../stats/time.zig");
 const swallowed = @import("../swallowed.zig");
@@ -123,7 +124,7 @@ pub const Sink = struct {
                 self.write_errors += 1;
                 return false;
             }
-            // Reserve the full write before attempting it, including on I/O errors.
+            // 在尝试写入前预留完整空间，I/O 错误时亦然。
             self.remaining_bytes = remaining - bytes.len;
         }
         if (self.framed_stderr) {

@@ -1,3 +1,4 @@
+//! WebUI 路由：请求处理与各功能端点注册。
 const std = @import("std");
 pub const static = @import("static.zig");
 pub const runner = @import("../scenarios/runner.zig");
@@ -131,9 +132,9 @@ pub fn sendClusterNodesJson(allocator: std.mem.Allocator, fd: c_int) !void {
     try sendJsonResponse(fd, 200, list.items);
 }
 
-/// P2-12: WebSocket 实时推送——/ws/realtime 端点
+/// WebSocket 实时推送——/ws/realtime 端点（P2-12）
 /// 握手成功后每 1 秒推送一次状态 JSON 帧，直到客户端断开
-/// P2-12: WebSocket 实时推送——/ws/realtime 端点
+/// WebSocket 实时推送——/ws/realtime 端点（P2-12）
 /// 握手成功后每 1 秒推送一次状态 JSON 帧，直到客户端断开
 pub fn handleWsRealtime(allocator: std.mem.Allocator, fd: c_int, req: []const u8) !void {
     _ = allocator;

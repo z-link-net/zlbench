@@ -1,3 +1,4 @@
+//! 通用压测运行器：warmup/measure 阶段、worker 编排与采样。
 const std = @import("std");
 const signals = @import("../signals.zig");
 pub const cli = @import("../cli.zig");
@@ -52,7 +53,7 @@ pub const ProgressSample = struct {
     delta_requests: u64,
     delta_errors: u64,
     outcomes: metrics.RequestOutcomes = .{},
-    /// Valid only for the duration of on_sample.
+    /// 仅在 on_sample 执行期间有效。
     latency_histogram: ?*const metrics.LatencyHistogram = null,
     delta_bytes: u64,
     total_requests: u64,
@@ -442,7 +443,7 @@ pub fn runEngineWithHook(
         }
     }
 
-    // Warmup
+    // 预热
     if (config.warmup_s > 0.0) {
         reportPhase(hook, .warming_up);
         if (!quiet and !config.json_output) {
@@ -506,7 +507,7 @@ pub fn runEngineWithHook(
         if (stopRequested(config)) {
             aborted = true;
             measured_end = now;
-            // Workers stop dispatching at this cutoff and drain requests already in flight.
+            // worker 在此时刻停止派发，并排空已在途的请求。
             measurement_end_ns.store(measured_end, .release);
             break;
         }

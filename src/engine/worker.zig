@@ -1,3 +1,4 @@
+//! 压测 worker 事件循环：多协议定时派发、发送与回收。
 const std = @import("std");
 pub const metrics = @import("../stats/metrics.zig");
 pub const cli = @import("../cli.zig");
@@ -62,7 +63,7 @@ pub const Worker = struct {
     /// 进度原子量的最近发布时间：原实现每轮 epoll_wait 后都发一次（3 次 release 原子写），
     /// 空转与高 QPS 下都是纯开销；现在 ≥20ms 一次，收尾强制 flush。
     last_publish_ns: u64 = 0,
-    /// P3-2: 监控循环取区间分位用的直方图快照槽；null = 本次运行没开区间采样。
+    /// 监控循环取区间分位用的直方图快照槽；null = 本次运行没开区间采样（P3-2）。
     snapshot: ?*metrics.HistogramSnapshot = null,
     /// 快照发布间隔（纳秒）。0 表示沿用进度发布节流（20ms）。
     snapshot_interval_ns: u64 = 0,
@@ -117,12 +118,12 @@ pub const Worker = struct {
             const per_worker = @as(f64, @floatFromInt(config.rate_limit)) / @as(f64, @floatFromInt(config.threads));
             w.metrics.rate_limit_per_worker = per_worker;
             if (config.proto == .h3 and per_worker <= 100) {
-                // Carry two milliseconds of timer rounding and wakeup delay.
-                // The bucket still holds at most one whole request.
+                // 预留 2 毫秒的定时器取整与唤醒延迟。
+                // 令牌桶仍至多容纳一个完整请求。
                 w.metrics.rate_refill_slack = per_worker * 0.002;
             }
-            // Fractional phase credit staggers first dispatches across workers.
-            // It is always below one request, so it cannot send at time zero.
+            // 分数相位额度让各 worker 的首次派发错开。
+            // 它始终小于一个请求，因此不会在零时刻发送。
             w.metrics.rate_tokens = @as(f64, @floatFromInt(config.threads - worker_id - 1)) /
                 @as(f64, @floatFromInt(config.threads));
         }
@@ -409,8 +410,8 @@ pub const Worker = struct {
                         if (needs_fill) conn.fillStreams(&self.metrics);
                         drive = needs_fill or conn.pending_count > 0 or (is_draining and conn.active_stream_count > 0);
                     }
-                    // driveSend checks expiry itself. Read it here only for connections
-                    // that otherwise have no work, then again after any send.
+                    // driveSend 自身会检查到期；这里只为那些
+                    // 其他情况下无工作的连接读取一次，发送后再读一次。
                     var expiry = if (drive) null else conn.getExpiry();
                     if (conn.state == .active and !drive) {
                         if (expiry) |at| drive = at <= now_h3;

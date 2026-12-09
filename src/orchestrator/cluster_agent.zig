@@ -170,7 +170,7 @@ pub fn readRemoteNumber(object: std.json.ObjectMap, key: []const u8) ?f64 {
     return if (std.math.isFinite(number) and number >= 0) number else null;
 }
 
-/// Missing or malformed remote validity and telemetry cannot establish a valid sample.
+/// 远端有效期或遥测缺失/非法时，无法建立有效样本。
 pub fn applyRemoteClientMetrics(result: *NodeResult, root: std.json.Value) void {
     result.remote_valid = false;
     result.client_saturation = "unknown";

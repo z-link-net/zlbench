@@ -1,3 +1,4 @@
+//! 客户端饱和判定：CPU 阈值与严重程度分级。
 const std = @import("std");
 pub const procsample = @import("procsample.zig");
 
@@ -158,7 +159,7 @@ pub const Monitor = struct {
     }
 
     fn workerCpuCritical(self: *const Monitor) bool {
-        // A full-window reading must cover at least the usual consecutive one-second samples.
+        // 满窗口读数至少要覆盖通常的连续一秒采样。
         return self.worker_cpu_window_s >= @as(f64, @floatFromInt(self.limits.cpu_streak)) and
             self.worker_cpu_pct >= 100.0 * self.limits.cpu_ratio_crit;
     }

@@ -1,3 +1,4 @@
+//! Prometheus 文本格式指标导出与转义。
 const std = @import("std");
 const report_mod = @import("report.zig");
 const metrics_mod = @import("../stats/metrics.zig");
@@ -76,7 +77,7 @@ pub fn writeRunPrometheus(writer: anytype, meta: report_mod.ReportMetadata, agg:
     const t = try promEsc(&tbuf, meta.target_url);
     const p = try promEsc(&pbuf, meta.proto);
 
-    // 1. Throughput & Concurrency
+    // 1. 吞吐与并发
     try writer.print(
         \\# HELP zlbench_qps Achieved queries per second
         \\# TYPE zlbench_qps gauge
@@ -96,7 +97,7 @@ pub fn writeRunPrometheus(writer: anytype, meta: report_mod.ReportMetadata, agg:
         t, p, agg.concurrency,
     });
 
-    // 2. Request & Error Counters
+    // 2. 请求与错误计数
     try writer.print(
         \\# HELP zlbench_requests_total Total number of HTTP requests processed
         \\# TYPE zlbench_requests_total counter
@@ -123,7 +124,7 @@ pub fn writeRunPrometheus(writer: anytype, meta: report_mod.ReportMetadata, agg:
         t, p, agg.errors_read_write,
     });
 
-    // 3. Latency Distribution & SLA
+    // 3. 延迟分布与 SLA
     try writer.print(
         \\# HELP zlbench_latency_seconds Request latency distribution in seconds
         \\# TYPE zlbench_latency_seconds summary

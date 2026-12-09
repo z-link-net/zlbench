@@ -1,3 +1,4 @@
+//! 自适应场景：按反馈逐步调整负载并记录采样。
 const std = @import("std");
 pub const cli = @import("../cli.zig");
 pub const metrics = @import("../stats/metrics.zig");

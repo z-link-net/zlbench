@@ -1,3 +1,4 @@
+//! zlbench 配置模型：目标、集群、场景与 SLA 的结构定义。
 const std = @import("std");
 pub const toml = @import("toml.zig");
 
@@ -436,7 +437,7 @@ test "config: config parse from string" {
     try std.testing.expectEqual(@as(f64, 3600.0), cfg.soak.duration_s);
     try std.testing.expectEqual(@as(f64, 1000.0), cfg.sla.max_p99_ms);
 
-    // Verify cluster generators & endpoints
+    // 校验集群生成器与端点
     try std.testing.expectEqual(@as(usize, 2), cfg.cluster.generators.len);
     try std.testing.expectEqualStrings("192.0.2.31", cfg.cluster.generators[0].ip);
     try std.testing.expectEqualStrings("192.0.2.32", cfg.cluster.generators[1].ip);
