@@ -384,7 +384,10 @@ pub const Http3Conn = struct {
         }
         if (err != .SUCCESS) {
             self.pending_send_retry = true;
-            if (err != .AGAIN and err != .INTR) m.recordReadWriteErrorAt(now);
+            if (err != .AGAIN and err != .INTR) {
+                handshake_diag.logkv(self.id, "send_err", "errno={d}", .{@intFromEnum(err)});
+                m.recordReadWriteErrorAt(now);
+            }
             return;
         }
         const sent: usize = @min(result, self.pending_count);
@@ -473,8 +476,9 @@ pub const Http3Conn = struct {
 
             if (slot.offered < req_len) {
                 conn.sendStreamDataStatic(slot.stream_id, self.req_stream[slot.offered..req_len], true) catch |err| switch (err) {
-                    error.WouldBlock, error.StreamLimitReached => break :stream_loop,
+                    error.WouldBlock, error.StreamLimitReached, error.StreamStateCapacity => break :stream_loop,
                     else => {
+                        handshake_diag.logkv(self.id, "stream_send_err", "err={s}", .{@errorName(err)});
                         m.recordReadWriteErrorAt(time.nanoTimestamp());
                         break :stream_loop;
                     },
@@ -592,6 +596,7 @@ pub const Http3Conn = struct {
             }
             if (err != .SUCCESS) {
                 if (err == .AGAIN) break;
+                handshake_diag.logkv(self.id, "recv_err", "errno={d}", .{@intFromEnum(err)});
                 m.recordReadWriteErrorAt(time.nanoTimestamp());
                 break;
             } else if (nrecvd == 0) {
@@ -607,7 +612,7 @@ pub const Http3Conn = struct {
                 if (r > 0) {
                     if (counted) m.bytes_received += @intCast(r);
                     self.conn.?.ingestDatagram(recv_bufs[i][0..r], now) catch |ingest_err| {
-                        handshake_diag.log(self.id, "ingest_failed", @intFromError(ingest_err), r);
+                        handshake_diag.logkv(self.id, "ingest_failed", "err={s} code={d} len={d}", .{ @errorName(ingest_err), @intFromError(ingest_err), r });
                         if (self.state == .handshaking) {
                             m.recordConnectErrorAt(time.nanoTimestamp());
                         } else {
@@ -618,6 +623,7 @@ pub const Http3Conn = struct {
                         return;
                     };
                     if (self.peer_closed) {
+                        handshake_diag.log(self.id, "peer_closed", r, 0);
                         self.cleanup(epoll_fd);
                         return;
                     }
@@ -679,6 +685,7 @@ pub const Http3Conn = struct {
         self.last_activity_ns = time.nanoTimestamp();
         self.metrics = m;
         if ((events & (c.EPOLLERR | c.EPOLLHUP)) != 0) {
+            handshake_diag.logkv(self.id, "epoll_err_hup", "events={d} state={s}", .{ events, @tagName(self.state) });
             if (self.state == .handshaking) {
                 m.recordConnectErrorAt(time.nanoTimestamp());
             } else {

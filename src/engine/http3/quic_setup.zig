@@ -66,14 +66,23 @@ pub fn initNativeClient(self: *Http3Conn, m: *metrics.WorkerMetrics) !void {
 }
 
 const control_payload = [_]u8{ 0x00, 0x04, 0x0a, 0x01, 0x50, 0x00, 0x07, 0x00, 0x06, 0x80, 0x00, 0x40, 0x00 };
+/// QPACK_MAX_TABLE_CAPACITY=0：用于与严格服务端（nginx/quic-go）互操作排查。
+const control_payload_cap0 = [_]u8{ 0x00, 0x04, 0x09, 0x01, 0x00, 0x07, 0x00, 0x06, 0x80, 0x00, 0x40, 0x00 };
 const encoder_payload = [_]u8{0x02};
 const decoder_payload = [_]u8{0x03};
 const control_payloads = [_][]const u8{ &control_payload, &encoder_payload, &decoder_payload };
+const control_payloads_cap0 = [_][]const u8{ &control_payload_cap0, &encoder_payload, &decoder_payload };
+
+fn qpackCapZero() bool {
+    const v = std.c.getenv("ZLBENCH_H3_QPACK_CAP0") orelse return false;
+    return v[0] != 0 and v[0] != '0';
+}
 
 pub fn openControlStreams(self: *Http3Conn, _: *metrics.WorkerMetrics) void {
     const conn = self.conn orelse return;
     if (self.control_streams_opened) return;
-    for (control_payloads, 0..) |payload, i| {
+    const payloads = if (qpackCapZero()) control_payloads_cap0[0..] else control_payloads[0..];
+    for (payloads, 0..) |payload, i| {
         if (self.control_stream_ids[i] < 0) {
             const id = conn.openUniStream() catch |err| {
                 handshake_diag.log(self.id, "control_open_uni_failed", @intCast(i), @intFromError(err));

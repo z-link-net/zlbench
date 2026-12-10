@@ -16,6 +16,7 @@ pub fn onCryptoData(ctx: ?*anyopaque, conn: *NativeConnection, level: CryptoLeve
         .initial => {
             handshake_diag.log(self.id, "recv_server_hello", data.len, 0);
             try self.tls.processServerHello(data);
+            handshake_diag.log(self.id, "server_key_share_group", self.tls.last_server_group, 0);
             try conn.installHandshakeKeys(
                 self.tls.hs_rx.key,
                 self.tls.hs_rx.iv,
