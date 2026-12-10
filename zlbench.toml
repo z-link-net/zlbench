@@ -26,6 +26,12 @@ ports = [8080, 8081, 8082, 8083]
 bind_ip = "192.168.2.149"
 # 集群发压节点列表
 hosts = ["192.168.2.31", "192.168.2.32"]
+# SSH 分发用户与远端 zlbench 安装路径（Agent 模式下可不用）
+ssh_user = "root"
+remote_bin = "/usr/local/bin/zlbench"
+# Agent 常驻 RPC 模式与端口
+agent_mode = false
+agent_port = 9091
 
 [[cluster.generators]]
 ip = "192.168.2.31"
