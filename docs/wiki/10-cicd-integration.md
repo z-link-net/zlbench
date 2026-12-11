@@ -7,7 +7,7 @@
 
 ```bash
 ./zig-out/bin/zlbench ui --port 8091                                  # 默认只监听 127.0.0.1
-ZLBENCH_API_TOKEN=<token> ./zig-out/bin/zlbench ui --port 8091 --host 0.0.0.0   # 跨机（必须带令牌）
+ZLBENCH_API_TOKEN=<token> ./zig-out/bin/zlbench ui --port 8091 --host 0.0.0.0   # 跨机（建议带令牌）
 ```
 
 - 页面可在线下发与终止压测、查看实时指标和日志，波形用 Canvas 绘制。
@@ -24,6 +24,7 @@ ZLBENCH_API_TOKEN=<token> ./zig-out/bin/zlbench ui --port 8091 --host 0.0.0.0   
 | `/` `/index.html` | GET/HEAD | SPA 首页 |
 | `/assets/*` | GET | 静态资源（CSS/JS/图片，支持热更新） |
 | `/api/status` | GET | 当前状态 JSON |
+| `/api/scenarios` | GET | TOML 里的长稳与 SLA 预设 |
 | `/api/cluster` `/api/cluster/nodes` | GET | 集群节点列表（供前端渲染节点选择） |
 | `/api/v1/jobs` `/api/jobs` | GET | 作业列表（序列化失败显式 500，不静默回 0 字节） |
 | `/api/v1/jobs/{id}` | GET | 作业详情；含 `summary_md` / `report_html` / `metrics` 子路径 |
@@ -31,11 +32,14 @@ ZLBENCH_API_TOKEN=<token> ./zig-out/bin/zlbench ui --port 8091 --host 0.0.0.0   
 | `/ws/realtime` | WS | WebSocket 实时推送（P2-12） |
 | `/api/v1/benchmark` `/api/benchmark` | POST | 阻塞式同步门禁：SLA PASS=200 / FAIL=412 |
 | `/api/v1/jobs` `/api/jobs` `/api/start` | POST | 异步 Job 提交 |
+| `/api/v1/jobs/{id}/rerun` | POST | 用保存的配置重跑，分配新 job_id |
+| `/api/v1/jobs/import` | POST | 导入 CLI 文本日志生成历史记录 |
+| `/api/cluster/preflight` | POST | 分布式端点预检（失败返回 409 与逐端点原因） |
 | `/api/stop` | POST | 请求停止当前任务 |
 
 - 鉴权：所有 POST 写操作端点走 `authorized()` 校验（`ZLBENCH_API_TOKEN` +
-  `Bearer` / `X-API-Token`，常量时间比较），未通过返回 401；绑定非回环却无令牌时拒绝启动。
-  见 [安全姿态](09-security.md)。
+  `Bearer` / `X-API-Token`，常量时间比较），未通过返回 401。未设令牌时 `authorized()`
+  直接放行，非回环绑定只在启动时告警。见 [安全姿态](09-security.md)。
 - `/api/v1/benchmark` 在压测时长内保持连接，实现上用 `Thread.spawn` 放到工作线程，
   不占用 accept 线程，否则其余请求会被一起挂住。
 

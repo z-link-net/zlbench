@@ -9,7 +9,7 @@
 |:---|:---|:---|
 | `0` | 成功且门禁达标 | 正常 run/ladder PASS |
 | `1` | 一般错误 | 参数错误、IO、`RemoteBuildMismatch`、`ClusterDeployFailed` |
-| `2` | fail-closed 门禁/护栏 | SLA 违规、样本无效（饱和）、`MissingApiToken`、transaction 传 steps、配置非法 |
+| `2` | fail-closed 门禁/护栏 | SLA 违规、样本无效（饱和）、transaction 传 steps、配置非法 |
 
 CI 用退出码 2 阻断流水线；REST API 用 HTTP 412 表达同一语义。详见 [CLI 参考](03-cli-reference.md) §7。
 
@@ -102,11 +102,14 @@ CI 用退出码 2 阻断流水线；REST API 用 HTTP 412 表达同一语义。�
 
 | 症状 | 根因 | 修复 |
 |:---|:---|:---|
-| `ui`/`agent` 启动即 `error.MissingApiToken`（退出码 2） | 绑定非回环地址却未设令牌（fail-closed） | `export ZLBENCH_API_TOKEN=<token>` 后再 `--host` |
+| `ui`/`agent` 启动打印 `[WARN] ... ZLBENCH_API_TOKEN 未设置` | 绑定非回环却无令牌，写操作未鉴权 | `export ZLBENCH_API_TOKEN=<token>` 后重启，或改回 `127.0.0.1` |
 | POST `/api/*` 返回 401 | 未带令牌或令牌不符 | 加 `Authorization: Bearer <token>` 或 `X-API-Token` |
 | 派发返回 `target rejected: host not in ZLBENCH_TARGET_ALLOWLIST` | 白名单未含该目标 | 配 `ZLBENCH_TARGET_ALLOWLIST`（支持 `10.*`、`*` 等） |
 | `target rejected: cloud metadata / link-local endpoint blocked` | 目标是 `169.254.*`/`fe80::/10`/`metadata` | 始终拒绝，改目标 |
 | 提交大 body 的作业失败 / 413 | 请求体超上限（显式 413，非截断） | 缩减 body；见 [安全](09-security.md) §5 |
+| 提交返回 429 `Another benchmark is already running` | 同一 UI 同时只跑一个作业 | 等当前任务结束，或先 `POST /api/stop` |
+| 分布式提交返回 409 `Distributed preflight failed` | 预检有端点不可达或无容量 | 看响应 `endpoints` 里 `state=failed` 的项，修好再提交 |
+| 导入返回 400 `unrecognized CLI output` | 文本里缺 `Requests:` / `Throughput:` 摘要行 | 粘贴完整的 `zlbench run` 输出 |
 | Jenkins/GitLab/Prometheus 解析导出失败 | 自由文本未转义 | 已修；回归由 `scripts/test_exporters.sh` 拦 |
 | systemd 服务 `203/EXEC` | `ProtectHome=true` 跑指回 `/root` 的软链接 | 用实体 `/usr/local/bin/zlbench`（安装器优先复用） |
 | env 文件权限过宽导致安装失败 | 含 token 的 env 必须 0600 | `chmod 600 /etc/zlbench/zlbench-*.env`；见 [部署](11-deployment.md) §3 |

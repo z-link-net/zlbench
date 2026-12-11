@@ -12,31 +12,31 @@ fn writeStderr(bytes: []const u8) void {
 
 pub fn printHelp() void {
     writeStderr(
-        \\zlbench - Commercial-Grade Protocol Benchmarking & Gating Tool
+        \\zlbench - multi-protocol load generator and SLA gate
         \\
         \\Usage:
-        \\  zlbench [options] <url>                  Standard single-run benchmark
-        \\  zlbench run [options] [url]              Standard single-run benchmark
-        \\  zlbench ladder [options] [url]           Automated concurrency ladder benchmark
-        \\  zlbench soak [options] [url]             Long-running stability soak benchmark
-        \\  zlbench baseline <check|capture> ...     SLA baseline regression verification gate
+        \\  zlbench [options] <url>                  Single-run benchmark
+        \\  zlbench run [options] [url]              Single-run benchmark
+        \\  zlbench ladder [options] [url]           Stepped concurrency sweep with SLA gate
+        \\  zlbench soak [options] [url]             Steady-concurrency soak with periodic sampling
+        \\  zlbench baseline <check|capture> ...     Compare against a saved baseline, or capture one
         \\  zlbench init [-o zlbench.toml]           Generate configuration template
         \\  zlbench version                          Display version information
         \\  zlbench help [subcommand]                Display detailed help for subcommand
         \\
         \\Scenarios:
-        \\  run       Direct performance load test with real-time throughput metrics
-        \\  ladder    Stepped gradient test with per-step latency/QPS metrics and SLA gate
-        \\  soak      Long-running steady concurrency soak test with periodic sampling
-        \\  baseline  Compare test results against historical SLA baseline or capture new
-        \\  adaptive  Autonomous closed-loop load shaping & capacity knee-point discovery
-        \\  ui        Start embedded real-time web console dashboard (port 8091)
-        \\  agent     Start standalone lightweight daemon agent for 500+ node scale (port 9091)
+        \\  run       Single-run load test at fixed concurrency
+        \\  ladder    Stepped concurrency sweep with per-step metrics and SLA gate
+        \\  soak      Soak test at steady concurrency with periodic sampling
+        \\  baseline  Compare results against a saved baseline, or capture a new one
+        \\  adaptive  AIMD ramp to the knee point, stop on SLA cliff
+        \\  ui        Start embedded web console and REST API (port 8091)
+        \\  agent     Start resident agent for remote dispatch (port 9091)
         \\
-        \\  cluster   Multi-node cluster topology status, deployment & orchestration
-        \\  doctor    System environment & hardware performance health doctor
-        \\  capacity  C10k~C100k+ connection capacity and lifecycle scenarios
-        \\  chaos     Connection abrupt reset and idle-burst chaos injection
+        \\  cluster   Cluster status, deployment and orchestration
+        \\  doctor    Environment and hardware checks
+        \\  capacity  Connection-capacity tiers and lifecycle checks
+        \\  chaos     Abrupt reset and idle-burst injection
         \\  report    Generate HTML, Prometheus OpenMetrics, Markdown or Grafana JSON
         \\  transaction  [EXPERIMENTAL] Single-request run; multi-step chaining is NOT wired yet
         \\
@@ -52,7 +52,7 @@ pub fn printHelp() void {
         \\      --warmup <time>       Warmup duration before timed measurement (default: 0)
         \\      --timeout <time>      Per-connection inactivity timeout (default: 10s)
         \\  -b, --bind <ip>            Source IPv4 address to bind (for multi-IP routing)
-        \\      --host <ip>            Control-plane bind address for ui/agent (default: 127.0.0.1; external binds require ZLBENCH_API_TOKEN)
+        \\      --host <ip>            Control-plane bind address for ui/agent (default: 127.0.0.1; external binds warn without ZLBENCH_API_TOKEN)
         \\      --max-tasks <int>  [agent] concurrent benchmark tasks per agent process (default: 1, max: 16; env ZLBENCH_AGENT_MAX_TASKS)
         \\      --cpu-offset <int>     Starting CPU core ID for worker affinity (default: 0)
         \\  -H, --header <string>      Custom header (e.g. "Authorization: Bearer ...")
@@ -85,7 +85,7 @@ pub fn printHelp() void {
 
 pub fn printLadderHelp() void {
     writeStderr(
-        \\zlbench ladder - Automated Concurrency Ladder Benchmark
+        \\zlbench ladder - stepped concurrency sweep with SLA gate
         \\
         \\Usage:
         \\  zlbench ladder [options] [url]
@@ -113,7 +113,7 @@ pub fn printLadderHelp() void {
 
 pub fn printSoakHelp() void {
     writeStderr(
-        \\zlbench soak - Long-Running Stability Soak Benchmark
+        \\zlbench soak - steady-concurrency soak with periodic sampling
         \\
         \\Usage:
         \\  zlbench soak [options] [url]
@@ -138,7 +138,7 @@ pub fn printSoakHelp() void {
 
 pub fn printBaselineHelp() void {
     writeStderr(
-        \\zlbench baseline - SLA Baseline Regression Verification Gate
+        \\zlbench baseline - compare against a saved baseline
         \\
         \\Usage:
         \\  zlbench baseline check <result.json> [--baseline <baseline.json>] [-C zlbench.toml]
@@ -159,7 +159,7 @@ pub fn printBaselineHelp() void {
 
 pub fn printClusterHelp() void {
     writeStderr(
-        \\zlbench cluster - Multi-Node Distributed Cluster Orchestrator
+        \\zlbench cluster - cluster status, deploy and orchestration
         \\
         \\Usage:
         \\  zlbench cluster status                   Check cluster nodes health, SSH probe latency (not network RTT), version & VIPs
@@ -175,7 +175,7 @@ pub fn printClusterHelp() void {
 
 pub fn printCapacityHelp() void {
     writeStderr(
-        \\zlbench capacity - Connection Capacity Scalability Benchmark (C10K -> C100K+)
+        \\zlbench capacity - connection-capacity tiers and lifecycle checks
         \\
         \\Usage:
         \\  zlbench capacity [options] [url]
@@ -196,7 +196,7 @@ pub fn printCapacityHelp() void {
 
 pub fn printDoctorHelp() void {
     writeStderr(
-        \\zlbench doctor - System Environment & Hardware Health Doctor
+        \\zlbench doctor - environment and hardware checks
         \\
         \\Usage:
         \\  zlbench doctor [options]
@@ -213,7 +213,7 @@ pub fn printDoctorHelp() void {
 
 pub fn printChaosHelp() void {
     writeStderr(
-        \\zlbench chaos - Protocol Stack Fault Injection & Self-Healing Verification
+        \\zlbench chaos - fault injection: abrupt reset and idle burst
         \\
         \\Usage:
         \\  zlbench chaos [options] [url]
@@ -229,7 +229,7 @@ pub fn printChaosHelp() void {
 
 pub fn printReportHelp() void {
     writeStderr(
-        \\zlbench report - Reporting, Visualization & Metrics Exporter
+        \\zlbench report - report and metrics export
         \\
         \\Usage:
         \\  zlbench report [options] [input.json]
@@ -248,7 +248,7 @@ pub fn printReportHelp() void {
 
 pub fn printAdaptiveHelp() void {
     writeStderr(
-        \\zlbench adaptive - Autonomous Closed-Loop Load Shaping & Knee-Point Engine
+        \\zlbench adaptive - AIMD ramp to knee point with SLA cutoff
         \\
         \\Usage:
         \\  zlbench adaptive [options] [url]
@@ -273,7 +273,7 @@ pub fn printAdaptiveHelp() void {
 
 pub fn printUiHelp() void {
     writeStderr(
-        \\zlbench ui - Embedded Real-Time Interactive Web Console
+        \\zlbench ui - embedded web console and REST API
         \\
         \\Usage:
         \\  zlbench ui [options]
@@ -290,7 +290,7 @@ pub fn printUiHelp() void {
 
 pub fn printAgentHelp() void {
     writeStderr(
-        \\zlbench agent - Standalone Lightweight Daemon Agent for 500+ Node Cluster Scale
+        \\zlbench agent - resident agent for remote dispatch
         \\
         \\Usage:
         \\  zlbench agent [options]

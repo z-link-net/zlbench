@@ -102,7 +102,7 @@ pub fn runChaos(
     };
 
     std.debug.print("====================================================================================\n", .{});
-    std.debug.print("ZLBench Chaos Injection & Self-Healing Resilience Verification\n", .{});
+    std.debug.print("zlbench chaos - fault injection report\n", .{});
     std.debug.print("====================================================================================\n", .{});
     std.debug.print("Target:         http://{s}:{d}/\n", .{ target_url.host, target_url.port });
     std.debug.print("Chaos Pattern:  {s}\n", .{@tagName(chaos_type)});

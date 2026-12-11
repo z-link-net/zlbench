@@ -54,7 +54,7 @@ pub fn runAdaptive(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli
 
     if (!base_cli_cfg.json_output) {
         std.debug.print("===================================================================\n", .{});
-        std.debug.print("ZLBench Autonomous Closed-loop Load Shaping & Knee-Point Engine {s}\n", .{if (base_cli_cfg.distributed) "(Distributed)" else ""});
+        std.debug.print("zlbench adaptive - AIMD ramp to knee point {s}\n", .{if (base_cli_cfg.distributed) "(distributed)" else ""});
         std.debug.print("===================================================================\n", .{});
         std.debug.print("Target:            {s}://{s}:{d}{s}\n", .{
             base_cli_cfg.url.scheme,
@@ -140,10 +140,10 @@ pub fn runAdaptive(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli
             sample.circuit_broken = true;
             try samples_list.append(allocator, sample);
             if (!base_cli_cfg.json_output) {
-                std.debug.print("  ⚠️ [CIRCUIT BREAKER TRIGGERED] Error rate {d:.2}% or P99 {d:.2}ms crossed safety threshold!\n", .{
+                std.debug.print("  [CIRCUIT BREAKER] error rate {d:.2}% or P99 {d:.2}ms crossed threshold; stopping\n", .{
                     error_rate, p99_ms,
                 });
-                std.debug.print("     Terminating search to prevent cascading outage on target system.\n\n", .{});
+                std.debug.print("     search stops here to avoid overloading the target.\n\n", .{});
             }
             break;
         }
@@ -164,7 +164,7 @@ pub fn runAdaptive(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli
                     knee_idx = 0;
                 }
                 if (!base_cli_cfg.json_output) {
-                    std.debug.print("  🎯 [KNEE-POINT DETECTED] SLA boundary reached at {d} conns (P99={d:.2}ms).\n", .{ curr_conns, p99_ms });
+                    std.debug.print("  [KNEE-POINT] SLA boundary reached at {d} conns (P99={d:.2}ms).\n", .{ curr_conns, p99_ms });
                 }
             } else if (step_idx > 0 and prev_qps > 0.0) {
                 const qps_growth = (agg.qps - prev_qps) / prev_qps;
@@ -173,7 +173,7 @@ pub fn runAdaptive(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli
                     knee_idx = samples_list.items.len - 1;
                     samples_list.items[knee_idx.?].is_knee_point = true;
                     if (!base_cli_cfg.json_output) {
-                        std.debug.print("  🎯 [KNEE-POINT DETECTED] Throughput saturation detected (QPS growth={d:.1}%, Latency jump={d:.1}%).\n", .{
+                        std.debug.print("  [KNEE-POINT] throughput saturation (QPS growth={d:.1}%, latency jump={d:.1}%).\n", .{
                             qps_growth * 100.0, p99_growth * 100.0,
                         });
                     }
@@ -259,20 +259,20 @@ pub fn runAdaptive(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli
 
     if (!base_cli_cfg.json_output) {
         std.debug.print("===================================================================\n", .{});
-        std.debug.print("🏆 ZLBench Autonomous Load Shaping Analysis Report\n", .{});
+        std.debug.print("zlbench adaptive - AIMD knee-point analysis\n", .{});
         std.debug.print("===================================================================\n", .{});
-        std.debug.print("🌟 Optimal Knee-Point Capacity:  {d:.2} req/s @ {d} conns (P99: {d:.2}ms)\n", .{
+        std.debug.print("Knee-Point Capacity:             {d:.2} req/s @ {d} conns (P99: {d:.2}ms)\n", .{
             result.knee_point_qps, result.knee_point_concurrency, result.knee_point_p99_ms,
         });
-        std.debug.print("🛡️ Recommended Safe Capacity:    {d} conns (70%% production headroom)\n", .{result.recommended_safe_concurrency});
-        std.debug.print("🚀 Peak Measured Throughput:     {d:.2} req/s @ {d} conns\n", .{ result.peak_qps, result.peak_concurrency });
+        std.debug.print("Recommended Safe Capacity:       {d} conns (70%% of knee)\n", .{result.recommended_safe_concurrency});
+        std.debug.print("Peak Measured Throughput:        {d:.2} req/s @ {d} conns\n", .{ result.peak_qps, result.peak_concurrency });
         if (result.step_limit_hit) {
-            std.debug.print("⚠️ Search Budget Exhausted:      {d} steps (knee may lie beyond the probed range)\n", .{result.total_steps});
+            std.debug.print("Search Budget Exhausted:         {d} steps (knee may lie beyond the probed range)\n", .{result.total_steps});
         }
         if (result.circuit_broken) {
-            std.debug.print("💥 Circuit Breaker Cliff Edge:   Triggered at {d} conns\n", .{result.cliff_concurrency});
+            std.debug.print("Circuit Breaker:                 triggered at {d} conns\n", .{result.cliff_concurrency});
         } else {
-            std.debug.print("✅ Circuit Breaker Status:       Unbroken (System remained resilient)\n", .{});
+            std.debug.print("Circuit Breaker:                 not triggered\n", .{});
         }
         std.debug.print("===================================================================\n\n", .{});
     }

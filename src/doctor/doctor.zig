@@ -324,7 +324,7 @@ pub fn runLocalDoctor(allocator: std.mem.Allocator, target_iface: ?[]const u8) !
 /// 打印 ASCII 诊断体检报告与修复脚本建议
 pub fn printDoctorReport(host_name: []const u8, items: []const CheckItem) void {
     std.debug.print("====================================================================================\n", .{});
-    std.debug.print("ZLBench Environment & Hardware Doctor: [{s}]\n", .{host_name});
+    std.debug.print("zlbench doctor - environment and hardware checks: [{s}]\n", .{host_name});
     std.debug.print("====================================================================================\n", .{});
     std.debug.print("{s:<18} | {s:<28} | {s:<24} | {s:<6}\n", .{
         "Category",

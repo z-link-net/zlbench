@@ -269,7 +269,7 @@ pub fn exportAdaptiveReports(
         };
     }
     const meta = ReportMetadata{
-        .title = "ZLBench Autonomous Load Shaping & Knee-Point Report",
+        .title = "zlbench adaptive - knee-point report",
         .target_url = res.target_url,
         .proto = res.proto,
         .concurrency = res.knee_point_concurrency,
@@ -331,7 +331,7 @@ test "report: report formatting generators" {
         try markdown.writeRunMarkdown(&bw, meta, &agg);
         const out = bw.list.items;
         try std.testing.expect(out.len > 0);
-        try std.testing.expect(std.mem.indexOf(u8, out, "# 🚀 ZLBench Benchmark Report") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "# zlbench benchmark report") != null);
         try std.testing.expect(std.mem.indexOf(u8, out, "HTTP/1.1") != null);
     }
 
@@ -394,7 +394,7 @@ test "report: report formatting generators" {
         var bw_md = BufferWriter{ .allocator = allocator };
         defer bw_md.deinit();
         try markdown.writeLadderMarkdown(&bw_md, meta, &steps);
-        try std.testing.expect(std.mem.indexOf(u8, bw_md.list.items, "🪜 Concurrency Escalation Matrix") != null);
+        try std.testing.expect(std.mem.indexOf(u8, bw_md.list.items, "Concurrency Escalation Matrix") != null);
 
         var bw_prom = BufferWriter{ .allocator = allocator };
         defer bw_prom.deinit();

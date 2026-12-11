@@ -528,7 +528,7 @@ pub fn runLocalCapacity(
 /// 打印 ASCII 连接容量报告矩阵
 pub fn printCapacityReport(results: []const CapacityResult) void {
     std.debug.print("====================================================================================\n", .{});
-    std.debug.print("ZLBench Connection Capacity Scalability Report (C10K -> C100K+)\n", .{});
+    std.debug.print("zlbench capacity - connection capacity report\n", .{});
     std.debug.print("====================================================================================\n", .{});
     std.debug.print("{s:<30} | {s:<10} | {s:<10} | {s:<8} | {s:<10} | {s:<12} | {s:<6}\n", .{
         "Capacity Scenario",

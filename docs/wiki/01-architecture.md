@@ -1,43 +1,19 @@
 # 01 · 架构总览
 
-zlbench 是单二进制 Zig 程序，运行时不依赖外部脚本。代码全部在 `src/`，按职责分为 10 层，
+zlbench 是单二进制 Zig 程序，运行时不依赖外部脚本。代码全部在 `src/`，按下面几层组织，
 依赖方向自下而上，禁止反向依赖（WebUI 层最严格，见 §4）。
 
-## 1. 分层模型
-
-```
-                    ┌─────────────────────────────────────────┐
-   入口 & 控制面     │ main.zig  cli.zig  signals.zig          │
-                    ├─────────────────────────────────────────┤
-   场景编排         │ scenarios/  (run/ladder/soak/baseline/   │
-                    │  adaptive/capacity/chaos/transaction)    │
-                    ├─────────────────────────────────────────┤
-   执行抽象         │ scenarios/runner.zig（多协议路由 + Worker │
-                    │  线程管理 + 时序/采样/饱和 + WS/gRPC    │
-                    │  多线程池）                               │
-                    ├─────────────────────────────────────────┤
-   协议引擎         │ engine/ (http1/http2/http3/websocket/     │
-                    │  grpc + conn_fsm + worker)               │
-                    ├─────────────────────────────────────────┤
-   协议编解码       │ proto/ (address/hpack/qpack/qpack_dyn/    │
-                    │  protobuf/websocket_frame/quic_client_tls)│
-                    ├─────────────────────────────────────────┤
-   度量统计         │ stats/ (metrics·含LatencyHistogram/      │
-                    │  ddsketch/environ/procsample/saturation/  │
-                    │  time)                                    │
-                    ├─────────────────────────────────────────┤
-   分布式编排       │ orchestrator/ (cluster/remote_exec/        │
-                    │  agent_cluster)      agent/ (agent.zig)    │
-                    ├─────────────────────────────────────────┤
-   报表输出         │ report/ (html/markdown/prometheus/csv/     │
-                    │  timeseries/report)                        │
-                    ├─────────────────────────────────────────┤
-   配置 & 诊断      │ config/ (toml/config)   doctor/ (doctor)   │
-                    ├─────────────────────────────────────────┤
-   安全 & Web 控制台 │ security/ (guard)      webui/ (routes/jobs/│
-                    │  job_store/http_util/futex/static)        │
-                    └─────────────────────────────────────────┘
-```
+| 层 | 目录 / 文件 | 职责 |
+|:---|:---|:---|
+| 入口与控制面 | `main.zig`、`cli*.zig`、`signals.zig` | 子命令分发、参数与帮助、信号收尾 |
+| 场景编排 | `scenarios/` | run 走 `runner.zig`；ladder/soak/baseline/adaptive/capacity/chaos/transaction 各自成文件 |
+| 协议引擎 | `engine/` | http1/http2/http3 + websocket/grpc，共用 `conn_fsm.zig` 与 `worker.zig` |
+| 协议编解码 | `proto/` | `address`、`hpack`、`qpack`、`qpack_dyn`、`protobuf`、`websocket_frame`、`quic_client_tls`、`quic_peer_verify` |
+| 度量统计 | `stats/` | `metrics_types`（`LatencyHistogram`/`HistogramSnapshot`）、`metrics_worker`、`metrics_aggregate`、`stdout`、`environ`、`procsample`、`saturation`、`affinity`、`ddsketch`、`time` |
+| 分布式编排 | `orchestrator/`、`agent/` | `cluster` 与 `cluster_*`、`agent` 与 `agent_*` 按职责拆分 |
+| 报表输出 | `report/` | `report`（含 Grafana 模板）、`html`、`markdown`、`prometheus`、`csv`、`timeseries` |
+| 配置与诊断 | `config/`、`doctor/` | TOML 解析与校验、`init` 模板；`doctor` 体检 |
+| 安全与 Web 控制台 | `security/`、`webui/` | `guard`；webui 门面 + `routes_dispatch`/`routes`/`routes_jobs`、`jobs`/`job_store`/`preflight`/`live_aggregate`/`soak_report`/`cli_import` |
 
 ---
 
@@ -46,17 +22,18 @@ zlbench 是单二进制 Zig 程序，运行时不依赖外部脚本。代码全�
 | 目录 | 职责 | 关键文件 |
 |:---|:---|:---|
 | `src/main.zig` | 命令行主入口，子命令场景分发、报表落盘、退出码 | `main.zig` |
-| `src/cli.zig` | 参数解析、URL 解析、协议枚举、各场景 `--help` | `cli.zig::Config.parseArgs` |
+| `src/cli.zig` | 参数解析入口；`cli_args.zig` 消费选项，`cli_parse.zig` 解析 URL/协议/时长，`cli_help.zig` 出帮助文本 | `cli.zig::Config.parseArgs` |
 | `src/signals.zig` | SIGINT/SIGTERM 原子置位；场景在 tick 点收尾出部分报表 | `signals.zig` |
-| `src/config/` | 纯 Zig TOML 解析与配置校验（target/cluster/ladder/soak/sla/baseline） | `toml.zig`, `config.zig` |
+| `src/swallowed.zig` | 吞错计数点，避免静默异常污染结论 | `swallowed.zig` |
+| `src/config/` | TOML 解析、配置校验、endpoint 展开；`zlbench.toml.template` 是 `init` 的编译期模板 | `toml.zig`, `config.zig` |
 | `src/engine/` | 事件驱动多协议引擎 | 见 §3 |
-| `src/proto/` | 协议状态机与编解码 | `address.zig`, `hpack.zig`, `qpack*.zig`, `protobuf.zig`, `websocket_frame.zig`, `quic_client_tls.zig` |
-| `src/scenarios/` | 场景编排 + 统一执行抽象 | `runner.zig`, `ladder.zig`, `adaptive.zig`, `capacity.zig`, `chaos.zig`, `template.zig`, `transaction.zig` |
-| `src/agent/` | 常驻 Daemon Agent（默认监听 9091，RPC 控制面，多任务槽可配） | `agent.zig` |
-| `src/orchestrator/` | 跨节点集群协同：节点发现、SSH 部署、分布式发流、T0 屏障 | `cluster.zig`, `remote_exec.zig`, `agent_cluster.zig` |
+| `src/proto/` | 协议状态机与编解码 | `address.zig`, `hpack.zig`, `qpack*.zig`, `protobuf.zig`, `websocket_frame.zig`, `quic_client_tls.zig`, `quic_peer_verify.zig` |
+| `src/scenarios/` | 场景编排 + 统一执行抽象 | `runner.zig`, `ladder.zig`, `soak.zig`, `baseline.zig`, `adaptive.zig`, `capacity.zig`, `chaos.zig`, `template.zig`, `transaction.zig` |
+| `src/agent/` | 常驻 Daemon Agent（默认 9091，RPC 控制面，多任务槽可配） | `agent.zig`, `agent_rpc.zig`, `agent_http.zig`, `agent_task.zig`, `agent_task_spec.zig`, `agent_lifecycle.zig`, `agent_state.zig`, `sample_spool.zig` |
+| `src/orchestrator/` | 跨节点集群协同：节点发现、SSH 部署、分布式发流、T0 屏障 | `cluster.zig`, `cluster_*.zig`（agent/deploy/start/live/result/types/worker/worker_exec）, `agent_cluster.zig`, `remote_args.zig`, `remote_exec.zig` |
 | `src/doctor/` | 环境与硬件诊断（NUMA、大页、NIC 队列、系统调优） | `doctor.zig` |
-| `src/report/` | 报表输出 | `html.zig`, `markdown.zig`, `prometheus.zig`, `csv.zig`, `timeseries.zig`, `grafana`(经由 report.zig) |
-| `src/stats/` | 时延/吞吐度量、区间直方图、环境与进程采样 | `metrics.zig`(内含 `LatencyHistogram` 分段线性桶 + `HistogramSnapshot`), `ddsketch.zig`, `environ.zig`, `procsample.zig`, `saturation.zig`, `time.zig` |
+| `src/report/` | 报表输出；Grafana 模板在 `report.zig` | `report.zig`, `html.zig`, `markdown.zig`, `prometheus.zig`, `csv.zig`, `timeseries.zig` |
+| `src/stats/` | 时延/吞吐度量、区间直方图、环境与进程采样 | `metrics.zig`（再导出）、`metrics_types.zig`（`LatencyHistogram` + `HistogramSnapshot`）、`metrics_worker.zig`、`metrics_aggregate.zig`、`stdout.zig`、`ddsketch.zig`、`environ.zig`、`procsample.zig`、`saturation.zig`、`affinity.zig`, `time.zig` |
 | `src/security/` | 控制面访问控制 | `guard.zig` |
 | `src/webui/` | 嵌入式 Web 控制台与 CI/CD API（按层拆分） | 见 §4 |
 
@@ -117,6 +94,10 @@ webui.zig    façade：只持有 startServer（监听 / accept / 线程派发）
 - `webui.zig` 是对外唯一入口，只做 `startServer`：监听、accept、按连接派发线程；路由、任务、鉴权全部下沉。
 - `routes_dispatch.zig` 负责读取请求/鉴权/路径分发；`routes_jobs.zig` 承接 Job 列表、详情、证据与导出；
   `routes.zig` 保留集群/状态/WS/提交等端点。
+- 其余模块：`job_spec.zig` 把提交体解析成 `ParsedJobSpec`；`preflight.zig` 做分布式端点预检
+  （最多 8 个后台线程、5s 预算）；`live_aggregate.zig` 聚合实时指标供 WS 推送；
+  `soak_report.zig` 生成长稳区间报告与判定；`cli_import.zig` 解析 CLI 文本日志导入历史；
+  `static.zig` 编译期嵌入 `assets/`。
 - `job_store.zig` 让历史不只在内存里：ui 重启/崩溃自愈后，`/api/v1/jobs` 的历史从落盘 JSONL 回放恢复；非终态（QUEUED/RUNNING）在恢复时落成 FAILED
   （进程已不在，任务实际没跑完）。写失败只 WARN，不中断压测；落盘文件超过 1 MiB 触发压缩，只保留最近 512 行（`KEEP_LINES`）。
 - `futex.zig` 提供基于 Linux futex 的 `FutexMutex`（3 状态协议：0=unlocked / 1=locked fast / 2=contended），快速路径 `cmpxchg` 无争用直接拿锁，

@@ -175,7 +175,7 @@ pub fn runSoak(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli_cfg
 
     if (!base_cli_cfg.json_output) {
         std.debug.print("===================================================================\n", .{});
-        std.debug.print("ZLBench Long-Running Stability (Soak) Benchmark {s}\n", .{if (base_cli_cfg.distributed) "(Distributed Cluster Mode)" else ""});
+        std.debug.print("zlbench soak - steady-concurrency soak {s}\n", .{if (base_cli_cfg.distributed) "(distributed)" else ""});
         std.debug.print("===================================================================\n", .{});
         std.debug.print("Target:         {s}://{s}:{d}{s}\n", .{
             base_cli_cfg.url.scheme,
@@ -360,7 +360,7 @@ pub fn runSoak(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli_cfg
         metrics.printStdout("  ]\n}}\n", .{});
     } else {
         std.debug.print("\n====================================================================================\n", .{});
-        std.debug.print("ZLBench Soak Stability Summary\n", .{});
+        std.debug.print("soak summary\n", .{});
         std.debug.print("====================================================================================\n", .{});
         std.debug.print("Total Duration:        {d:.1}s (sampling: {s})\n", .{ duration_s, sampling_mode });
         std.debug.print("Total Requests:        {d}\n", .{run_total.requests});

@@ -10,7 +10,7 @@
 ZLBENCH_API_TOKEN=<token> ./zig-out/bin/zlbench ui --port 8091 --host 0.0.0.0  # 跨机（需令牌）
 ```
 
-- 默认只监听 `127.0.0.1`；非回环绑定且无令牌时拒绝启动，退出码 2。
+- 默认只监听 `127.0.0.1`；非回环绑定且无令牌时启动只打印 `[WARN]`，写操作不做鉴权。
 - 静态资源优先从文件系统读取，失败回退嵌入版本。
 
 ## 2. 鉴权
@@ -20,9 +20,9 @@ ZLBENCH_API_TOKEN=<token> ./zig-out/bin/zlbench ui --port 8091 --host 0.0.0.0  #
 | Bearer Token | `Authorization: Bearer <token>` |
 | API Token | `X-API-Token: <token>` |
 
-- 令牌由 `ZLBENCH_API_TOKEN` 配置；未配置时仅回环可达。比较为常量时间
-  （`security::tokenEquals`），长度不同也走完整比对。
-- 所有 POST 写操作端点走 `authorized()` 校验，未通过返回 401。
+- 令牌由 `ZLBENCH_API_TOKEN` 配置；未配置时 `authorized()` 直接放行，不作鉴权。
+- 所有 POST 写操作端点走 `authorized()` 校验，未通过返回 401。比较为常量时间
+  （`security/guard.zig::tokenEquals`），长度不同也走完整比对。
 
 ## 3. 端点一览
 
@@ -33,6 +33,7 @@ ZLBENCH_API_TOKEN=<token> ./zig-out/bin/zlbench ui --port 8091 --host 0.0.0.0  #
 | `/` `/index.html` | GET/HEAD | SPA 首页 |
 | `/assets/*` | GET | 静态资源（CSS/JS/图片，支持文件系统热更新） |
 | `/api/status` | GET | 当前服务状态 JSON |
+| `/api/scenarios` | GET | TOML 里的长稳预设：`soak.duration_s`/`concurrency` 与 `sla.min_qps`/`max_p99_ms`/`max_error_rate` |
 | `/api/cluster` | GET | 集群节点列表（前端渲染节点选择用） |
 | `/api/cluster/nodes` | GET | 集群节点列表（别名） |
 
@@ -46,6 +47,7 @@ ZLBENCH_API_TOKEN=<token> ./zig-out/bin/zlbench ui --port 8091 --host 0.0.0.0  #
 | `/api/v1/jobs/{id}/summary.md` | GET | 作业 Markdown 摘要 |
 | `/api/v1/jobs/{id}/report.html` | GET | 作业 HTML 报表 |
 | `/api/v1/jobs/{id}/metrics` | GET | 作业 Prometheus 指标 |
+| `/api/v1/jobs/{id}/soak` | GET | 已保存的长稳区间明细；没有则 404 |
 | `/api/v1/jobs/{id}/pin` | POST | 固定已完成、样本有效且包含已保存证据的任务 |
 | `/api/v1/jobs/{id}/unpin` | POST | 解除固定；已轮转出近期历史的任务随之从管理页移除 |
 
@@ -62,9 +64,19 @@ ZLBENCH_API_TOKEN=<token> ./zig-out/bin/zlbench ui --port 8091 --host 0.0.0.0  #
 | `/ws/realtime` | WS | WebSocket 实时推送（压测中的 QPS/P50/P99 等） |
 | `/api/v1/benchmark` `/api/benchmark` | POST | 阻塞式同步门禁：SLA PASS=200 / FAIL=412 |
 | `/api/v1/jobs` `/api/jobs` `/api/start` | POST | 异步 Job 提交，返回 job_id 与 poll_url |
+| `/api/v1/jobs/{id}/rerun` | POST | 用保存的运行配置重跑，分配新 job_id |
+| `/api/v1/jobs/import` `/api/jobs/import` | POST | 导入 `zlbench run` 的文本输出，生成一条历史记录 |
+| `/api/cluster/preflight` | POST | 分布式预检：逐端点检查连通性与容量 |
 | `/api/stop` | POST | 请求停止当前任务 |
 
 POST 端点（含上表的 `/pin`、`/unpin`）为写操作，需鉴权，见 §2。
+
+- 预检请求必须带 `nodes` 且 `distributed=true`，否则 400。预检只读、不建任务；
+  有端点 `failed` 时返回 409 与逐端点原因。整体等待预算 5s，最多 8 个后台线程并行。
+- 导入接口接受 `{"log": "..."}`，识别 `Requests:` / `Throughput:` 摘要行；成功返回 201
+  与 `job_id`/`qps`/`p99_ms`/`sample_valid`/`sla_pass`，空日志、非 JSON、无法识别均返回 400。
+- 重跑复用原任务的鉴权、目标检查与分布式预检。保存的配置缺失、版本不符、或集群传输与端点
+  顺序变化时返回 409。
 
 ## 4. 阻塞式同步门禁 API
 

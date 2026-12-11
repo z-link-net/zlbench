@@ -78,6 +78,7 @@
 | `concurrency` | int | `10000` | 并发数。`<=0` → **`error.InvalidConcurrency`** |
 | `cooldown_s` | float | `10.0` | 阶段冷却 |
 | `max_rss_growth_pct` | float | `0.0` | 相对首窗口的最大 RSS 漂移 %；0=只报告不门禁，`>0` 超限判 FAIL（用于发现长稳内存泄漏） |
+| `endpoint_min_qps` | float | `0.0` | 逐端点最低区间 QPS；`0` 表示只按集群 `min_qps` 判定 |
 
 ## 5. `[sla]`：服务质量门禁
 

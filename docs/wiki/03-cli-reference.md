@@ -18,7 +18,7 @@
 | `doctor` | | 系统与硬件环境健康诊断 |
 | `report` | | 从 result.json 生成 HTML/Prometheus/Markdown/Grafana |
 | `ui` | `web` | 启动内嵌 Web 控制台与 CI/CD API（默认 8091） |
-| `agent` | | 启动常驻 Daemon Agent（默认 9091，面向 500+ 节点） |
+| `agent` | | 启动常驻 Daemon Agent（默认 9091） |
 | `init` | | 生成 `zlbench.toml` 配置模板 |
 | `version` | `--version` `-v` | 显示版本（`version --json` 供构建一致性门远端探测） |
 | `help` | `--help` `-h` | 显示帮助；`help <子命令>` 显示子命令详细帮助 |
@@ -72,7 +72,8 @@ H3 报告保留 `client_retrans_segs` 作为宿主 TCP 诊断，H3 饱和判定�
 |:---|:---|
 | `-p, --proto <h1\|h2\|h3\|ws\|grpc>` | 显式协议（默认按 scheme/端口 auto） |
 | `--h1 / --h2 / --h3 / --ws / --grpc` | 协议快捷开关 |
-| `-6, --ipv6` / `-4, --ipv4` | 强制 IPv6 / IPv4 地址族偏好 |
+| `-6, --ipv6, --prefer-ipv6` / `-4, --ipv4` | 强制 IPv6 / IPv4 地址族偏好 |
+| `--zlstack-dns` / `--dns-resolver <posix\|zlstack>` | DNS 解析走 zlstack 用户态解析器或系统解析器（默认 `posix`） |
 | `-b, --bind <ip>` | 源 IPv4 地址绑定（多 IP 打流） |
 | `-i, --iface, --interface <name>` | 源网卡名 |
 | `--host <ip>` | ui/agent 控制面绑定地址（默认 127.0.0.1；外部绑定需令牌） |
@@ -88,7 +89,7 @@ H3 报告保留 `client_retrans_segs` 作为宿主 TCP 诊断，H3 饱和判定�
 | `-b`（注意与 bind 复用） | 见上；具体子命令语义以 `--help` 为准 |
 | `--payload-size <int>` | 负载大小 |
 | `--sock-buf <KB>` | socket 缓冲区 KB（0 = 内核自动；高 BDP 链路调大） |
-| `--tfo` | TCP Fast Open |
+| `--tfo` / `--tcp-fast-open` | TCP Fast Open |
 | `--verify-tls` | 对 https/wss/grpcs 启用证书链校验 + 系统根 + 主机名匹配（HTTP/3 同样生效） |
 | `--ca-file <pem>` | HTTP/3 自定义 CA；需与 `--verify-tls` 同用 |
 | `--allow-mldsa` | HTTP/3 实验性 ML-DSA-65 证书校验（自签、叶+CA 或中间 CA 链；若服务端下发 OCSP staple 会一并校验）；需同时提供 `--verify-tls` 与 `--ca-file` |
@@ -111,6 +112,9 @@ H3 报告保留 `client_retrans_segs` 作为宿主 TCP 诊断，H3 饱和判定�
 | `--json` | 机器可读 JSON 指标报告 |
 | `--latency` | 打印详细分位延迟表 |
 | `--timeseries <path>` | 区间时序导出（`.csv` / `.jsonl`：qps,p50,p99,rss,fds,cpu） |
+| `--timeseries-spool <path> <bytes>` | 时序边写边落盘的上限字节数，同时打开直方图列 |
+| `--timeseries-histogram` | 时序里额外输出区间直方图列 |
+| `--live-stderr` | 压测中把实时进度打到 stderr |
 | `--html <file>` | 独立交互式 HTML 报表 |
 | `--prom / --export-prometheus <file>` | Prometheus OpenMetrics |
 | `--md / --markdown <file>` | CI/CD PR 摘要 Markdown |
@@ -126,6 +130,7 @@ H3 报告保留 `client_retrans_segs` 作为宿主 TCP 诊断，H3 饱和判定�
 |:---|:---|
 | `--sla-p99 <ms>` | P99 延迟上限（默认 50ms） |
 | `--tolerate-errors` | 继续计数但放宽 fail-closed 门禁 |
+| `--keep-going` | ladder 某档 SLA 失败后继续跑更高档（覆盖 `[ladder] stop_on_fail`） |
 | `--seed <int>` | 随机种子（混沌/模板变量可复现） |
 | `-f, --force` | 强制（如 cluster deploy 覆盖） |
 
@@ -157,7 +162,7 @@ https://192.168.2.148:8443/api/test
 | `[target]` | `url`、`ip`、`port`、`protocol`（h1/h2/h3/auto）、`iface`、`ports[]`（多端口分流） |
 | `[cluster]` | `bind_ip`、`hosts[]`、`[[cluster.generators]]`（每节点 `ip` + `vips[]`，用于 6-IP 打流） |
 | `[ladder]` | `gradients[]`、`duration_s`、`cooldown_s`、`threads`、`streams`、`repeat`、`stop_on_fail` |
-| `[soak]` | `duration_s`、`interval_s`、`concurrency`、`cooldown_s`、`max_rss_growth_pct` |
+| `[soak]` | `duration_s`、`interval_s`、`concurrency`、`cooldown_s`、`max_rss_growth_pct`、`endpoint_min_qps` |
 | `[sla]` | `min_qps`、`max_p99_ms`、`max_error_rate` |
 | `[baseline]` | `file`、`qps_regression_pct`、`p99_regression_pct`、`max_error_rate_pct` |
 | `[adaptive]` | `init_concurrency`、`max_concurrency`、`step_duration_s`、`cooldown_s`、`backoff_ratio`、`max_p99_ms`、`circuit_breaker_error_rate`、`max_steps`（模板未列但解析器支持，见 [配置参考](13-config-reference.md) §7） |
@@ -170,7 +175,7 @@ https://192.168.2.148:8443/api/test
 
 | 变量 | 用途 |
 |:---|:---|
-| `ZLBENCH_API_TOKEN` | ui/agent 控制面鉴权令牌；绑定非回环地址时必须设置，否则拒绝启动 |
+| `ZLBENCH_API_TOKEN` | ui/agent 控制面鉴权令牌；不设置则写操作不鉴权，非回环绑定只告警 |
 | `ZLBENCH_TARGET_ALLOWLIST` | 派发目标白名单（逗号分隔，支持 `host`、`host:port`、`10.*`、`*`） |
 | `ZLBENCH_AGENT_MAX_TASKS` | agent 并发任务数（等价 `--max-tasks`） |
 | `ZLBENCH_AGENT_HOST` | agent 绑定地址（systemd env 场景） |
@@ -185,7 +190,7 @@ https://192.168.2.148:8443/api/test
 |:---|:---|
 | `0` | 成功且 SLA/基线达标 |
 | `1` | 一般错误（参数、IO、远端构建不一致 `RemoteBuildMismatch` 等） |
-| `2` | **门禁失败 / fail-closed**：SLA 违规、样本无效（`agg.valid=false`，如客户端饱和）、控制面缺令牌（`MissingApiToken`）、transaction 传入 `steps` 被拒等 |
+| `2` | **门禁失败 / fail-closed**：SLA 违规、样本无效（`agg.valid=false`，如客户端饱和）、transaction 传入 `steps` 被拒等 |
 
 > CI 集成利用退出码 2 阻断流水线；REST API 用 HTTP 412 表达同一语义。
 

@@ -177,7 +177,7 @@ pub fn runLadder(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli_c
 
     if (!base_cli_cfg.json_output) {
         std.debug.print("===================================================================\n", .{});
-        std.debug.print("ZLBench Automated Ladder Stepped Benchmark {s}\n", .{if (base_cli_cfg.distributed) "(Distributed Cluster Mode)" else ""});
+        std.debug.print("zlbench ladder - stepped concurrency sweep {s}\n", .{if (base_cli_cfg.distributed) "(distributed)" else ""});
         std.debug.print("===================================================================\n", .{});
         std.debug.print("Target:         {s}://{s}:{d}{s}\n", .{
             base_cli_cfg.url.scheme,
@@ -390,7 +390,7 @@ pub fn runLadder(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli_c
         metrics.printStdout("  ],\n  \"capacity_knee\": {s}\n}}\n", .{knee_json});
     } else {
         std.debug.print("====================================================================================\n", .{});
-        std.debug.print("ZLBench Full Ladder Stepped Report\n", .{});
+        std.debug.print("ladder report\n", .{});
         std.debug.print("====================================================================================\n", .{});
         std.debug.print("{s:<12} | {s:<14} | {s:<34} | {s:<11} | {s:<11} | {s:<9} | {s:<6}\n", .{
             "Concurrency",

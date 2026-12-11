@@ -190,7 +190,7 @@ fn checkBaseline(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, args: []co
     const all_pass = qps_pass and p99_pass and err_pass;
 
     std.debug.print("====================================================================================\n", .{});
-    std.debug.print("ZLBench Baseline Regression SLA Report (Fail-Closed Gate)\n", .{});
+    std.debug.print("baseline regression gate\n", .{});
     std.debug.print("====================================================================================\n", .{});
     std.debug.print("Result File:   {s}\n", .{result_path});
     std.debug.print("Baseline File: {s}\n", .{baseline_path});

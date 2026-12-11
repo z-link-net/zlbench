@@ -3,7 +3,7 @@
 压测结论依赖三个前提：环境可复现、噪声可量化、饱和可识别。三者都写进产物
 （JSON/HTML/Prometheus），不只写在文档里。实现集中在 `src/stats/`。
 
-## 1. 延迟直方图 `LatencyHistogram`（`stats/metrics.zig`）
+## 1. 延迟直方图 `LatencyHistogram`（`stats/metrics_types.zig`，经 `metrics.zig` 再导出）
 
 分段线性桶，`BUCKET_COUNT = 1536`：低延迟段桶窄，高延迟段桶宽。
 

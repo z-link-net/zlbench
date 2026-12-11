@@ -94,7 +94,7 @@ pub fn startServer(allocator: std.mem.Allocator, host: []const u8, port: u16, zl
     }
 
     std.debug.print("===================================================================\n", .{});
-    std.debug.print("🌐 ZLBench Enterprise WebUI & CI/CD Automation Gateway\n", .{});
+    std.debug.print("zlbench ui - web console and REST API\n", .{});
     std.debug.print("===================================================================\n", .{});
     // 横幅必须显示真实绑定地址：绑全部接口时打印 [::] 并显式告警，
     // 不得把 0.0.0.0 显示成 127.0.0.1（会掩盖控制面对网络的暴露面）。

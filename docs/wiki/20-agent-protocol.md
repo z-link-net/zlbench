@@ -255,7 +255,7 @@ M>0 表示子进程未在超时内退出，是真丢数据，不要当成正常�
 
 Agent 与 UI 共用同一套安全护栏（`src/security/guard.zig`）：
 
-- 默认只监听 `127.0.0.1`；非回环需令牌：`ZLBENCH_API_TOKEN` 未设 + `--host` 非回环 → 拒启（退出码 2）
+- 默认只监听 `127.0.0.1`；`--host` 绑非回环且未设 `ZLBENCH_API_TOKEN` 时只打印 WARN，RPC 不鉴权
 - 目标白名单：`ZLBENCH_TARGET_ALLOWLIST` 收敛可派发目标
 - 元数据地址拦截：`169.254.*` / `fe80::/10` / `metadata*` 一律拒绝
 - 命令注入防护：目标 URL 经 `isSafeUrlForShell` 白名单校验

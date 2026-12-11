@@ -8,9 +8,9 @@
 `zlbench ui` 与 `zlbench agent` 默认只监听 `127.0.0.1`（由 `isLoopbackBind(host)` 判定）；
 `--host` 同时作用于 ui 与 agent，systemd 单元默认也是 `127.0.0.1`。
 
-绑定非回环地址且未设置 `ZLBENCH_API_TOKEN` 时启动失败：返回 `error.MissingApiToken`，
-退出码 2，并打印需要补的配置。控制面能派发发压任务、读作业历史与运行配置，
-对外可达等于把发压能力交给网络内的其他人。
+绑定非回环地址且未设置 `ZLBENCH_API_TOKEN` 时打印一条 `[WARN]`，进程继续启动：
+此时 REST 写操作不做鉴权，能连上该端口的人都能派发压测、读作业历史与运行配置。
+对外绑定前先设令牌。
 
 ## 2. REST 鉴权：常量时间令牌比较
 
@@ -23,8 +23,7 @@ X-API-Token: <token>
 
 比较由 `security/guard.zig::tokenEquals` 完成：按 `max(len)` 全量异或，长度差异折叠进结果，
 不在首个不同字节处提前返回。不用 `std.mem.eql`，因为它遇到首个不同字节就返回，
-逐字节爆破可借时序差完成。未配置令牌时 `expected.len == 0` 直接返回 false，
-控制面此时仅回环可达（见 §1）。
+逐字节爆破可借时序差完成。未配置令牌时 `authorized()` 直接放行（见 §1）。
 
 ## 3. 压测目标白名单
 
@@ -97,7 +96,7 @@ ssh/scp 下发前，`remote_exec.zig::isSafeUrlForShell` 校验目标 URL：含 
 
 | 项 | 默认 | 收紧方式 |
 |:---|:---|:---|
-| 控制面绑定 | 127.0.0.1 | 非回环需 `ZLBENCH_API_TOKEN`，否则退出码 2 |
+| 控制面绑定 | 127.0.0.1 | 非回环绑定时只告警；未设令牌则写操作不鉴权 |
 | API 鉴权 | 回环免令牌 | 设令牌后写操作需 Bearer / X-API-Token（常量时间） |
 | 目标白名单 | 空：不限主机，仍拦元数据 | `ZLBENCH_TARGET_ALLOWLIST` |
 | TLS 校验 | 关，运行前告警 | `--verify-tls`；ML-DSA 自签加 `--ca-file` + `--allow-mldsa` |

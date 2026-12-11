@@ -218,7 +218,7 @@ pub const Config = struct {
     /// b5f: 默认只听回环。对外暴露必须显式 --host，且强制要求 ZLBENCH_API_TOKEN。
     ui_bind_ip: []const u8 = "127.0.0.1", // allow-hardcoded: secure default bind, overridable by CLI/env
 
-    // Enterprise Agent Daemon 参数 (v1.0.0)
+    // agent 参数
     agent_port: u16 = 9091,
     /// b5f: 同 ui —— 默认回环，跨机调度需显式 --host 0.0.0.0 + 令牌。
     agent_bind_ip: []const u8 = "127.0.0.1", // allow-hardcoded: secure default bind, overridable by CLI/env

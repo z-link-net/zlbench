@@ -87,17 +87,18 @@ summary（`All N tests passed` 或失败计数）与退出码为准，不看单�
 
 | 目录 | 文件（职责） |
 |:---|:---|
-| `src/` | `main.zig`（入口/模块聚合/分发）、`cli.zig`（参数解析）、`signals.zig` |
-| `src/engine/` | `conn_fsm.zig`（共用连接原语）、`worker.zig`、`http1/2/3.zig`、`websocket.zig`、`grpc.zig`、`csys.zig` |
-| `src/proto/` | `address.zig`、`http_request.zig`、`hpack.zig`、`qpack.zig`、`qpack_dyn.zig`、`protobuf.zig`、`quic_client_tls.zig`、`websocket_frame.zig` |
+| `src/` | `main.zig`（入口/分发）、`lib.zig`（聚合导出）、`cli.zig`/`cli_args.zig`/`cli_parse.zig`/`cli_help.zig`（参数与帮助）、`signals.zig`、`os_paths.zig`、`swallowed.zig` |
+| `src/engine/` | `conn_fsm.zig`（共用连接原语）、`worker.zig`、`http1.zig` + `http1/`、`http2.zig` + `http2/`、`http3.zig` + `http3/`、`websocket.zig`、`grpc.zig`、`csys.zig` |
+| `src/proto/` | `address.zig`、`http_request.zig`、`hpack.zig`、`qpack.zig`、`qpack_dyn.zig`、`protobuf.zig`、`quic_client_tls.zig`、`quic_peer_verify.zig`、`websocket_frame.zig` |
 | `src/scenarios/` | `runner.zig`（`runEngine` 统一执行抽象，`run` 入口）、`ladder/soak/baseline/adaptive/capacity/chaos/transaction`、`template.zig` |
-| `src/stats/` | `metrics.zig`（LatencyHistogram/Snapshot）、`ddsketch.zig`、`saturation.zig`、`environ.zig`、`procsample.zig`、`time.zig` |
-| `src/report/` | `report.zig`、`html.zig`、`markdown.zig`、`prometheus.zig`、`csv.zig`、`timeseries.zig` |
-| `src/orchestrator/` | `cluster.zig`、`agent_cluster.zig`、`remote_exec.zig` |
-| `src/config/` | `config.zig`（结构/校验/endpoint 展开）、`toml.zig`（解析器） |
-| `src/webui/` | `webui.zig`（门面）、`routes.zig`、`jobs.zig`、`job_store.zig`、`http_util.zig`、`static.zig`、`futex.zig` |
+| `src/stats/` | `metrics.zig`（再导出）、`metrics_types.zig`（`LatencyHistogram`/`HistogramSnapshot`）、`metrics_worker.zig`、`metrics_aggregate.zig`、`stdout.zig`、`ddsketch.zig`、`saturation.zig`、`environ.zig`、`procsample.zig`、`affinity.zig`、`time.zig` |
+| `src/report/` | `report.zig`（含 Grafana 模板）、`html.zig`、`markdown.zig`、`prometheus.zig`、`csv.zig`、`timeseries.zig` |
+| `src/orchestrator/` | `cluster.zig`、`cluster_agent/deploy/start/live/result/types/worker/worker_exec.zig`、`agent_cluster.zig`、`remote_args.zig`、`remote_exec.zig` |
+| `src/config/` | `config.zig`（结构/校验/endpoint 展开）、`toml.zig`（解析器）、`zlbench.toml.template`（init 模板） |
+| `src/webui/` | `webui.zig`（门面）、`routes_dispatch.zig`、`routes.zig`、`routes_jobs.zig`、`jobs.zig`、`job_spec.zig`、`job_store.zig`、`live_aggregate.zig`、`preflight.zig`、`soak_report.zig`、`cli_import.zig`、`http_util.zig`、`static.zig`、`futex.zig`、`assets/` |
 | `src/security/` | `guard.zig`（白名单/SSRF/注入防护） |
-| `src/agent/` `src/doctor/` | `agent.zig`（Agent RPC）、`doctor.zig`（环境诊断） |
+| `src/agent/` | `agent.zig`、`agent_rpc.zig`、`agent_http.zig`、`agent_task.zig`、`agent_task_spec.zig`、`agent_lifecycle.zig`、`agent_state.zig`、`sample_spool.zig` |
+| `src/doctor/` | `doctor.zig`（环境诊断） |
 | `src/tests/` | `integration_test.zig` |
 
 ## 5. 代码约定

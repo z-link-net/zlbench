@@ -134,7 +134,7 @@ zig build test --summary all
 # 默认只监听回环 127.0.0.1，不会把发压机暴露到网络
 ./zig-out/bin/zlbench ui --port 8091
 
-# 跨机/CI 访问：必须先设令牌，否则绑定非回环地址会直接拒绝启动（退出码 2）
+# 跨机/CI 访问：建议先设令牌；未设令牌只打印告警，写操作不做鉴权
 ZLBENCH_API_TOKEN=<token> ./zig-out/bin/zlbench ui --port 8091 --host 0.0.0.0
 ```
 

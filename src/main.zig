@@ -388,7 +388,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
             if (!config.json_output) {
                 std.debug.print("===================================================================\n", .{});
-                std.debug.print("zlbench v{s} - High-Performance Protocol Benchmark {s}\n", .{ ZLBENCH_VERSION, if (config.distributed) "[Distributed Mode]" else "" });
+                std.debug.print("zlbench v{s} - multi-protocol benchmark {s}\n", .{ ZLBENCH_VERSION, if (config.distributed) "[Distributed Mode]" else "" });
                 std.debug.print("===================================================================\n", .{});
                 std.debug.print("Target:         {s}://{s}:{d}{s}\n", .{
                     config.url.scheme,

@@ -50,10 +50,10 @@ fail-closed：非 root、无 systemd、二进制缺失或不可读、env 文件�
 | `ZLBENCH_TARGET_ALLOWLIST` | 目标白名单 |
 | `ZLBENCH_JOB_STORE` | 任务历史落盘（重启不丢） |
 
-## 4. 默认回环与 fail-closed 一致性
+## 4. 默认回环与令牌策略
 
-单元默认 `127.0.0.1`。跨机互联要显式改 `ZLBENCH_AGENT_HOST` 并配 `ZLBENCH_API_TOKEN`，
-否则进程自身 fail-closed 起不来（非回环 + 无令牌 → 退出码 2）。这条策略只在代码里实现
+单元默认 `127.0.0.1`。跨机互联要显式改 `ZLBENCH_AGENT_HOST` 并配 `ZLBENCH_API_TOKEN`：
+未配令牌时绑非回环只打印 `[WARN]`，RPC 不做鉴权。这条策略只在代码里实现
 一次，单元不复制它，避免"单元放宽了但代码仍拦"的口径分裂。见 [安全](09-security.md)。
 
 ## 5. 状态持久与硬化
