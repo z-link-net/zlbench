@@ -1,5 +1,8 @@
 # zlbench
 
+> 状态：CURRENT（2026-12-11 源码核查）。`src/` 103 个 `.zig`、32,130 行；顶层测试 250 项命名
+> + 2 项匿名（静态声明数）；Wiki 24 页。
+
 用 Zig 0.16 写的压测客户端。单个二进制，支持 HTTP/1.1、HTTP/2、HTTP/3（实验性）、
 WebSocket、gRPC；可以单机跑，也可以由一台控制机通过 agent 在多台发压机上同时起压。
 带 SLA 判定的接口用 HTTP 状态码返回结果，便于接进 CI。
@@ -154,7 +157,7 @@ zlbench/
 
 | 能力    | 现状                                                                                        | 限制                                                                                                           |
 | :------ | :------------------------------------------------------------------------------------------ | :------------------------------------------------------------------------------------------------------------- |
-| 协议    | HTTP/1.1、HTTP/2、WebSocket、gRPC 可用；H1/H2 经 nginx 集成门禁验证                         | HTTP/3 为实验性：手写 QPACK（仅静态表），只与 aioquic 做过互操作冒烟，不纳入硬门禁                             |
+| 协议    | HTTP/1.1、HTTP/2、WebSocket、gRPC 可用；H1/H2 经 nginx 集成门禁验证                         | HTTP/3 为实验性：手写 QPACK（静态表编码 + 动态表解码），只与 aioquic 做过静态表互操作冒烟，不纳入硬门禁 |
 | 双栈    | IPv4/IPv6 原生套接字，支持 `[::1]` 字面量与 DNS 双栈解析                                    | 用 `-4`/`-6`/`--ipv4`/`--ipv6` 指定偏好                                                                        |
 | 事务链  | 步骤解析与 JSON 字段提取已在 `scenarios/transaction.zig` 实现                               | 未接入执行引擎：`zlbench transaction` 等价于单请求 `run`，传 `{"steps":...}` 会被 fail-closed 拒绝（退出码 2） |
 | 分布式  | 两种模式：agent 常驻进程 RPC 调度；或 SSH 拉进程。T0 屏障用墙钟给各发压端下发同一个发射时刻 | 聚合 QPS/分位为各节点窗口值的加权合并，是近似值，非全局重算（`cluster.zig` 注释已标注）                        |
@@ -310,8 +313,8 @@ sudo bash scripts/install_zlbench_units.sh --component agent --no-start
   生成，权限强制 0600；文件已存在但权限过宽时安装直接失败退出（里面有 token）。
   单元里 `Environment=` 给默认值、`EnvironmentFile=` 覆盖，`ExecStart` 不带密钥
   （命令行会被 `ps` / `systemctl show` 读到）。
-- 单元默认 `127.0.0.1`。跨机互联要显式改 `ZLBENCH_AGENT_HOST` 并配 `ZLBENCH_API_TOKEN`，
-  否则进程自身 fail-closed 起不来。这条策略只在代码里实现，单元不复制。
+- 单元默认 `127.0.0.1`。跨机互联要显式改 `ZLBENCH_AGENT_HOST` 并配 `ZLBENCH_API_TOKEN`；
+  未设令牌时进程仍启动，只打印 `[WARN]`，控制面处于未鉴权状态（仅限可信内网）。这条策略只在代码里实现，单元不复制。
 - `StateDirectory` + `WorkingDirectory=/var/lib/zlbench-{ui,agent}`，报表与任务历史
   （`ZLBENCH_JOB_STORE`）落在状态目录，重启不丢。单元带 `ProtectSystem=full`/`PrivateTmp`/
   `NoNewPrivileges`，在此环境下 agent 仍能派生 engine 子进程出指标。
@@ -367,11 +370,13 @@ SSH 发压端在 `zlbench version --json` 声明 `ssh_live_telemetry: 1` 时上�
   (`isSafeUrlForShell`)，含 shell 元字符的输入直接拒绝。
 - **IPv6 双栈**：全引擎（H1/H2/H3/WebSocket/gRPC + capacity/chaos）统一用
   `sockaddr_storage` + 真实 `socklen_t`，支持 `[::1]` 字面量、DNS 双栈解析、`-6`/`-4` 偏好。
-- **HTTP/3 为实验性，不进硬门禁**：客户端用自写 QPACK，仅支持静态表，无动态表更新。
+- **HTTP/3 为实验性，不进硬门禁**：客户端用自写 QPACK，请求头用静态表编码，响应头支持
+  动态表解码方向（`proto/qpack_dyn.zig`，不做插入与 Section Ack）。
   已用 `scripts/h3_interop_smoke.sh` + aioquic（内部为 pylsqpack 严格解码器）做互操作冒烟：
   静态表编码的请求 HEADERS 可被对端解出（4 个伪头逐字正确），该轮双向零失败、零超时。
-  这只覆盖单响应形态、本机回环、不校验证书这一条方向；动态表、trailers、push、DATAGRAM、
-  连接迁移等未实现也未验证。生产关键路径用 H1/H2。
+  该冒烟只覆盖单响应形态、本机回环、不校验证书这一条方向；trailers、push、DATAGRAM、
+  连接迁移等未实现也未验证。与严格服务端排查互通问题时，可设 `ZLBENCH_H3_QPACK_CAP0=1`
+  令客户端宣告 `QPACK_MAX_TABLE_CAPACITY=0`。生产关键路径用 H1/H2。
 - **分布式聚合口径**：多 Agent 指标按各节点窗口内 QPS/分位数加权合并，是近似估计，
   非全局精确重算（`cluster.zig` 源码注释已标注）。
 

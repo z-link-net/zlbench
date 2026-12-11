@@ -69,6 +69,9 @@ zlbench 原生实现 5 条数据通路：HTTP/1.1、HTTP/2、HTTP/3 (QUIC)、Web
 - **QPACK 动态表**（`proto/qpack_dyn.zig`）：RFC 9204 §2-4 的动态表支持，只做客户端解码方向——响应头的
   动态索引引用、encoder stream 插入指令解析、RIC/KIC 同步。**不实现**：客户端编码方向动态插入（请求头
   仍用静态表）、decoder stream 的 Section Ack / Stream Cancel（基准测试连接生命周期短，无需 ACK）。
+- **QPACK 互操作模式**：默认控制流 SETTINGS 宣告动态表容量；设 `ZLBENCH_H3_QPACK_CAP0=1`
+  （非 `0` 即生效）时改为宣告 `QPACK_MAX_TABLE_CAPACITY=0`，用于与 nginx / quic-go 等严格
+  服务端排查动态表相关的互通问题（`engine/http3/quic_setup.zig`）。
 - **QUIC TLS 1.3**（`proto/quic_client_tls.zig`）：纯 Zig 手写 TLS，密钥派生 + Finished 校验，并复用
   zlquic 的证书链/主机名校验。`--h3 --verify-tls` 可用；实验性 ML-DSA-65 自签证书需再传 `--ca-file` 与 `--allow-mldsa`。
 
