@@ -70,7 +70,7 @@ pub fn isIdleTimeout(self: anytype, now_ns: u64, timeout_ns: u64) bool {
 }
 
 /// 握手完成记账：只记一次（重复调用不再上报时延），并把退避计数清零回到正常态。
-/// m 允许为空——HTTP/3 的记账点位于 ngtcp2 回调内，metrics 可能尚未挂上。
+/// m 允许为空——HTTP/3 在驱动路径检测到握手完成时调用（`http3.zig`），metrics 可能尚未挂上。
 pub fn noteHandshakeDone(self: anytype, m: ?*metrics.WorkerMetrics, now_ns: u64) void {
     if (self.hs_done) return;
     self.hs_done = true;

@@ -1,21 +1,12 @@
 # 22 · 插件与被测服务接入指南
 
-> 本文描述 `plugins/` 目录下各被测服务 (SUT) 的调优、接入与验证方法。
-> 任何 HTTP/1.1/2/3 微服务均可通过 zlbench 的 CI/CD REST API 接入性能门禁。
-
----
+`plugins/` 下各被测服务（SUT）的调优与接入方法。任何 HTTP/1.1/2/3 微服务都可以通过
+zlbench 的 REST API 接入性能门禁。
 
 ## 1. 插件目录结构
 
-```
-plugins/
-├── nginx/           # nginx 反代/Web 压测配置与调优
-├── envoy/           # Envoy 高吞吐压测配置指南
-├── generic_http/    # 任意 HTTP 微服务接入
-└── zlstack/         # AF_XDP / DPDK 内核旁路栈深度诊断
-```
-
----
+`plugins/` 下四个目录：`nginx/`（反代与 Web 压测配置调优）、`envoy/`（Envoy 压测配置）、
+`generic_http/`（任意 HTTP 微服务接入）、`zlstack/`（AF_XDP / DPDK 内核旁路栈诊断）。
 
 ## 2. nginx 接入
 
@@ -53,13 +44,13 @@ http {
 }
 ```
 
-### 2.2 关键调优
+### 2.2 关键参数
 
-| 参数 | 推荐值 | 说明 |
+| 参数 | 取值 | 原因 |
 |:---|:---|:---|
-| `worker_processes` | `auto` | 匹配 CPU 核数 |
+| `worker_processes` | `auto` | 与 CPU 核数一致 |
 | `worker_connections` | 20000 | 单 worker 最大连接数 |
-| `keepalive_requests` | 1000 | 长连接最大请求数（配合 zlbench Pipeline） |
+| `keepalive_requests` | 1000 | 长连接最大请求数，配合 zlbench Pipeline |
 | `worker_rlimit_nofile` | 200000 | 文件描述符上限 |
 
 ### 2.3 压测验证
@@ -80,16 +71,12 @@ http {
 
 ### 2.4 回归脚本
 
-`scripts/test_h1_keepalive_close.sh` 验证 nginx `keepalive_requests` 多档下的
-HTTP/1.1 keep-alive 收链行为，拦截 `Connection: close` 未识别导致的复发失败。
-
----
+`scripts/test_h1_keepalive_close.sh` 在 `keepalive_requests` 多档取值下验证 HTTP/1.1
+keep-alive 收链行为，覆盖 `Connection: close` 未被识别的问题。
 
 ## 3. Envoy 接入
 
 ### 3.1 配置要点
-
-Envoy 作为高性能 L7 代理，压测时需关注：
 
 ```yaml
 static_resources:
@@ -134,10 +121,10 @@ static_resources:
 
 | 项 | 说明 |
 |:---|:---|
-| 并发流 | Envoy 默认支持 HTTP/2 多路复用，`-s` 可设大 |
+| 并发流 | Envoy 支持 HTTP/2 多路复用，`-s` 可设大 |
 | 连接池 | `max_requests_per_connection` 控制后端连接回收 |
 | 超时 | `request_timeout` / `idle_timeout` 应大于压测 `--timeout` |
-| 熔断 | Envoy 自带熔断器，压测时应确认不误触 |
+| 熔断 | Envoy 自带熔断器，压测前确认阈值不被误触 |
 
 ### 3.3 压测验证
 
@@ -152,13 +139,9 @@ static_resources:
 ./zig-out/bin/zlbench run --h2 -c 500 -d 10s https://127.0.0.1:8443/ --verify-tls
 ```
 
----
-
 ## 4. 任意 HTTP 微服务接入（generic_http）
 
 ### 4.1 通过 REST API 接入 CI/CD
-
-任何 Go / Rust / Java / Python / Node / C++ 微服务都可以：
 
 ```bash
 # 1. 启动 zlbench UI（CI 机器）
@@ -191,7 +174,7 @@ ZLBENCH_HOST="http://<zlbench>:8091" bash ci/curl_perf_gate.sh \
 
 ### 4.3 GitHub Actions 模板
 
-在任意项目中创建 `.github/workflows/perf-gate.yml`：
+在项目中创建 `.github/workflows/perf-gate.yml`：
 
 ```yaml
 name: Performance SLA Gate
@@ -231,23 +214,19 @@ performance-gate:
         }'
 ```
 
----
-
 ## 5. zlstack 接入（AF_XDP / DPDK 内核旁路）
 
-### 5.1 概述
+zlstack 是基于 AF_XDP / DPDK 的内核旁路网络栈。压测时发压机走标准 Linux 协议栈
+（POSIX backend），被测系统走 zlstack 的内核旁路路径。
 
-zlstack 是基于 AF_XDP / DPDK 的内核旁路网络栈。zlbench 压测 zlstack 时，
-发压机走标准 Linux 协议栈（POSIX backend），被测系统走 zlstack 内核旁路路径。
-
-### 5.2 前置条件
+### 5.1 前置条件
 
 - 大页：`sysctl -w vm.nr_hugepages=1024`
 - BPF 文件系统：`mount -t bpf bpf /sys/fs/bpf`
 - NIC 队列/RSS 配置（见 `doctor -i <iface>`）
 - XDP 程序加载（由 zlstack 自身完成）
 
-### 5.3 诊断
+### 5.2 诊断
 
 ```bash
 # zlbench 侧诊断
@@ -257,7 +236,7 @@ zlstack 是基于 AF_XDP / DPDK 的内核旁路网络栈。zlbench 压测 zlstac
 # 参考 plugins/zlstack/README.md 的 RSS 分布、XSK UMEM 水位、UDS 控制面诊断
 ```
 
-### 5.4 压测
+### 5.3 压测
 
 ```bash
 # 标准压测
@@ -270,8 +249,6 @@ zlstack 是基于 AF_XDP / DPDK 的内核旁路网络栈。zlbench 压测 zlstac
 ./zig-out/bin/zlbench run -D -c 10000 http://192.168.2.31:8080/
 ```
 
----
-
 ## 6. 压测前检查清单
 
 | 检查项 | 命令 | 期望 |
@@ -283,8 +260,6 @@ zlstack 是基于 AF_XDP / DPDK 的内核旁路网络栈。zlbench 压测 zlstac
 | Agent 健康（Agent 模式） | `curl http://<agent>:9091/agent/v1/health` | status=healthy |
 | TLS 证书（https） | `--verify-tls` | 证书链有效 |
 | 目标白名单 | `ZLBENCH_TARGET_ALLOWLIST` | 包含目标 |
-
----
 
 ## 相关页面
 

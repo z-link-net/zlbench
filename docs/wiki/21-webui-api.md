@@ -1,9 +1,7 @@
 # 21 · WebUI API 参考
 
-> 本文是 `zlbench ui` 内嵌 HTTP 服务的完整 REST API 参考，面向 CI/CD 集成与前端开发者。
-> 概览见 [Web 控制台与 CI/CD 门禁集成](10-cicd-integration.md)，安全口径见 [安全姿态](09-security.md)。
-
----
+`zlbench ui` 内嵌 HTTP 服务的 REST 接口说明，面向 CI 集成与前端开发。概览见
+[Web 控制台与 CI/CD 门禁集成](10-cicd-integration.md)，安全口径见 [安全姿态](09-security.md)。
 
 ## 1. 服务启动
 
@@ -12,10 +10,8 @@
 ZLBENCH_API_TOKEN=<token> ./zig-out/bin/zlbench ui --port 8091 --host 0.0.0.0  # 跨机（需令牌）
 ```
 
-- 默认只监听回环 `127.0.0.1`；非回环绑定无令牌时**拒绝启动**（退出码 2）。
-- 静态资源优先从文件系统热更新读取，失败回退到嵌入版本。
-
----
+- 默认只监听 `127.0.0.1`；非回环绑定且无令牌时拒绝启动，退出码 2。
+- 静态资源优先从文件系统读取，失败回退嵌入版本。
 
 ## 2. 鉴权
 
@@ -24,31 +20,23 @@ ZLBENCH_API_TOKEN=<token> ./zig-out/bin/zlbench ui --port 8091 --host 0.0.0.0  #
 | Bearer Token | `Authorization: Bearer <token>` |
 | API Token | `X-API-Token: <token>` |
 
-- 令牌由 `ZLBENCH_API_TOKEN` 环境变量配置
-- 比较为**常量时间**（`security::tokenEquals`），防逐字节时序侧信道
-- 未配置令牌时仅回环可达
-- 所有 POST 写操作端点统一 `authorized()` 校验，未过返回 **401**
-
----
+- 令牌由 `ZLBENCH_API_TOKEN` 配置；未配置时仅回环可达。比较为常量时间
+  （`security::tokenEquals`），长度不同也走完整比对。
+- 所有 POST 写操作端点走 `authorized()` 校验，未通过返回 401。
 
 ## 3. 端点一览
 
-### 3.1 静态资源
+### 3.1 静态资源与状态查询
 
 | 路径 | 方法 | 作用 |
 |:---|:---|:---|
-| `/` `/index.html` | GET/HEAD | SPA 首页（暗黑玻璃拟态） |
+| `/` `/index.html` | GET/HEAD | SPA 首页 |
 | `/assets/*` | GET | 静态资源（CSS/JS/图片，支持文件系统热更新） |
-
-### 3.2 状态查询
-
-| 路径 | 方法 | 作用 |
-|:---|:---|:---|
 | `/api/status` | GET | 当前服务状态 JSON |
 | `/api/cluster` | GET | 集群节点列表（前端渲染节点选择用） |
 | `/api/cluster/nodes` | GET | 集群节点列表（别名） |
 
-### 3.3 作业管理
+### 3.2 作业管理
 
 | 路径 | 方法 | 作用 |
 |:---|:---|:---|
@@ -59,32 +47,24 @@ ZLBENCH_API_TOKEN=<token> ./zig-out/bin/zlbench ui --port 8091 --host 0.0.0.0  #
 | `/api/v1/jobs/{id}/report.html` | GET | 作业 HTML 报表 |
 | `/api/v1/jobs/{id}/metrics` | GET | 作业 Prometheus 指标 |
 | `/api/v1/jobs/{id}/pin` | POST | 固定已完成、样本有效且包含已保存证据的任务 |
-| `/api/v1/jobs/{id}/unpin` | POST | 解除固定。已经轮转出近期历史的任务随之从管理页移除 |
+| `/api/v1/jobs/{id}/unpin` | POST | 解除固定；已轮转出近期历史的任务随之从管理页移除 |
 
-固定基线保存在 `ZLBENCH_JOB_STORE` 路径加 `.baselines.json` 的独立文件中，最多 32 条，手动解除前不参与近期历史轮转。任务列表返回 `baseline_pinned` 和 `archived_only`，固定任务仍使用原 ID 读取详情、导出或重跑。
+固定基线存在 `ZLBENCH_JOB_STORE` 路径加 `.baselines.json` 的独立文件里，最多 32 条，
+解除前不参与近期历史轮转。任务列表返回 `baseline_pinned` 与 `archived_only`，
+固定任务仍用原 ID 读取详情、导出或重跑。
 
-### 3.4 指标导出
+### 3.3 导出、实时推送与压测执行
 
 | 路径 | 方法 | 作用 |
 |:---|:---|:---|
 | `/api/export*` | GET | 指标导出（CSV/JUnit/HTML 等） |
 | `/metrics` | GET | Prometheus 抓取端点 |
+| `/ws/realtime` | WS | WebSocket 实时推送（压测中的 QPS/P50/P99 等） |
+| `/api/v1/benchmark` `/api/benchmark` | POST | 阻塞式同步门禁：SLA PASS=200 / FAIL=412 |
+| `/api/v1/jobs` `/api/jobs` `/api/start` | POST | 异步 Job 提交，返回 job_id 与 poll_url |
+| `/api/stop` | POST | 请求停止当前任务 |
 
-### 3.5 实时推送
-
-| 路径 | 方法 | 作用 |
-|:---|:---|:---|
-| `/ws/realtime` | WS | WebSocket 实时推送（压测进行中的 QPS/P50/P99 等） |
-
-### 3.6 压测执行（写操作，需鉴权）
-
-| 路径 | 方法 | 作用 |
-|:---|:---|:---|
-| `/api/v1/benchmark` `/api/benchmark` | **POST** | **阻塞式同步门禁**：SLA PASS=200 / FAIL=412 |
-| `/api/v1/jobs` `/api/jobs` `/api/start` | **POST** | **异步 Job 提交**：返回 job_id 与 poll_url |
-| `/api/stop` | **POST** | 请求停止当前任务 |
-
----
+POST 端点（含上表的 `/pin`、`/unpin`）为写操作，需鉴权，见 §2。
 
 ## 4. 阻塞式同步门禁 API
 
@@ -109,7 +89,7 @@ Authorization: Bearer <token>
 | 字段 | 类型 | 默认 | 说明 |
 |:---|:---|:---|:---|
 | `project` | string | — | 项目名（写进报告元数据） |
-| `url` | string | **必填** | 目标 URL |
+| `url` | string | 必填 | 目标 URL |
 | `concurrency` | int | 100 | 并发连接数 |
 | `duration_s` | int/float | 10 | 压测时长（秒） |
 | `sla_p99_ms` | float | 50 | P99 延迟上限（SLA 门禁） |
@@ -125,13 +105,18 @@ Authorization: Bearer <token>
 | `headers` | string[] | — | 自定义请求头 |
 | `body` | string | — | 请求体 |
 
-这些发压参数也支持异步提交，随任务保存并用于历史重跑。`/evidence` 返回 `evidence`、`nodes` 和 `run_config`。HTML 与 Markdown 导出附带同一份证据。旧历史缺少完整终态快照时，`evidence.report` 为 `null`。
+这些发压参数同样可用于异步提交，随任务保存并支持历史重跑。`/evidence` 返回
+`evidence`、`nodes` 与 `run_config`，HTML 与 Markdown 导出附带同一份证据；旧历史
+缺少完整终态快照时，`evidence.report` 为 `null`。
 
-历史页可选择同版本复跑、发压端版本或被测服务版本。版本对照要求两边提供 `sut_id`，并检查声明的变化是否与逐端点发压二进制指纹相符。三组同负载、同绑核和同版本组合的有效配对后，页面汇总 QPS、p99 和每次完成请求的 CPU 中位数及最小、最大值。
+历史页可按同版本复跑、发压端版本或被测服务版本对照。版本对照要求两边都有 `sut_id`，
+并检查声明的变化与逐端点发压二进制指纹是否相符；凑满三组同负载、同绑核、同版本的
+有效配对后，页面汇总 QPS、p99 与每次完成请求的 CPU 中位数及最小、最大值。
 
 ### 4.2 响应
 
-**SLA 达标**（200）：
+SLA 达标（200）：
+
 ```json
 {
   "status": "pass",
@@ -147,7 +132,8 @@ Authorization: Bearer <token>
 }
 ```
 
-**SLA 违规**（412）：
+SLA 违规（412）：
+
 ```json
 {
   "status": "fail",
@@ -167,11 +153,8 @@ Authorization: Bearer <token>
 
 ### 4.3 阻塞语义
 
-- 压测在专用线程内跑完才返回（`Thread.spawn`，不阻塞 accept 线程）
-- 超时由 `duration_s` 决定，外加约 1s 汇总开销
-- CI 调用方应设置合理的 HTTP 超时（建议 `duration_s + 10s`）
-
----
+- 压测在专用线程内跑完才返回（`Thread.spawn`，不占 accept 线程）。
+- 超时由 `duration_s` 决定，另有约 1s 汇总开销；调用方 HTTP 超时建议 `duration_s + 10s`。
 
 ## 5. 异步作业 API
 
@@ -192,7 +175,8 @@ Authorization: Bearer <token>
 }
 ```
 
-**响应**（202）：
+响应（201）：
+
 ```json
 {
   "job_id": "job_20261030_120000_abc123",
@@ -207,7 +191,8 @@ Authorization: Bearer <token>
 GET /api/v1/jobs/job_20261030_120000_abc123
 ```
 
-**响应**（200）：
+响应（200）：
+
 ```json
 {
   "job_id": "job_20261030_120000_abc123",
@@ -223,37 +208,25 @@ GET /api/v1/jobs/job_20261030_120000_abc123
 
 ### 5.3 作业状态
 
-| 状态 | 语义 |
-|:---|:---|
-| `queued` | 已排队，等待执行 |
-| `running` | 正在执行 |
-| `completed` | 正常完成 |
-| `failed` | 异常终止 / SLA 违规 |
-| `cancelled` | 被 `/api/stop` 取消 |
+`queued` 已登记等待执行；`running` 正在执行；`completed` 正常完成；
+`failed` 异常终止或 SLA 违规；`cancelled` 被 `/api/stop` 取消。
 
 ### 5.4 并发上限
 
-`ZLBENCH_MAX_CONCURRENT`（默认 64）限制同时运行的作业数。超限时 `POST /api/v1/jobs`
-返回 **503**。
-
----
+- 同一时刻只跑一个压测作业；已有作业在跑时提交，`POST /api/v1/jobs` 与
+  `POST /api/v1/benchmark` 返回 429（`Another benchmark is already running`）。
+- `ZLBENCH_MAX_CONCURRENT`（默认 64）限制并发客户端连接数，超过直接回 429。
 
 ## 6. 任务落盘与恢复
 
-- `ZLBENCH_JOB_STORE` 指定落盘路径（JSONL append-only 事件流）
-- UI 重启/崩溃自愈后从落盘回放恢复历史
-- 非终态（QUEUED/RUNNING）恢复时落成为 **FAILED**（进程已退，事实上没跑完）
-- 写失败只 WARN，**绝不中断压测**
-
----
+- `ZLBENCH_JOB_STORE` 指定落盘路径，格式为 JSONL append-only 事件流。
+- UI 重启或崩溃自愈后从落盘回放恢复历史；非终态（QUEUED/RUNNING）落成 FAILED，
+  因为进程已退出，任务实际没跑完。
+- 写盘失败只 WARN，不中断压测。
 
 ## 7. WebSocket 实时推送
 
-```
-ws://127.0.0.1:8091/ws/realtime
-```
-
-连接后服务端定期推送 JSON 消息：
+连接 `ws://127.0.0.1:8091/ws/realtime` 后，服务端定期推送 JSON：
 
 ```json
 {
@@ -282,8 +255,6 @@ ws://127.0.0.1:8091/ws/realtime
   "valid": true
 }
 ```
-
----
 
 ## 8. cURL 速查
 
@@ -316,8 +287,6 @@ curl -H "Authorization: Bearer <token>" \
   -H "Content-Type: application/json" \
   -d '{"url":"http://192.168.2.148:8080/","concurrency":2000,"duration_s":10,"sla_p99_ms":20}'
 ```
-
----
 
 ## 相关页面
 

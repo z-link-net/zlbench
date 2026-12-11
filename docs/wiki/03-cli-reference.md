@@ -1,34 +1,27 @@
 # 03 · CLI 参考
 
-zlbench 的参数解析集中在 `src/cli.zig`（`Config.parseArgs`），场景分发在 `src/main.zig`。
-本文列出全部子命令、通用选项、URL/协议解析规则、配置字段与退出码。
-
----
+参数解析在 `src/cli.zig`（`Config.parseArgs`），场景分发在 `src/main.zig`。本页列出全部子命令、通用选项、URL/协议解析规则、配置字段与退出码；每个子命令都支持 `--help` / `-h` 打印专属帮助。
 
 ## 1. 子命令总览
 
 | 子命令 | 别名 | 说明 |
 |:---|:---|:---|
-| `run` | （裸 URL 即等价 run） | 标准单次压测，实时吞吐指标 |
-| `ladder` | | 自动化并发阶梯扫描 + 每档 QPS/延迟 + SLA 门禁 |
-| `soak` | | 长期稳定并发浸泡 + 周期采样 |
+| `run` | （裸 URL 即等价 run） | 单次压测，实时吞吐指标 |
+| `ladder` | | 并发阶梯扫描 + 每档 QPS/延迟 + SLA 门禁 |
+| `soak` | | 长时间稳定并发 + 周期采样 |
 | `baseline` | | 与历史基线对比 / 捕获新基线（`check` \| `capture`） |
-| `adaptive` | | 闭环自适应加压 + 容量拐点探测 + 安全熔断 |
+| `adaptive` | | 闭环自适应加压 + 容量拐点探测 + 熔断 |
 | `capacity` | | C10k~C100k+ 连接容量与生命周期分级验证 |
-| `chaos` | | RST 暴毙与空闲突发混沌注入 |
-| `transaction` | `tx` | **[EXPERIMENTAL]** 会话级事务链（当前等价单请求 run，见下） |
+| `chaos` | | RST 断链与空闲突发混沌注入 |
+| `transaction` | `tx` | `[EXPERIMENTAL]` 会话级事务链（当前等价单请求 run，见 §8） |
 | `cluster` | | 集群拓扑状态 / 部署 / 编排（`status\|ping`、`deploy\|sync`、`info`） |
 | `doctor` | | 系统与硬件环境健康诊断 |
 | `report` | | 从 result.json 生成 HTML/Prometheus/Markdown/Grafana |
-| `ui` | `web` | 启动内嵌实时 Web 控制台与 CI/CD API（默认 8091） |
-| `agent` | | 启动常驻轻量 Daemon Agent（默认 9091，面向 500+ 节点） |
+| `ui` | `web` | 启动内嵌 Web 控制台与 CI/CD API（默认 8091） |
+| `agent` | | 启动常驻 Daemon Agent（默认 9091，面向 500+ 节点） |
 | `init` | | 生成 `zlbench.toml` 配置模板 |
 | `version` | `--version` `-v` | 显示版本（`version --json` 供构建一致性门远端探测） |
 | `help` | `--help` `-h` | 显示帮助；`help <子命令>` 显示子命令详细帮助 |
-
-每个子命令都支持 `--help` / `-h` 打印专属帮助。
-
----
 
 ## 2. 通用选项
 
@@ -67,9 +60,7 @@ H3 的 `h3_scan_productive` 和 `h3_scan_no_udp` 分别统计连接扫描中推�
 
 `generator.h3_udp_batches` 统计测量窗内的 UDP 系统调用。用 `h3_udp_datagrams_sent / send_calls` 和 `recv_datagrams / recv_calls` 算每次调用实际收发的包数，分母包含空轮询和失败调用。`send_attempted_datagrams` 包含重复提交，`send_retry_calls` 统计重试上次未完成提交的调用。`send_partial_calls`、`send_eagain_calls`、`send_eintr_calls` 和 `send_error_calls` 分列部分提交及 syscall 错误。`recv_eagain_calls` 单列空轮询，`recv_error_calls` 统计其余接收错误。排空阶段的 UDP 调用不进入这些计数。
 
-`generator.h3_drain_failures` 为 `requests_drained_failed` 中的 H3 请求标注原因及失败前是否收到响应流字节。原因计数与阶段计数各自守恒。尚未成功提交首包的请求由 `h3_at_cutoff` 和 `h3_at_stop` 快照记录。
-
-`send_batch_sizes` 和 `recv_batch_sizes` 分别记录每次发送尝试提交的包数和每次成功接收返回的包数，下标 0 对应 1 包，下标 15 对应 16 包。发送分布包含重试和失败调用，接收分布只纳入收到数据报的调用。
+`generator.h3_drain_failures` 为 `requests_drained_failed` 中的 H3 请求标注原因及失败前是否收到响应流字节。原因计数与阶段计数各自守恒。尚未成功提交首包的请求由 `h3_at_cutoff` 和 `h3_at_stop` 快照记录。`send_batch_sizes` 和 `recv_batch_sizes` 分别记录每次发送尝试提交的包数和每次成功接收返回的包数，下标 0 对应 1 包，下标 15 对应 16 包。发送分布包含重试和失败调用，接收分布只纳入收到数据报的调用。
 
 H1/H2/H3 的 `--cpu-offset` 按 affinity 掩码中可用 CPU 的顺序偏移。JSON 的 `worker_cpu_ids` 按 worker 编号记录实际绑核结果，`null` 表示未能确认绑定。分布式报告在各 `nodes` 项内记录。进程 CPU 饱和阈值按可用 CPU 数量计算，单个 worker 在足够长的测量窗口持续跑满也会触发饱和判定。
 
@@ -94,7 +85,7 @@ H3 报告保留 `client_retrans_segs` 作为宿主 TCP 诊断，H3 饱和判定�
 | `-X, --method <METHOD>` | HTTP 方法（默认 GET） |
 | `--data / --body <str>` | 请求体（默认把方法置为 POST） |
 | `-H, --header <string>` | 自定义请求头，可重复（如 `Authorization: Bearer ...`） |
-| `-b`(注意与 bind 复用) | 见上；具体子命令语义以 `--help` 为准 |
+| `-b`（注意与 bind 复用） | 见上；具体子命令语义以 `--help` 为准 |
 | `--payload-size <int>` | 负载大小 |
 | `--sock-buf <KB>` | socket 缓冲区 KB（0 = 内核自动；高 BDP 链路调大） |
 | `--tfo` | TCP Fast Open |
@@ -138,8 +129,6 @@ H3 报告保留 `client_retrans_segs` 作为宿主 TCP 诊断，H3 饱和判定�
 | `--seed <int>` | 随机种子（混沌/模板变量可复现） |
 | `-f, --force` | 强制（如 cluster deploy 覆盖） |
 
----
-
 ## 3. URL 解析（`ParsedUrl.parse`）
 
 支持 scheme：`http` / `https`(TLS) / `ws` / `wss`(TLS) / `grpc` / `grpcs`(TLS)。
@@ -154,18 +143,14 @@ https://192.168.2.148:8443/api/test
 协议枚举 `Protocol` 接受：`h1|http1|http/1.1`、`h2|http2|http/2`、
 `h3|http3|http/3`、`ws|websocket`、`grpc`、`auto`（大小写不敏感）。
 
----
-
 ## 4. 时长与梯度解析
 
 - `parseDuration`：`10s` / `2m` / `1h` → 秒（f64）。
 - `parseGradients`：`5000,10000,20000` → `[]usize`。
 
----
-
 ## 5. 配置文件（`zlbench.toml`）
 
-`init` 生成模板；字段分组（完整逐字段/默认值/校验规则见 [配置参考](13-config-reference.md)）：
+`init` 生成模板；字段分组如下（完整逐字段、默认值与校验规则见 [配置参考](13-config-reference.md)）：
 
 | 段 | 关键字段 |
 |:---|:---|
@@ -181,8 +166,6 @@ https://192.168.2.148:8443/api/test
 > `-C/--config` 由 `parseArgs` 自身消费，会从子参数中摘干净，避免 `cluster deploy -C file`
 > 把 `-C` 误当成"要分发的本地二进制路径"。
 
----
-
 ## 6. 环境变量
 
 | 变量 | 用途 |
@@ -196,24 +179,19 @@ https://192.168.2.148:8443/api/test
 | `ZLBENCH_WEBUI_DIR` | WebUI 静态资源目录覆盖 |
 | `ZLBENCH_SUT_SHA` | 被测系统版本 sha（写进报告元数据） |
 
----
-
 ## 7. 退出码约定（fail-closed）
 
 | 码 | 含义 |
 |:---|:---|
 | `0` | 成功且 SLA/基线达标 |
 | `1` | 一般错误（参数、IO、远端构建不一致 `RemoteBuildMismatch` 等） |
-| `2` | **门禁失败 / fail-closed**：SLA 违规、样本无效（`agg.valid=false`，如客户端饱和）、
-控制面缺令牌（`MissingApiToken`）、transaction 传入 `steps` 被拒等 |
+| `2` | **门禁失败 / fail-closed**：SLA 违规、样本无效（`agg.valid=false`，如客户端饱和）、控制面缺令牌（`MissingApiToken`）、transaction 传入 `steps` 被拒等 |
 
-> CI 集成正是利用退出码 2 阻断流水线，REST API 用 HTTP 412 表达同一语义。
+> CI 集成利用退出码 2 阻断流水线；REST API 用 HTTP 412 表达同一语义。
 
----
+## 8. `transaction` 的现状
 
-## 8. `transaction` 的现状（重要）
-
-`zlbench transaction`（`tx`）当前为**原型**：步骤解析与 JSON 字段提取已在
-`scenarios/transaction.zig` 就绪，但**多步串联尚未接入执行引擎**——`transaction` 目前
-等价于单请求 `run`，传入 `{"steps": ...}` 会被 **fail-closed 拒绝（退出码 2）**，
-不会把单请求指标冒充事务链指标。详见 [已知限制](12-known-limitations.md)。
+`zlbench transaction`（`tx`）当前为原型：步骤解析与 JSON 字段提取已在
+`scenarios/transaction.zig` 就绪，但多步串联尚未接入执行引擎——`transaction` 目前
+等价于单请求 `run`，传入 `{"steps": ...}` 会被 fail-closed 拒绝（退出码 2），
+不会把单请求指标当成事务链指标。详见 [已知限制](12-known-limitations.md)。

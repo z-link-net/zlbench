@@ -1,6 +1,6 @@
 //! HTTP/3 stream slot 的准备 / 回收 / 完成记账。
 //!
-//! 从 engine/http3.zig 拆出：Http3Conn 主体与 ngtcp2 回调两侧都要按同一套语义操作槽位
+//! 从 engine/http3.zig 拆出：Http3Conn 主体与 zlquic 流回调两侧都要按同一套语义操作槽位
 //! （FIN 与 stream_close 可能重复触发终态），集中在此避免记账逻辑各写一遍。
 const std = @import("std");
 pub const metrics = @import("../../stats/metrics.zig");
@@ -16,7 +16,7 @@ pub const StreamSlot = struct {
     measured: bool = false,
     first_packet_sent: bool = false,
     recv_offset: u64 = 0,
-    // 该流已送入 ngtcp2 的请求流字节数（HEADERS+DATA 前缀+body，见 req_stream）
+    // 该流已交给 zlquic 的请求流字节数（HEADERS+DATA 前缀+body，见 req_stream）
     offered: usize = 0,
     response: H3ResponseParser = .{},
 };

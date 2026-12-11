@@ -41,8 +41,8 @@ pub const Http3State = enum {
 };
 
 /// DefaultCryptoProvider 只持有 allocator、不含连接状态（AEAD/HP 上下文各连接独立
-/// 分配），因此进程内共享一个实例：省掉每连接一次堆分配，也避免每个连接都去覆写
-/// ngtcp2_crypto 的全局 provider 指针。进程退出不回收（单例，随进程消失）。
+/// 分配），因此进程内共享一个实例：省掉每连接一次堆分配，也避免重复构造 provider。
+/// 进程退出不回收（单例，随进程消失）。
 /// 自旋锁：Zig 0.16 的 std.Thread.Mutex 已移除（异步锁需要 Io 实例），而这里只在建链
 /// 期用一次、临界区是「一个堆分配」，用 std.atomic.Mutex 自旋最省事（与 data plane
 /// 禁锁的约束无关：它不在任何网络热路径上）。
@@ -100,7 +100,7 @@ pub const Http3Conn = struct {
     ready_slots: std.DynamicBitSetUnmanaged,
     ready_count: usize,
     awaiting_rate: bool = false,
-    // 连接由 worker 持有；改动 ngtcp2 会使其 deadline 失效。
+    // 连接由 worker 持有；这里缓存 conn.recoveryDeadline()，收发或超时处理后置空重算。
     expiry_ns: ?u64 = null,
     // 复用的 msghdr/iovec 表：mmsghdr 的 hdr 字段（name/namelen/flags）只需
     // 初始化一次，避免每轮 fillStreams/driveSend/driveRead 都清零 16x64B
@@ -346,7 +346,7 @@ pub const Http3Conn = struct {
         if (self.pending_packets == null) self.pending_packets = try self.allocator.create([16]PendingPacket);
     }
 
-    /// 保留未发送的数据报：ngtcp2 已将其登记为在途。
+    /// 补发上一轮没发出去的数据报：这些包在 zlquic 侧已计入在途（cwnd），不能丢弃。
     pub fn flushPendingPackets(self: *Http3Conn, m: *metrics.WorkerMetrics) void {
         self.flushPendingPacketsWith(m, struct {
             fn send(fd: c_int, msgs: *[16]linux.mmsghdr, count: u32) usize {
@@ -410,18 +410,15 @@ pub const Http3Conn = struct {
 
     /// 发射 HTTP/3 请求流，填充在途并发槽位。
     ///
-    /// ngtcp2 writev_stream 返回值按以下规则处理：
-    ///   STREAM_DATA_BLOCKED -> 等待该流的流控信用，其他流可继续发送；
-    ///   其他 nwrite < 0 -> 错误；
-    ///   nwrite == 0 -> 连接级出不了包（cwnd 满 / 拥塞），此时只能原地等下一轮；
-    ///   nwrite > 0  -> 有包要发。pdatalen 可能为 0（ACK-only / PTO probe /
-    ///                  PATH_CHALLENGE 等非流数据包），这类包必须照发，否则
-    ///                  对端缺 ACK 会触发无谓重传。
+    /// `sendStreamDataStatic` 的返回按以下规则处理：
+    ///   `StreamLimitReached` / `StreamStateCapacity` / `WouldBlock` -> 本轮发不出去，
+    ///     保留槽位与令牌，下一轮从 `slot.offered` 续传，不 shutdown 流；
+    ///   其他错误 -> 记读写错误，结束本轮。
     ///
-    /// 旧实现把 `pdatalen <= 0` 与 `nwrite <= 0` 混为一谈，并在首包未发出时
-    /// shutdown 流：既丢掉了已生成的控制包，又退掉令牌、制造 RESET_STREAM，
-    /// 外层 for 随即去开下一条新流，形成 open/reset 风暴（实测 -s50 掉到
-    /// 155 QPS、-s100 掉到 73 QPS，同配置抖动达 8 倍）。
+    /// 旧实现把"发不出去"当成流失败，并在首包未发出时 shutdown 流：既丢掉了已
+    /// 生成的包，又退掉令牌、制造 RESET_STREAM，外层 for 随即去开下一条新流，
+    /// 形成 open/reset 风暴（实测 -s50 掉到 155 QPS、-s100 掉到 73 QPS，同配置
+    /// 抖动达 8 倍）。
     ///
     /// 现在的规则：cwnd 满时保留槽位与令牌，绝不 shutdown。首包未发出的流
     /// 留在槽位里，下一轮从 offered=0 重试；首包已发出的流续传剩余字节。

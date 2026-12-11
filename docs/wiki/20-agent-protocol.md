@@ -1,17 +1,14 @@
 # 20 · Agent 协议与 RPC 接口
 
-> 本文详细描述 `zlbench agent` 的 HTTP RPC 协议、任务状态机、多任务槽并发模型，
-> 以及 T0 纳秒屏障的实现机制。集群编排概览见 [分布式与集群](06-distributed-cluster.md)。
-
----
+> `zlbench agent` 的 HTTP RPC 协议、任务状态机、多任务槽模型与 T0 屏障；集群编排概览见
+> [分布式与集群](06-distributed-cluster.md)。
 
 ## 1. Agent 概述
 
-Agent 是常驻发压机的轻量 Daemon（`src/agent/agent.zig`），默认监听 `127.0.0.1:9091`。
-它接收控制机的 HTTP RPC 请求，在本地派生 `zlbench` 子进程执行压测任务，
-并通过 T0 纳秒屏障实现多节点同步发射。
+Agent 常驻发压机（`src/agent/agent.zig`），默认监听 `127.0.0.1:9091`。它接收控制机的
+HTTP RPC 请求，在本地派生 `zlbench` 子进程执行压测，并按 T0 屏障对齐发射时刻。
 
-### 启动
+启动方式：
 
 ```bash
 ./zig-out/bin/zlbench agent                       # 默认 127.0.0.1:9091
@@ -19,8 +16,6 @@ Agent 是常驻发压机的轻量 Daemon（`src/agent/agent.zig`），默认监�
 ./zig-out/bin/zlbench agent --host 0.0.0.0        # 跨机（需 ZLBENCH_API_TOKEN，否则拒启）
 ./zig-out/bin/zlbench agent --max-tasks 4         # 支持同时 4 个并发任务
 ```
-
----
 
 ## 2. RPC 端点
 
@@ -30,7 +25,7 @@ Agent 是常驻发压机的轻量 Daemon（`src/agent/agent.zig`），默认监�
 GET /agent/v1/health
 ```
 
-**响应**（200）：
+响应（200）：
 ```json
 {
   "status": "healthy",
@@ -63,7 +58,7 @@ Authorization: Bearer <token>    # 跨机时必须
 }
 ```
 
-**成功**（200）：
+成功（200）：
 ```json
 {
   "status": "scheduled",
@@ -72,7 +67,7 @@ Authorization: Bearer <token>    # 跨机时必须
 }
 ```
 
-**忙碌**（429）：
+忙碌（429）：
 ```json
 {
   "status": "busy",
@@ -82,9 +77,9 @@ Authorization: Bearer <token>    # 跨机时必须
 }
 ```
 
-> **不排队、不假装接受**：额度用满直接返回 429，避免任务被静默丢弃却对外显示"已受理"。
+> 额度用满直接返回 429，不排队，也不返回受理状态：避免任务被静默丢弃却对外显示"已受理"。
 
-**目标拒绝**（403）：
+目标拒绝（403）：
 ```json
 {
   "status": "rejected",
@@ -99,7 +94,7 @@ GET /agent/v1/task/status              # 查询最近一次分配的槽
 GET /agent/v1/task/status?task=task_0 # 按 task_id 精确查询
 ```
 
-**运行中**（200）：
+运行中（200）：
 ```json
 {
   "task_id": "task_0",
@@ -116,7 +111,7 @@ GET /agent/v1/task/status?task=task_0 # 按 task_id 精确查询
 }
 ```
 
-**完成**（200）：
+完成（200）：
 ```json
 {
   "task_id": "task_0",
@@ -139,7 +134,7 @@ POST /agent/v1/task/stop?task=task_0
 GET /agent/v1/task/stop?task=task_0
 ```
 
-**响应**（200）：
+响应（200）：
 ```json
 {
   "status": "stopping",
@@ -147,8 +142,6 @@ GET /agent/v1/task/stop?task=task_0
   "message": "Stop signal sent"
 }
 ```
-
----
 
 ## 3. 任务状态机
 
@@ -165,18 +158,14 @@ IDLE → SCHEDULED →（T0 到点）→ RUNNING → COMPLETED
 | `COMPLETED` | 压测正常完成，指标可用 |
 | `FAILED` | 压测异常终止（子进程崩溃/超时/SLA 违规） |
 
-### 状态转换触发
+状态转换：
 
-- `IDLE → SCHEDULED`：`task/dispatch` 成功
-- `SCHEDULED → RUNNING`：T0 屏障时刻到达（`start_at_ns`），子进程启动
-- `RUNNING → COMPLETED`：子进程退出码 0
-- `RUNNING → FAILED`：子进程退出码 ≠ 0，或收到 stop 信号
-
----
+- `IDLE → SCHEDULED`：`task/dispatch` 成功；`SCHEDULED → RUNNING`：T0 时刻（`start_at_ns`）到达，子进程启动
+- `RUNNING → COMPLETED`：退出码 0；`RUNNING → FAILED`：退出码 ≠ 0，或收到 stop 信号
 
 ## 4. 多任务槽
 
-### 4.1 设计
+### 4.1 数据结构
 
 ```zig
 TaskSlot = struct {
@@ -196,8 +185,7 @@ AgentDaemon = struct {
 ```
 
 - `--max-tasks <N>`（或 `ZLBENCH_AGENT_MAX_TASKS`）：默认 1，上限 16
-- 每个槽独立，互不覆盖指标
-- `task_id` 格式：`task_<slot_index>`（如 `task_0`, `task_1`）
+- 每个槽独立，指标互不覆盖；`task_id` 格式为 `task_<slot_index>`（如 `task_0`, `task_1`）
 
 ### 4.2 向后兼容
 
@@ -218,13 +206,11 @@ export ZLBENCH_AGENT_MAX_TASKS=4
 ./zig-out/bin/zlbench agent
 ```
 
-上限 16 的理由：再往上瓶颈已在 CPU/网卡队列而非槽位；16 足够覆盖一机多 IP 多队列发压。
+上限 16 的原因：再往上瓶颈在 CPU 与网卡队列，不在槽位；16 已能覆盖一机多 IP 多队列发压。
 
----
+## 5. T0 发射屏障
 
-## 5. T0 纳秒发射屏障
-
-### 5.1 原理
+### 5.1 时序
 
 ```
 控制机                    Agent-0    Agent-1    ... Agent-N
@@ -241,68 +227,52 @@ export ZLBENCH_AGENT_MAX_TASKS=4
 ### 5.2 计算
 
 ```zig
-fn computeT0Barrier(delay_ms: u64) u64 {
-    return time.wallNs() + delay_ms * 1_000_000;
-}
+const barrier_ns: u64 = if (base_cli_cfg.start_at_ns > 0)
+    base_cli_cfg.start_at_ns
+else
+    time.wallNs() + 3_000_000_000;
 ```
 
-- `T0 = wallNs() + delay_ms`（墙上时钟，非单调时钟）
-- 随 dispatch 请求下发 `start_at_ns`
-- 各 Agent 线程忙等到 T0 齐发
+- `T0 = wallNs() + 3s`：用墙上时钟而非单调时钟，因为 `start_at_ns` 由控制机下发，
+  `CLOCK_MONOTONIC` 基准跨机器不可比
+- 随 dispatch 下发 `start_at_ns`，各 Agent 线程等到 T0 再起子进程
 
-### 5.3 忙等待精度
+### 5.3 到点方式
 
-```zig
-while (time.wallNs() < t0_barrier) {
-    // 短忙等（最后 1ms 内 spin），之前用 sleepNs 粗等
-}
-```
-
-- 远期（>1ms）：`sleepNs(100us)` 粗等
-- 近期（<1ms）：spin 精等
-- 目标精度：亚毫秒级同步
-
----
+- 编排节点下发 `start_at_ns`（墙钟），agent 用 `time.wallNs()` 比较。不用 `CLOCK_MONOTONIC`，
+  各机器的单调时钟基准不可比。
+- 距 t0 超过 60s 视为配置错误，任务直接失败，不等待。
+- 未到点前按 20ms 步长 `sleepNs`，每步检查 `stop_requested`，所以停止请求最多延迟 20ms 生效。
 
 ## 6. 停机语义
 
-Agent 收到 SIGTERM 不是立刻退，而是：
+Agent 收到 SIGTERM 不是立刻退：先给每个在跑任务槽打停止标记，再有界排空（8s 预算，每 100ms 检查一次），等子进程在
+tick 点落终态、输出部分报表，并在日志写"已通知 N 个在跑任务收尾（未排空 M 个）"。
 
-1. 给每个在跑任务槽打停止标记
-2. 有界排空（≤5s）：等子进程在 tick 点落终态
-3. 输出部分报表
-4. 日志写"已通知 N 个在跑任务收尾（未排空 M 个）"
-
-**M>0 = 真丢数据**（子进程未在超时内退出），不要当成正常退出。
-
----
+M>0 表示子进程未在超时内退出，是真丢数据，不要当成正常退出。
 
 ## 7. 安全
 
 Agent 与 UI 共用同一套安全护栏（`src/security/guard.zig`）：
 
-- **默认回环**：只监听 `127.0.0.1`
-- **非回环需令牌**：`ZLBENCH_API_TOKEN` 未设 + `--host` 非回环 → 拒启（退出码 2）
-- **目标白名单**：`ZLBENCH_TARGET_ALLOWLIST` 收敛可派发目标
-- **元数据拦截**：`169.254.*` / `fe80::/10` / `metadata*` 永远拒绝
-- **命令注入防护**：目标 URL 经 `isSafeUrlForShell` 白名单校验
+- 默认只监听 `127.0.0.1`；非回环需令牌：`ZLBENCH_API_TOKEN` 未设 + `--host` 非回环 → 拒启（退出码 2）
+- 目标白名单：`ZLBENCH_TARGET_ALLOWLIST` 收敛可派发目标
+- 元数据地址拦截：`169.254.*` / `fe80::/10` / `metadata*` 一律拒绝
+- 命令注入防护：目标 URL 经 `isSafeUrlForShell` 白名单校验
 
-详见 [安全姿态](09-security.md)。
-
----
+详见 [安全](09-security.md)。
 
 ## 8. 与编排侧的集成
 
-### 8.1 cluster.zig（SSH 模式）
+SSH 模式（`cluster.zig`）：
 
 ```bash
 ./zig-out/bin/zlbench run -D -c 6000 http://192.168.2.148:8080/
 ```
 
-- `cluster.zig` 通过 SSH 向各节点派生 `zlbench` 子进程
-- 有 SSH 启动抖动，但免常驻部署
+`cluster.zig` 经 SSH 向各节点派生 `zlbench` 子进程：免常驻部署，代价是每轮 ssh 启动的时间抖动。
 
-### 8.2 agent_cluster.zig（Agent 模式）
+Agent 模式（`agent_cluster.zig`）：
 
 ```toml
 [cluster]
@@ -315,15 +285,10 @@ hosts = ["192.168.2.31", "192.168.2.32"]
 ./zig-out/bin/zlbench run -D -c 6000 http://192.168.2.148:8080/
 ```
 
-- `agent_cluster.zig` 通过 HTTP RPC 向常驻 Agent 派发
-- 消除 SSH 启动抖动，支持 T0 纳秒级齐发
-- 指标流式聚合：轮询各节点 `task/status`，加权合并
-
----
+- `agent_cluster.zig` 经 HTTP RPC 向常驻 Agent 派发，按 T0 齐发，省掉 ssh 拉起进程的抖动；
+  指标流式聚合：轮询各节点 `task/status` 加权合并
 
 ## 相关页面
 
-- 集群编排概览 → [分布式与集群](06-distributed-cluster.md)
-- 安全护栏 → [安全姿态](09-security.md)
-- 长驻部署 → [长驻部署](11-deployment.md)
-- 引擎内部机制 → [引擎内部机制深度解析](19-engine-internals.md)
+- 集群编排概览 → [分布式与集群](06-distributed-cluster.md)，安全护栏 → [安全](09-security.md)
+- 长驻部署 → [systemd 部署](11-deployment.md)，引擎内部 → [引擎内部机制](19-engine-internals.md)
