@@ -7,6 +7,7 @@ zlbench 的 REST API 接入性能门禁。
 
 `plugins/` 下四个目录：`nginx/`（反代与 Web 压测配置调优）、`envoy/`（Envoy 压测配置）、
 `generic_http/`（任意 HTTP 微服务接入）、`zlstack/`（AF_XDP / DPDK 内核旁路栈诊断）。
+目录总览、统一接入流程与新增 profile 约定见 [`plugins/README.md`](../../plugins/README.md)。
 
 ## 2. nginx 接入
 
