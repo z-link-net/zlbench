@@ -142,6 +142,7 @@ zlbench/
 │   └── gitlab-ci-perf-gate.yml        # GitLab CI 模板
 │
 ├── plugins/                           # 被测服务调优与接入说明
+│   ├── README.md                      # 总览、接入流程与新增 profile 约定
 │   ├── nginx/README.md
 │   ├── envoy/README.md
 │   ├── generic_http/README.md
