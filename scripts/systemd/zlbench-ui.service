@@ -1,0 +1,31 @@
+[Unit]
+Description=ZLBench web console and CI/CD gateway
+Documentation=https://github.com/z-link-net/zlbench
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=zlbench
+Group=zlbench
+WorkingDirectory=/var/lib/zlbench-ui
+StateDirectory=zlbench-ui
+# 默认回环：对外监听必须显式改 ZLBENCH_UI_HOST 并配 ZLBENCH_API_TOKEN，
+# 否则进程自身 fail-closed 起不来（策略只实现一次，单元不复制它）
+Environment=ZLBENCH_UI_HOST=127.0.0.1
+Environment=ZLBENCH_UI_PORT=8091
+Environment=ZLBENCH_JOB_STORE=/var/lib/zlbench-ui/jobs.jsonl
+EnvironmentFile=-/etc/zlbench/zlbench-ui.env
+ExecStart=/usr/local/bin/zlbench ui --host ${ZLBENCH_UI_HOST} --port ${ZLBENCH_UI_PORT}
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65535
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,41 @@
+stages:
+  - build
+  - test
+  - perf-gate
+
+performance_sla_gate:
+  stage: perf-gate
+  image: curlimages/curl:latest
+  variables:
+    ZLBENCH_HOST: "http://192.168.2.149:8091"
+    TARGET_URL: "http://192.168.2.148:8080/"
+  script:
+    - |
+      echo ">>> Triggering zlbench performance evaluation for commit ${CI_COMMIT_SHA}..."
+      HTTP_CODE=$(curl -s -o result.json -w "%{http_code}" \
+        -X POST "${ZLBENCH_HOST}/api/v1/benchmark" \
+        -H "Content-Type: application/json" \
+        -d "{
+          \"project\": \"${CI_PROJECT_NAME}\",
+          \"target_url\": \"${TARGET_URL}\",
+          \"scenario\": \"adaptive\",
+          \"concurrency\": 1000,
+          \"duration_s\": 15.0,
+          \"sla\": {
+            \"max_p99_ms\": 25.0,
+            \"min_qps\": 20000.0,
+            \"max_error_rate\": 0.05
+          }
+        }")
+      cat result.json
+      if [ "${HTTP_CODE}" -ne 200 ]; then
+        echo "FAIL: Performance regression detected! SLA threshold violated."
+        exit 1
+      fi
+  artifacts:
+    when: always
+    paths:
+      - result.json
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == "main"'
