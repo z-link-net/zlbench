@@ -340,3 +340,7 @@ SSH 发压端在 `zlbench version --json` 声明 `ssh_live_telemetry: 1` 时上�
 - Prometheus：`zlbench report result.json --prom metrics.prom`
 - Markdown 摘要：`zlbench report result.json --md summary.md`
 - Grafana Dashboard：`zlbench report --grafana-dashboard > dashboard.json`
+
+## 许可证
+
+Apache License 2.0
