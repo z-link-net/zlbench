@@ -1,7 +1,8 @@
 # zlbench
 
 > 状态：CURRENT（2026-12-11 源码核查）。`src/` 103 个 `.zig`、32,130 行；顶层测试 250 项命名
-> + 2 项匿名（静态声明数）；Wiki 24 页。
+>
+> - 2 项匿名（静态声明数）；Wiki 24 页。
 
 用 Zig 0.16 写的压测客户端。单个二进制，支持 HTTP/1.1、HTTP/2、HTTP/3（实验性）、
 WebSocket、gRPC；可以单机跑，也可以由一台控制机通过 agent 在多台发压机上同时起压。
@@ -157,7 +158,7 @@ zlbench/
 
 | 能力    | 现状                                                                                        | 限制                                                                                                           |
 | :------ | :------------------------------------------------------------------------------------------ | :------------------------------------------------------------------------------------------------------------- |
-| 协议    | HTTP/1.1、HTTP/2、WebSocket、gRPC 可用；H1/H2 经 nginx 集成门禁验证                         | HTTP/3 为实验性：手写 QPACK（静态表编码 + 动态表解码），只与 aioquic 做过静态表互操作冒烟，不纳入硬门禁 |
+| 协议    | HTTP/1.1、HTTP/2、WebSocket、gRPC 可用；H1/H2 经 nginx 集成门禁验证                         | HTTP/3 为实验性：手写 QPACK（静态表编码 + 动态表解码），只与 aioquic 做过静态表互操作冒烟，不纳入硬门禁        |
 | 双栈    | IPv4/IPv6 原生套接字，支持 `[::1]` 字面量与 DNS 双栈解析                                    | 用 `-4`/`-6`/`--ipv4`/`--ipv6` 指定偏好                                                                        |
 | 事务链  | 步骤解析与 JSON 字段提取已在 `scenarios/transaction.zig` 实现                               | 未接入执行引擎：`zlbench transaction` 等价于单请求 `run`，传 `{"steps":...}` 会被 fail-closed 拒绝（退出码 2） |
 | 分布式  | 两种模式：agent 常驻进程 RPC 调度；或 SSH 拉进程。T0 屏障用墙钟给各发压端下发同一个发射时刻 | 聚合 QPS/分位为各节点窗口值的加权合并，是近似值，非全局重算（`cluster.zig` 注释已标注）                        |
@@ -233,71 +234,6 @@ ZLBENCH_API_TOKEN=<token> zlbench ui --port 8091 --host 0.0.0.0
 #    可用 H3_CONNECTIONS / H3_STREAMS / H3_DURATION / H3_WARMUP 覆盖；
 #    H3_BASELINE_CHECK=1 时用刚生成的基线做 fail-closed 回归门禁
 ```
-
----
-
-## CI 集成
-
-外部项目在自己的流水线里调 `POST /api/v1/benchmark`，用返回码判断是否放行。
-
-### cURL 门禁脚本（`ci/curl_perf_gate.sh`）
-
-```bash
-# 语法: bash ci/curl_perf_gate.sh <项目名> <目标URL> <并发数> <持续时间s> <P99延迟上限ms>
-ZLBENCH_HOST="http://192.0.2.11:8091" bash ci/curl_perf_gate.sh \
-  payment-service http://192.0.2.10:8080/pay 2000 10 20
-```
-
-P99 超过上限或 QPS 不达标时，接口返回 `HTTP 412`，脚本退出码 `2`，调用方据此中断流水线。
-
-### GitHub Actions（`ci/github-action-perf-gate.yml`）
-
-```yaml
-name: Performance SLA Gate
-on: [pull_request]
-
-jobs:
-  zlbench-gate:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Trigger ZLBench Performance Gate
-        run: |
-          RESP=$(curl -s -w "\n%{http_code}" -X POST http://192.0.2.11:8091/api/v1/benchmark \
-            -H "Content-Type: application/json" \
-            -d '{
-              "project": "${{ github.repository }}",
-              "url": "http://192.0.2.10:8080/",
-              "concurrency": 2000,
-              "duration_s": 10,
-              "sla_p99_ms": 20
-            }')
-          HTTP_CODE=$(echo "$RESP" | tail -n1)
-          if [ "$HTTP_CODE" -ne 200 ]; then
-            echo "Performance SLA gate failed (HTTP $HTTP_CODE)"
-            exit 1
-          fi
-```
-
-### GitLab CI（`ci/gitlab-ci-perf-gate.yml`）
-
-```yaml
-performance-gate:
-  stage: test
-  image: curlimages/curl:latest
-  script:
-    - |
-      curl -f -s -X POST http://192.0.2.11:8091/api/v1/benchmark \
-        -H "Content-Type: application/json" \
-        -d '{
-          "project": "'"$CI_PROJECT_NAME"'",
-          "url": "http://192.0.2.10:8080/",
-          "concurrency": 1000,
-          "duration_s": 10,
-          "sla_p99_ms": 20
-        }'
-```
-
----
 
 ## systemd 长驻部署
 
