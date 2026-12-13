@@ -62,7 +62,7 @@ summary（`All N tests passed` 或失败计数）与退出码为准，不看单�
 | `h3_interop_smoke.sh` + `h3_aioquic_server.py` | HTTP/3 与 aioquic 互操作（需 Python，不入门禁） |
 | `install_zlbench_units.sh` | systemd 单元安装（见 [部署](11-deployment.md)） |
 
-`ci/` 下另有 `curl_perf_gate.sh` 与 GitHub/GitLab 模板。本仓库自身流水线见
+`ci/` 目录已移除；CI 集成请由流水线直接调用 `POST /api/v1/benchmark`。本仓库自身流水线见
 [CI/CD 集成](10-cicd-integration.md) §8。
 
 ## 4. 扩展点：改哪里

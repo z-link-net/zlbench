@@ -51,17 +51,19 @@ ZLBENCH_API_TOKEN=<token> ./zig-out/bin/zlbench ui --port 8091 --host 0.0.0.0   
 - 同一时刻只允许一个压测作业，已有作业在跑时提交返回 429。
 - `ZLBENCH_MAX_CONCURRENT`（默认 64）限制并发客户端连接数，超过直接回 429。
 
-## 3. cURL 门禁（`ci/curl_perf_gate.sh`）
+## 3. cURL 门禁
+
+原 `ci/curl_perf_gate.sh` 已随 `ci/` 目录移除，流水线直接调用 REST 端点：
 
 ```bash
-# 语法: bash ci/curl_perf_gate.sh <项目名> <目标URL> <并发数> <时长s> <P99上限ms>
-ZLBENCH_HOST="http://192.168.2.149:8091" bash ci/curl_perf_gate.sh \
-  payment-service http://192.168.2.148:8080/pay 2000 10 20
+curl -s -o /dev/null -w '%{http_code}\n' -X POST "$ZLBENCH_HOST/api/v1/benchmark" \
+  -H 'Content-Type: application/json' \
+  -d '{"project":"payment-service","url":"http://192.168.2.148:8080/pay","concurrency":2000,"duration_s":10,"sla_p99_ms":20}'
 ```
 
-P99 超过上限或 QPS 不达标时，zlbench 返回 412，脚本退出码 2，流水线中断。
+P99 超过上限或 QPS 不达标时，zlbench 返回 412，调用方据此中断流水线。
 
-## 4. GitHub Actions 模板（`ci/github-action-perf-gate.yml`）
+## 4. GitHub Actions 示例
 
 在项目里建 `.github/workflows/perf-gate.yml`：
 
@@ -88,7 +90,7 @@ jobs:
 
 配了 `ZLBENCH_API_TOKEN` 时，POST 需带 `-H "Authorization: Bearer <token>"`。
 
-## 5. GitLab CI 模板（`ci/gitlab-ci-perf-gate.yml`）
+## 5. GitLab CI 示例
 
 ```yaml
 performance-gate:

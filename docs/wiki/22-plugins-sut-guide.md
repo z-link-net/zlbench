@@ -167,10 +167,13 @@ curl -X POST http://<zlbench-host>:8091/api/v1/benchmark \
 
 ### 4.2 便携式 cURL 门禁
 
+仓库不再附带 `ci/curl_perf_gate.sh`，直接调用同一端点即可：
+
 ```bash
-# 语法: bash ci/curl_perf_gate.sh <项目名> <URL> <并发> <时长s> <P99上限ms>
-ZLBENCH_HOST="http://<zlbench>:8091" bash ci/curl_perf_gate.sh \
-  my-service http://<service>:8080/ 1000 10 20
+curl -s -o /dev/null -w '%{http_code}\n' -X POST "$ZLBENCH_HOST/api/v1/benchmark" \
+  -H 'Content-Type: application/json' \
+  -d '{"project":"my-service","url":"http://<service>:8080/","concurrency":1000,"duration_s":10,"sla_p99_ms":20}'
+# 200 = PASS；412 = FAIL
 ```
 
 ### 4.3 GitHub Actions 模板

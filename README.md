@@ -136,11 +136,6 @@ zlbench/
 │   ├── h3_interop_smoke.sh            # H3 与 aioquic 的互操作冒烟（非门禁）
 │   └── h3_aioquic_server.py           # 上述冒烟用的 aioquic 服务端
 │
-├── ci/                                # 外部项目 CI 集成
-│   ├── curl_perf_gate.sh              # cURL 门禁脚本
-│   ├── github-action-perf-gate.yml    # GitHub Actions 模板
-│   └── gitlab-ci-perf-gate.yml        # GitLab CI 模板
-│
 ├── plugins/                           # 被测服务调优与接入说明
 │   ├── README.md                      # 总览、接入流程与新增 profile 约定
 │   ├── nginx/README.md

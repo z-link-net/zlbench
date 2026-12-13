@@ -26,7 +26,7 @@
         ↓
 4. 本地看结果，或经 REST API 做 SLA 门禁（200 PASS / 412 FAIL）
         ↓
-5. 接入 CI：ci/curl_perf_gate.sh 或 GitHub/GitLab 模板
+5. 接入 CI：在流水线里直接调用 `POST /api/v1/benchmark`（200 PASS / 412 FAIL）
 ```
 
 ## 3. 三种压测接入方式
@@ -71,13 +71,16 @@ curl -s -w '\n%{http_code}\n' -X POST http://<zlbench>:8091/api/v1/benchmark \
 长场景（soak / ladder / WebUI 面板）使用异步接口：
 `POST /api/v1/jobs` → 轮询 `GET /api/v1/jobs/{id}`。
 
-### 3.3 现成 CI 模板
+### 3.3 CI 集成
 
-| 模板 | 用法 |
-|---|---|
-| [`../ci/curl_perf_gate.sh`](../ci/curl_perf_gate.sh) | `ZLBENCH_HOST=... bash ci/curl_perf_gate.sh <项目> <URL> <并发> <时长s> <P99上限ms>` |
-| [`../ci/github-action-perf-gate.yml`](../ci/github-action-perf-gate.yml) | GitHub Actions 性能门禁模板 |
-| [`../ci/gitlab-ci-perf-gate.yml`](../ci/gitlab-ci-perf-gate.yml) | GitLab CI 性能门禁模板 |
+仓库不再附带 CI 脚本/模板（原 `ci/` 目录已移除）。流水线直接调用 REST 门禁：
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' -X POST "$ZLBENCH_HOST/api/v1/benchmark" \
+  -H 'Content-Type: application/json' \
+  -d '{"project":"my-service","url":"http://<service>:8080/","concurrency":1000,"duration_s":10,"sla_p99_ms":20}'
+# 200 = PASS；412 = FAIL，按此中断流水线
+```
 
 ## 4. 各 Profile 要点
 
