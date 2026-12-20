@@ -106,6 +106,11 @@ pub fn handleClient(allocator: std.mem.Allocator, fd: c_int) !void {
             try sendClusterNodesJson(allocator, fd);
             return;
         } else if (std.mem.eql(u8, raw_path, "/api/v1/jobs/import") or std.mem.eql(u8, raw_path, "/api/jobs/import")) {
+            // 导入会写入任务历史与持久化存储，必须与 POST 写端点一致做鉴权
+            if (!authorized(req)) {
+                try sendJsonResponse(fd, 401, "{\"status\":\"error\",\"message\":\"unauthorized\"}");
+                return;
+            }
             try handleJobImport(allocator, fd, req);
             return;
         } else if (std.mem.eql(u8, raw_path, "/api/v1/jobs") or std.mem.eql(u8, raw_path, "/api/jobs")) {

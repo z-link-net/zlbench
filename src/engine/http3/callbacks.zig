@@ -48,6 +48,12 @@ pub fn onCryptoData(ctx: ?*anyopaque, conn: *NativeConnection, level: CryptoLeve
             );
             handshake_diag.log(self.id, "client_finished_submitted", client_fin.len, 0);
         },
+        .application => {
+            // 后握手 CRYPTO（NewSessionTicket 等）：解析并缓存票据，失败不杀连接。
+            self.tls.processPostHandshakeCrypto(data) catch {
+                swallowed.note(.post_handshake_crypto);
+            };
+        },
     }
 }
 
