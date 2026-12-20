@@ -1,4 +1,4 @@
-import { addLog, escapeHtml, metric, writeApi } from './core.js';
+import { addLog, apiFetch, escapeHtml, metric, writeApi } from './core.js';
 import { fetchJobEvidence, renderEndpointTable, summarizeJobEvidence, terminalEndpoints } from './endpoints.js';
 import { onLanguageChange, t } from './i18n.js';
 import { state } from './state.js';
@@ -11,7 +11,7 @@ export async function fetchJobs() {
   if (state.historyLoading) return;
   state.historyLoading = true;
   try {
-    const resp = await fetch('/api/v1/jobs', { signal: AbortSignal.timeout(3000) });
+    const resp = await apiFetch('/api/v1/jobs', { signal: AbortSignal.timeout(3000) });
     if (!resp.ok) throw new Error(resp.status);
     const body = await resp.text();
     if (!state.historyFailed && body === state.historyResponse) return;
@@ -179,7 +179,7 @@ async function reviewSoak(jobId) {
   panel.scrollIntoView({block: 'nearest'});
   try {
     const path = '/api/v1/jobs/' + encodeURIComponent(jobId) + '/soak';
-    const response = await fetch(path, {signal: AbortSignal.timeout(3000)});
+    const response = await apiFetch(path, {signal: AbortSignal.timeout(3000)});
     if (!response.ok) throw new Error(response.status);
     const report = await response.json();
     if (soakReportId !== jobId) return;

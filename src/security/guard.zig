@@ -12,6 +12,7 @@
 const std = @import("std");
 const c = @cImport({
     @cInclude("stdlib.h");
+    @cInclude("arpa/inet.h");
 });
 
 pub const Target = struct {
@@ -82,19 +83,73 @@ pub fn parseTarget(url: []const u8) ?Target {
     return .{ .scheme = scheme, .host = host, .port = port };
 }
 
+fn parseIpv4Literal(host: []const u8) ?[4]u8 {
+    var out: [4]u8 = undefined;
+    var it = std.mem.splitScalar(u8, host, '.');
+    var i: usize = 0;
+    while (it.next()) |part| {
+        if (i >= out.len or part.len == 0 or part.len > 3) return null;
+        var value: u16 = 0;
+        for (part) |ch| {
+            if (ch < '0' or ch > '9') return null;
+            value = value * 10 + (ch - '0');
+            if (value > 255) return null;
+        }
+        out[i] = @intCast(value);
+        i += 1;
+    }
+    if (i != out.len) return null;
+    return out;
+}
+
+fn isLinkLocalOrMetadataV4(ip: [4]u8) bool {
+    if (ip[0] == 169 and ip[1] == 254) return true;
+    if (ip[0] == 100 and ip[1] == 100 and ip[2] == 100 and ip[3] == 200) return true;
+    return false;
+}
+
+fn isMetadataOrLinkLocalV6(host: []const u8) bool {
+    var raw = host;
+    if (std.mem.startsWith(u8, raw, "[") and std.mem.endsWith(u8, raw, "]")) {
+        raw = raw[1 .. raw.len - 1];
+    }
+    var zbuf: [64]u8 = undefined;
+    if (raw.len == 0 or raw.len >= zbuf.len) return false;
+    @memcpy(zbuf[0..raw.len], raw);
+    zbuf[raw.len] = 0;
+    var addr: c.in6_addr = undefined;
+    if (c.inet_pton(c.AF_INET6, &zbuf, &addr) != 1) return false;
+    const bytes: *const [16]u8 = @ptrCast(&addr);
+    if (bytes[0] == 0xFE and (bytes[1] & 0xC0) == 0x80) return true;
+    const aws_metadata = [_]u8{ 0xFD, 0x00, 0x0E, 0xC2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x54 };
+    if (std.mem.eql(u8, bytes, &aws_metadata)) return true;
+    const v4_mapped = bytes[0] == 0 and bytes[1] == 0 and bytes[2] == 0 and bytes[3] == 0 and bytes[4] == 0 and
+        bytes[5] == 0 and bytes[6] == 0 and bytes[7] == 0 and bytes[8] == 0 and bytes[9] == 0 and
+        bytes[10] == 0xFF and bytes[11] == 0xFF;
+    const v4_compatible = bytes[0] == 0 and bytes[1] == 0 and bytes[2] == 0 and bytes[3] == 0 and bytes[4] == 0 and
+        bytes[5] == 0 and bytes[6] == 0 and bytes[7] == 0 and bytes[8] == 0 and bytes[9] == 0 and
+        bytes[10] == 0 and bytes[11] == 0;
+    if ((v4_mapped or v4_compatible) and isLinkLocalOrMetadataV4(.{ bytes[12], bytes[13], bytes[14], bytes[15] })) return true;
+    const nat64 = bytes[0] == 0x00 and bytes[1] == 0x64 and bytes[2] == 0xFF and bytes[3] == 0x9B and
+        bytes[4] == 0 and bytes[5] == 0 and bytes[6] == 0 and bytes[7] == 0 and
+        bytes[8] == 0 and bytes[9] == 0 and bytes[10] == 0 and bytes[11] == 0;
+    if (nat64 and isLinkLocalOrMetadataV4(.{ bytes[12], bytes[13], bytes[14], bytes[15] })) return true;
+    return false;
+}
+
 /// 云元数据服务 / IPv4、IPv6 链路本地地址：SSRF 的首选目标，永远拒绝。
 pub fn isMetadataOrLinkLocal(host: []const u8) bool {
-    if (std.mem.startsWith(u8, host, "169.254.")) return true;
-    if (std.ascii.eqlIgnoreCase(host, "metadata.google.internal")) return true;
-    if (std.ascii.eqlIgnoreCase(host, "metadata")) return true;
-    if (std.ascii.eqlIgnoreCase(host, "fd00:ec2::254")) return true;
-    // fe80::/10 → 前三字符 fe8..feb
-    if (host.len >= 3) {
-        const p = host[0..3];
-        if (std.ascii.eqlIgnoreCase(p, "fe8") or std.ascii.eqlIgnoreCase(p, "fe9") or
-            std.ascii.eqlIgnoreCase(p, "fea") or std.ascii.eqlIgnoreCase(p, "feb")) return true;
+    const canonical = std.mem.trimEnd(u8, host, ".");
+    if (std.ascii.eqlIgnoreCase(canonical, "metadata.google.internal")) return true;
+    if (std.ascii.eqlIgnoreCase(canonical, "metadata")) return true;
+    var ipv4_raw = canonical;
+    if (std.mem.startsWith(u8, ipv4_raw, "[") and std.mem.endsWith(u8, ipv4_raw, "]")) {
+        ipv4_raw = ipv4_raw[1 .. ipv4_raw.len - 1];
     }
-    return false;
+    if (parseIpv4Literal(ipv4_raw)) |ip| {
+        if (isLinkLocalOrMetadataV4(ip)) return true;
+    }
+    return isMetadataOrLinkLocalV6(canonical);
 }
 
 fn hostMatches(entry: []const u8, host: []const u8) bool {
@@ -220,4 +275,13 @@ test "isLoopbackBind: 只有显式回环才算安全" {
     try std.testing.expect(!isLoopbackBind(""));
     try std.testing.expect(!isLoopbackBind("192.168.2.148"));
     try std.testing.expect(!isLoopbackBind("bench-node-1"));
+}
+
+test "checkTarget: canonicalized and mapped metadata endpoints are blocked" {
+    try std.testing.expectEqual(Verdict.metadata_endpoint, checkTarget("http://[::ffff:169.254.169.254]/", ""));
+    try std.testing.expectEqual(Verdict.metadata_endpoint, checkTarget("http://[::ffff:a9fe:a9fe]/", ""));
+    try std.testing.expectEqual(Verdict.metadata_endpoint, checkTarget("http://[0:0:0:0:0:ffff:169.254.169.254]/", ""));
+    try std.testing.expectEqual(Verdict.metadata_endpoint, checkTarget("http://metadata.google.internal./", ""));
+    try std.testing.expectEqual(Verdict.metadata_endpoint, checkTarget("http://metadata./", ""));
+    try std.testing.expectEqual(Verdict.metadata_endpoint, checkTarget("http://[fd00:ec2::254]/", ""));
 }

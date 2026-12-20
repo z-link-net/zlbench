@@ -189,6 +189,12 @@ pub fn authorized(req: []const u8) bool {
     return security.tokenEquals(http_util.g_api_token, std.mem.trim(u8, tok, " "));
 }
 
+pub fn requiresAuthForGet(path: []const u8) bool {
+    return std.mem.startsWith(u8, path, "/api/") or
+        std.mem.eql(u8, path, "/metrics") or
+        std.mem.eql(u8, path, "/ws/realtime");
+}
+
 pub fn sendHtmlResponse(fd: c_int, content: []const u8, is_head: bool) !void {
     var header_buf: [256]u8 = undefined;
     const header = try std.fmt.bufPrint(&header_buf, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{content.len});
@@ -286,6 +292,16 @@ test "http_util: authorized enforces token only when configured" {
     try std.testing.expect(authorized("POST /api/jobs HTTP/1.1\r\nX-API-Token: s3cret\r\n\r\n"));
     try std.testing.expect(!authorized("POST /api/jobs HTTP/1.1\r\nAuthorization: Bearer wrong\r\n\r\n"));
     try std.testing.expect(!authorized("POST /api/jobs HTTP/1.1\r\n\r\n"));
+}
+
+test "http_util: requiresAuthForGet covers API, metrics and websocket only" {
+    try std.testing.expect(http_util.requiresAuthForGet("/api/status"));
+    try std.testing.expect(http_util.requiresAuthForGet("/api/export"));
+    try std.testing.expect(http_util.requiresAuthForGet("/api/v1/jobs/job-1/summary.md"));
+    try std.testing.expect(http_util.requiresAuthForGet("/metrics"));
+    try std.testing.expect(http_util.requiresAuthForGet("/ws/realtime"));
+    try std.testing.expect(!http_util.requiresAuthForGet("/"));
+    try std.testing.expect(!http_util.requiresAuthForGet("/assets/app.js"));
 }
 
 test "http_util: static asset routing blocks traversal and maps content types" {

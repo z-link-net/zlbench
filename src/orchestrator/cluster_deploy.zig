@@ -263,7 +263,9 @@ pub fn runClusterDeploy(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, opt
         try argv.append(allocator, "-o");
         try argv.append(allocator, "BatchMode=yes");
         try argv.append(allocator, "-o");
-        try argv.append(allocator, "StrictHostKeyChecking=no");
+        var hk_buf: [40]u8 = undefined;
+        const hk_arg = std.fmt.bufPrint(&hk_buf, "StrictHostKeyChecking={s}", .{remote_exec.normalizeHostKeyPolicy(zl_cfg.cluster.host_key_policy)}) catch "StrictHostKeyChecking=accept-new";
+        try argv.append(allocator, hk_arg);
         try argv.append(allocator, local_bin);
 
         var dest_buf: [128]u8 = undefined;

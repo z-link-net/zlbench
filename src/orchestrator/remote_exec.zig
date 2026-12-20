@@ -30,7 +30,7 @@ pub fn isSafeUrlForShell(s: []const u8) bool {
 }
 
 pub const SshOpts = struct {
-    host_key_policy: []const u8 = "no",
+    host_key_policy: []const u8 = "accept-new",
     cancel_requested: ?*const std.atomic.Value(bool) = null,
     timeout_s: ?u16 = null,
     stderr_observer: ?StderrObserver = null,
@@ -57,11 +57,11 @@ const clock_watcher = "printf 'ZLBENCH_CLOCK_READY\\n' >&2; " ++
     "case \"$request\" in clock-[0-9]*) stamp=$(date +%s%N) && " ++
     "printf 'ZLBENCH_CLOCK_REPLY %s %s\\n' \"$request\" \"$stamp\" >&2;; esac; done; ";
 
-/// 只接受 ssh 合法取值；未知值回落 "no"（保持历史行为，不让拼写错误变成连不上）
+/// 只接受 ssh 合法取值；未知值回落 "accept-new"（fail-closed 到 TOFU 而非跳过校验）
 pub fn normalizeHostKeyPolicy(policy: []const u8) []const u8 {
     const known = [_][]const u8{ "no", "accept-new", "yes", "strict" };
     for (known) |k| if (std.mem.eql(u8, k, policy)) return policy;
-    return "no";
+    return "accept-new";
 }
 
 /// 通过 SSH 执行远端命令并收集 stdout/stderr
@@ -92,7 +92,7 @@ pub fn execSsh(
     try argv.append(allocator, "BatchMode=yes");
     try argv.append(allocator, "-o");
     var hk_buf: [40]u8 = undefined;
-    const hk_arg = std.fmt.bufPrint(&hk_buf, "StrictHostKeyChecking={s}", .{normalizeHostKeyPolicy(opts.host_key_policy)}) catch "StrictHostKeyChecking=no";
+    const hk_arg = std.fmt.bufPrint(&hk_buf, "StrictHostKeyChecking={s}", .{normalizeHostKeyPolicy(opts.host_key_policy)}) catch "StrictHostKeyChecking=accept-new";
     try argv.append(allocator, hk_arg);
     try argv.append(allocator, host);
     if (opts.cancel_requested) |cancel| {
@@ -462,8 +462,8 @@ test "remote_exec: normalizeHostKeyPolicy keeps ssh vocabulary and falls back on
     for ([_][]const u8{ "no", "accept-new", "yes", "strict" }) |k| {
         try std.testing.expectEqualStrings(k, normalizeHostKeyPolicy(k));
     }
-    try std.testing.expectEqualStrings("no", normalizeHostKeyPolicy("yes; rm -rf /"));
-    try std.testing.expectEqualStrings("no", normalizeHostKeyPolicy(""));
+    try std.testing.expectEqualStrings("accept-new", normalizeHostKeyPolicy("yes; rm -rf /"));
+    try std.testing.expectEqualStrings("accept-new", normalizeHostKeyPolicy(""));
 }
 
 test "remote_exec: streaming telemetry preserves diagnostics and the final stdout" {

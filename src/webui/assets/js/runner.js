@@ -1,5 +1,5 @@
 import { drawChart, resetChart } from './chart.js';
-import { addLog, metric, renderConnectionStatus, writeApi } from './core.js';
+import { addLog, apiFetch, metric, renderConnectionStatus, writeApi } from './core.js';
 import { renderEndpointTable, showEndpointResults, showLiveEndpoints } from './endpoints.js';
 import { fetchJobs } from './history.js';
 import { t } from './i18n.js';
@@ -9,7 +9,7 @@ import { state } from './state.js';
 export async function loadSoakPreset() {
   const feedback = document.getElementById('scenario-feedback');
   try {
-    const response = await fetch('/api/scenarios', { signal: AbortSignal.timeout(3000) });
+    const response = await apiFetch('/api/scenarios', { signal: AbortSignal.timeout(3000) });
     if (!response.ok) throw new Error(response.status);
     const { soak } = await response.json();
     if (document.getElementById('scenario').value !== 'soak') return;

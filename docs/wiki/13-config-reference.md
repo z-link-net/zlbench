@@ -29,7 +29,7 @@
 | `agent_mode` | bool | `false` | true=Agent RPC 派发（`task/dispatch`），false=SSH 即时派生（见 [分布式](06-distributed-cluster.md)） |
 | `agent_port` | int | `9091` | Agent RPC 端口。`<1`/`>65535` → `InvalidPort` |
 | `sha_check` | bool | `true` | 分发前远端构建 sha 一致性门（fail-closed）；仅开发机自证场景可关闭 |
-| `host_key_policy` | string | `"no"` | ssh `StrictHostKeyChecking`：`no` \| `accept-new` \| `yes` \| `strict`；未知值回落 `no` |
+| `host_key_policy` | string | `"accept-new"` | ssh `StrictHostKeyChecking`：`no` \| `accept-new` \| `yes` \| `strict`；未知值回落 `accept-new` |
 
 ### `[[cluster.generators]]`：发压机与多 VIP（6-IP 打流）
 

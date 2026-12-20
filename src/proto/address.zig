@@ -1,6 +1,7 @@
 //! 地址解析：IPv4/IPv6 双栈 DNS 与 sockaddr 转换。
 const std = @import("std");
 const time = @import("../stats/time.zig");
+const guard = @import("../security/guard.zig");
 
 pub const c = @cImport({
     @cInclude("arpa/inet.h");
@@ -105,12 +106,14 @@ pub fn resolveHostDualStack(allocator: std.mem.Allocator, raw_host: []const u8, 
     // 1. 尝试直接作为 IPv4 字面量解析
     var lit4: c.in_addr = undefined;
     if (c.inet_pton(c.AF_INET, host_z.ptr, &lit4) == 1) {
+        if (guard.isMetadataOrLinkLocal(host)) return error.MetadataEndpointBlocked;
         return .{ .ip = try allocator.dupe(u8, host), .family = .ipv4 };
     }
 
     // 2. 尝试直接作为 IPv6 字面量解析
     var lit6: c.in6_addr = undefined;
     if (c.inet_pton(c.AF_INET6, host_z.ptr, &lit6) == 1) {
+        if (guard.isMetadataOrLinkLocal(host)) return error.MetadataEndpointBlocked;
         return .{ .ip = try allocator.dupe(u8, host), .family = .ipv6 };
     }
 
@@ -150,12 +153,14 @@ pub fn resolveHostDualStack(allocator: std.mem.Allocator, raw_host: []const u8, 
         const p = c.inet_ntop(c.AF_INET6, @ptrCast(@constCast(&sa6.sin6_addr)), &out, out.len);
         if (p == null) return error.DnsResolutionFailed;
         const s = std.mem.span(@as([*c]const u8, @ptrCast(p)));
+        if (guard.isMetadataOrLinkLocal(s)) return error.MetadataEndpointBlocked;
         return .{ .ip = try allocator.dupe(u8, s), .family = .ipv6 };
     } else {
         const sa4: *const c.sockaddr_in = @ptrCast(@alignCast(ai.ai_addr));
         const p = c.inet_ntop(c.AF_INET, @ptrCast(@constCast(&sa4.sin_addr)), &out, out.len);
         if (p == null) return error.DnsResolutionFailed;
         const s = std.mem.span(@as([*c]const u8, @ptrCast(p)));
+        if (guard.isMetadataOrLinkLocal(s)) return error.MetadataEndpointBlocked;
         return .{ .ip = try allocator.dupe(u8, s), .family = .ipv4 };
     }
 }
@@ -171,11 +176,13 @@ pub fn parseIpLiteralOnly(allocator: std.mem.Allocator, raw_host: []const u8) !?
 
     var lit4: c.in_addr = undefined;
     if (c.inet_pton(c.AF_INET, host_z.ptr, &lit4) == 1) {
+        if (guard.isMetadataOrLinkLocal(host)) return error.MetadataEndpointBlocked;
         return .{ .ip = try allocator.dupe(u8, host), .family = .ipv4 };
     }
 
     var lit6: c.in6_addr = undefined;
     if (c.inet_pton(c.AF_INET6, host_z.ptr, &lit6) == 1) {
+        if (guard.isMetadataOrLinkLocal(host)) return error.MetadataEndpointBlocked;
         return .{ .ip = try allocator.dupe(u8, host), .family = .ipv6 };
     }
 
@@ -222,6 +229,10 @@ fn resolveAWithZlstack(
     const ip_buf = try std.fmt.allocPrint(allocator, "{d}.{d}.{d}.{d}", .{
         addrs[0][0], addrs[0][1], addrs[0][2], addrs[0][3],
     });
+    if (guard.isMetadataOrLinkLocal(ip_buf)) {
+        allocator.free(ip_buf);
+        return error.MetadataEndpointBlocked;
+    }
     return .{ .ip = ip_buf, .family = .ipv4 };
 }
 
@@ -258,6 +269,7 @@ fn resolveAaaaWithZlstack(
     const p = c.inet_ntop(c.AF_INET6, @ptrCast(&addrs[0]), &out, out.len);
     if (p == null) return error.DnsResolutionFailed;
     const s = std.mem.span(@as([*c]const u8, @ptrCast(p)));
+    if (guard.isMetadataOrLinkLocal(s)) return error.MetadataEndpointBlocked;
     return .{ .ip = try allocator.dupe(u8, s), .family = .ipv6 };
 }
 
@@ -346,4 +358,11 @@ test "address: parseIpLiteralOnly identifies literals without DNS" {
 
     try std.testing.expectEqual(@as(?ResolvedHost, null), try parseIpLiteralOnly(allocator, "example.com"));
     try std.testing.expectEqual(@as(?ResolvedHost, null), try parseIpLiteralOnly(allocator, "localhost"));
+}
+
+test "address: resolution blocks metadata and link-local literals" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(error.MetadataEndpointBlocked, resolveHostDualStack(allocator, "169.254.169.254", false));
+    try std.testing.expectError(error.MetadataEndpointBlocked, resolveHostDualStack(allocator, "[::ffff:169.254.169.254]", true));
+    try std.testing.expectError(error.MetadataEndpointBlocked, parseIpLiteralOnly(allocator, "169.254.169.254"));
 }

@@ -121,9 +121,9 @@ pub fn startServer(allocator: std.mem.Allocator, host: []const u8, port: u16, zl
         break :blk DEFAULT_MAX_CONCURRENT;
     };
     if (http_util.g_api_token.len == 0) {
-        std.debug.print("Security:           ZLBENCH_API_TOKEN 未设置 —— 仅回环可达，POST /api/* 无鉴权\n", .{});
+        std.debug.print("Security:           ZLBENCH_API_TOKEN 未设置 —— 仅回环可达，/api/* 无鉴权\n", .{});
     } else {
-        std.debug.print("Security:           Bearer token auth ENABLED (POST /api/* requires Authorization header)\n", .{});
+        std.debug.print("Security:           Bearer token auth ENABLED (/api/* requires Authorization header)\n", .{});
     }
     const allowlist = security.envAllowlist();
     if (allowlist.len == 0) {

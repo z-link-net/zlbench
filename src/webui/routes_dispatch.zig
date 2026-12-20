@@ -21,6 +21,7 @@ const c = @cImport({
 });
 
 const authorized = http_util.authorized;
+const requiresAuthForGet = http_util.requiresAuthForGet;
 const contentTypeForPath = http_util.contentTypeForPath;
 const loadHtmlFromAssets = http_util.loadHtmlFromAssets;
 const loadStaticAsset = http_util.loadStaticAsset;
@@ -96,7 +97,16 @@ pub fn handleClient(allocator: std.mem.Allocator, fd: c_int) !void {
                 try sendNotFound(fd);
             }
             return;
-        } else if (std.mem.startsWith(u8, raw_path, "/api/status")) {
+        }
+        if (requiresAuthForGet(raw_path) and !authorized(req)) {
+            if (std.mem.startsWith(u8, raw_path, "/api/status")) {
+                try sendJsonResponse(fd, 200, "{\"running\":false,\"stopping\":false,\"auth_required\":true,\"job_id\":\"\",\"latest_job_id\":\"\",\"live_endpoints\":[]}");
+            } else {
+                try sendJsonResponse(fd, 401, "{\"status\":\"error\",\"message\":\"unauthorized\"}");
+            }
+            return;
+        }
+        if (std.mem.startsWith(u8, raw_path, "/api/status")) {
             try sendStatusJson(allocator, fd);
             return;
         } else if (std.mem.eql(u8, raw_path, "/api/scenarios")) {

@@ -11,6 +11,13 @@ export function metric(value, digits, suffix = '') {
   return Number.isFinite(value) ? value.toFixed(digits) + suffix : '—';
 }
 
+export function apiFetch(path, options = {}) {
+  const headers = new Headers(options.headers);
+  const token = document.getElementById('api-token').value.trim();
+  if (token) headers.set('Authorization', 'Bearer ' + token);
+  return fetch(path, { ...options, headers, redirect: 'error' });
+}
+
 export function writeApi(path, options) {
   const headers = new Headers(options.headers);
   const token = document.getElementById('api-token').value.trim();
