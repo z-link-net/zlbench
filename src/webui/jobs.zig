@@ -284,72 +284,21 @@ pub fn fillJobFromRecord(j: *BenchmarkJob, r: *const job_store.Record) bool {
     return true;
 }
 
-const BaselineChange = enum { pin, unpin };
-var baseline_lock: FutexMutex = .{};
-
-fn baselinePath(allocator: std.mem.Allocator) ![]u8 {
+/// 基线归档路径：与 jobStorePath 同目录，文件名加 `.baselines.json` 后缀。
+/// 基线 pin/unpin/快照已拆到 jobs_baseline.zig（单向依赖本文件）；
+/// 读改写锁保留在本文件，避免新文件引入新的模块级可变状态。
+pub fn baselinePath(allocator: std.mem.Allocator) ![]u8 {
     return std.fmt.allocPrint(allocator, "{s}.baselines.json", .{jobStorePath()});
 }
 
-pub fn loadBaselines(allocator: std.mem.Allocator) ![]job_store.Record {
-    const path = try baselinePath(allocator);
-    defer allocator.free(path);
-    return job_store.loadBaselines(allocator, path);
-}
+/// 基线归档读改写互斥锁（jobs_baseline.zig 的 pin/unpin/snapshot 共用）。
+pub var baseline_lock: FutexMutex = .{};
 
-/// 调用方拥有快照 arena。
-pub fn snapshotJob(allocator: std.mem.Allocator, id: []const u8) !?BenchmarkJob {
-    {
-        global_ui_state.lock.lock();
-        defer global_ui_state.lock.unlock();
-        for (global_ui_state.jobs[0..global_ui_state.job_count]) |*job| {
-            if (!std.mem.eql(u8, job.id(), id)) continue;
-            var snapshot = job.*;
-            inline for (.{ "endpoint_json", "run_config_json", "soak_json" }) |field| {
-                if (@field(job, field)) |json| @field(snapshot, field) = try allocator.dupe(u8, json);
-            }
-            return snapshot;
-        }
-    }
-    const records = try loadBaselines(allocator);
-    defer job_store.freeRecords(allocator, records);
-    for (records) |*record| {
-        if (!std.mem.eql(u8, record.job_id, id)) continue;
-        var snapshot: BenchmarkJob = .{};
-        if (!fillJobFromRecord(&snapshot, record)) return error.InvalidBaseline;
-        inline for (.{ "endpoint_json", "run_config_json", "soak_json" }) |field| {
-            if (@field(record, field)) |json| @field(snapshot, field) = try allocator.dupe(u8, json);
-        }
-        return snapshot;
-    }
-    return null;
-}
-
-pub fn changeBaseline(allocator: std.mem.Allocator, id: []const u8, change: BaselineChange) !void {
-    baseline_lock.lock();
-    defer baseline_lock.unlock();
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const scratch = arena.allocator();
-    const path = try baselinePath(scratch);
-    const records = try job_store.loadBaselines(scratch, path);
-    var next: std.ArrayListUnmanaged(job_store.Record) = .empty;
-    for (records) |record| {
-        if (std.mem.eql(u8, record.job_id, id)) {
-            if (change == .pin) return;
-            continue;
-        }
-        try next.append(scratch, record);
-    }
-    if (change == .pin) {
-        const job = (try snapshotJob(scratch, id)) orelse return error.JobNotFound;
-        if (job.status != .COMPLETED or job.sample_valid != true or job.last_agg == null) return error.InvalidBaseline;
-        if (next.items.len >= job_store.max_baselines) return error.BaselineLimit;
-        try next.append(scratch, recordOfJob(&job));
-    } else if (next.items.len == records.len) {
-        return;
-    }
-    try job_store.writeBaselines(scratch, path, next.items);
+/// 启动回放读取基线归档（不反向依赖 jobs_baseline.zig，避免循环 import）。
+fn loadBaselineRecords(allocator: std.mem.Allocator) ![]job_store.Record {
+    const bpath = try baselinePath(allocator);
+    defer allocator.free(bpath);
+    return job_store.loadBaselines(allocator, bpath);
 }
 
 /// 启动回放（评审 P2-9）：把落盘历史灌回内存队列，重启后面板不再是空白，
@@ -371,7 +320,7 @@ pub fn restoreJobHistory(allocator: std.mem.Allocator) usize {
         },
     };
     defer job_store.freeRecords(allocator, recs);
-    const baselines = loadBaselines(allocator) catch |err| blk: {
+    const baselines = loadBaselineRecords(allocator) catch |err| blk: {
         std.debug.print("WARN: 基线归档读取失败（{s}）\n", .{@errorName(err)});
         break :blk allocator.alloc(job_store.Record, 0) catch return 0;
     };

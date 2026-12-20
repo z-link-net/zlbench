@@ -718,7 +718,7 @@ test {
     _ = @import("stats/metrics.zig");
     _ = @import("stats/ddsketch.zig");
     _ = @import("stats/environ.zig");
-    _ = @import("stats/procsample.zig");
+    _ = @import("stats/proc_sample.zig");
     _ = @import("stats/saturation.zig");
     _ = @import("report/timeseries.zig");
     _ = @import("config/toml.zig");
@@ -740,7 +740,7 @@ test {
     if (comptime build_options.orchestrator) {
         _ = @import("orchestrator/cluster.zig");
         _ = @import("orchestrator/remote_exec.zig");
-        _ = @import("orchestrator/agent_cluster.zig");
+        _ = @import("orchestrator/cluster_manager.zig");
     }
     _ = @import("report/report.zig");
     _ = @import("report/csv.zig");
@@ -755,6 +755,7 @@ test {
         _ = @import("webui/futex.zig");
         _ = @import("webui/http_util.zig");
         _ = @import("webui/jobs.zig");
+        _ = @import("webui/jobs_baseline.zig");
         _ = @import("webui/routes.zig");
         _ = @import("webui/live_aggregate.zig");
     }

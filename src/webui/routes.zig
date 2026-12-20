@@ -3,7 +3,6 @@ const std = @import("std");
 pub const static = @import("static.zig");
 pub const runner = @import("../scenarios/runner.zig");
 pub const cluster = @import("../orchestrator/cluster.zig");
-pub const report_mod = @import("../report/report.zig");
 pub const time = @import("../stats/time.zig");
 const signals = @import("../signals.zig");
 const http_request = @import("../proto/http_request.zig");

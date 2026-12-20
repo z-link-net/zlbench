@@ -8,7 +8,7 @@ pub const config_mod = @import("../config/config.zig");
 pub const ZlbenchConfig = config_mod.ZlbenchConfig;
 pub const time = @import("../stats/time.zig");
 pub const environ = @import("../stats/environ.zig");
-pub const procsample = @import("../stats/procsample.zig");
+pub const proc_sample = @import("../stats/proc_sample.zig");
 pub const timeseries = @import("../report/timeseries.zig");
 pub const saturation = @import("../stats/saturation.zig");
 
@@ -70,8 +70,8 @@ const Sampler = struct {
     fn record(self: *Sampler, s: runner.ProgressSample) void {
         // runner 已在同一 tick 采过 /proc，直接用；只有走分布式/ws/grpc 兜底路径
         // （没有区间采样）时才自己读一次。
-        const rss_kb = if (s.rss_kb > 0) s.rss_kb else procsample.readRssKb();
-        const fds = if (s.fds > 0) s.fds else procsample.countOpenFds();
+        const rss_kb = if (s.rss_kb > 0) s.rss_kb else proc_sample.readRssKb();
+        const fds = if (s.fds > 0) s.fds else proc_sample.countOpenFds();
         const p50_ms = @as(f64, @floatFromInt(s.p50_ns)) / 1_000_000.0;
         const p99_ms = @as(f64, @floatFromInt(s.p99_ns)) / 1_000_000.0;
         const terminal = s.delta_requests + s.delta_errors;

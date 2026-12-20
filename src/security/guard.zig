@@ -212,6 +212,22 @@ pub fn tokenEquals(expected: []const u8, provided: []const u8) bool {
     return diff == 0;
 }
 
+/// 绑定地址是否为全接口通配（空 / "::" / "0.0.0.0"）——对外暴露面判定用。
+/// "0.0.0.0" 复用 parseIpv4Literal 做数值比较，不引入 IP 字面量与守卫例外。
+pub fn isWildcardBind(host: []const u8) bool {
+    if (host.len == 0) return true;
+    if (std.mem.eql(u8, host, "::")) return true;
+    const ip = parseIpv4Literal(host) orelse return false;
+    return ip[0] == 0 and ip[1] == 0 and ip[2] == 0 and ip[3] == 0;
+}
+
+/// 未鉴权非回环绑定的显式旁路：ZLBENCH_INSECURE_UNAUTH_BIND=1。
+/// 只接受精确 "1"，不解析任意 truthy 字符串，避免环境变量误值放行。
+pub fn insecureBindOverride() bool {
+    const raw = c.getenv("ZLBENCH_INSECURE_UNAUTH_BIND") orelse return false;
+    return std.mem.eql(u8, std.mem.span(raw), "1");
+}
+
 pub fn isLoopbackBind(host: []const u8) bool {
     if (host.len == 0) return false;
     if (std.mem.eql(u8, host, "::1")) return true;

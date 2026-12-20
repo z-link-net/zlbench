@@ -20,11 +20,14 @@ const c = @cImport({
 /// 基于 Linux futex 的 Mutex：锁竞争时线程睡眠而非自旋，高并发 API 请求下避免 CPU 空转浪费。
 /// 比纯自旋锁在大规模并发下节能且吞吐稳定；临界区很短时首次仍走快速 cmpxchg 无争用路径。
 const http_util = @import("http_util.zig");
-/// 并发请求计数器：限制同时处理的客户端连接数，防止恶意/误操作耗尽 fd/线程资源。
-/// 上限可通过环境变量 ZLBENCH_MAX_CONCURRENT 覆盖（默认 64）。
+/// 并发闸门：限制同时处理的客户端连接数，防止恶意/误操作耗尽 fd/线程资源。
+/// max 可通过环境变量 ZLBENCH_MAX_CONCURRENT 覆盖（默认 64）。
 pub const DEFAULT_MAX_CONCURRENT: u32 = 64;
-pub var g_concurrent_requests = std.atomic.Value(u32).init(0);
-pub var g_max_concurrent: u32 = DEFAULT_MAX_CONCURRENT;
+pub const ConnGate = struct {
+    active: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    max: u32 = DEFAULT_MAX_CONCURRENT,
+};
+pub var g_conn_gate = ConnGate{};
 
 /// JSON 字符串转义：将双引号、反斜杠、控制字符转义为 JSON 安全序列。
 /// 防止用户输入（project/target_url 等）破坏 JSON 结构或注入恶意 JSON。
@@ -223,8 +226,7 @@ pub fn requestHostAllowed(req: []const u8) bool {
         if (c.inet_pton(c.AF_INET6, &zbuf, &a6) == 1) return true;
     }
     if (g_bind_host.len > 0 and
-        !std.mem.eql(u8, g_bind_host, "0.0.0.0") and
-        !std.mem.eql(u8, g_bind_host, "::") and
+        !security.isWildcardBind(g_bind_host) and
         std.ascii.eqlIgnoreCase(host_only, g_bind_host))
     {
         return true;

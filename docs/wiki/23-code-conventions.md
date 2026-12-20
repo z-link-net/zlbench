@@ -280,9 +280,9 @@ test "bucketIndex returns max for >=30s" { ... }
 | `src/engine/` | `conn_fsm.zig`（H1/H2/H3 共用连接原语）、`worker.zig`（Worker 线程主体）、`http1.zig` + `http1/`、`http2.zig` + `http2/`、`http3.zig` + `http3/`（实验性）、`websocket.zig`、`grpc.zig`、`csys.zig`（C 系统调用薄封装） |
 | `src/proto/` | `address.zig`（IPv4/IPv6 双栈解析）、`hpack.zig`（HPACK 编解码）、`qpack.zig`（QPACK 静态表）、`qpack_dyn.zig`（QPACK 动态表）、`protobuf.zig`（Protobuf 编解码）、`websocket_frame.zig`（帧编解码）、`quic_client_tls.zig`（QUIC TLS 1.3）、`http_request.zig`（控制面请求读取） |
 | `src/scenarios/` | `runner.zig`（统一执行抽象）、`ladder.zig`（阶梯扫描）、`soak.zig`（长稳浸泡）、`baseline.zig`（基线对比）、`adaptive.zig`（闭环拐点探测）、`capacity.zig`（连接容量分级）、`chaos.zig`（混沌注入）、`transaction.zig`（事务链，原型）、`template.zig`（动态模板渲染） |
-| `src/stats/` | `metrics.zig`（直方图、WorkerMetrics、聚合）、`ddsketch.zig`（DDSketch 摘要）、`environ.zig`（环境元数据）、`procsample.zig`（/proc 采样）、`saturation.zig`（客户端饱和检测）、`time.zig`（时间原语） |
+| `src/stats/` | `metrics.zig`（直方图、WorkerMetrics、聚合）、`ddsketch.zig`（DDSketch 摘要）、`environ.zig`（环境元数据）、`proc_sample.zig`（/proc 采样）、`saturation.zig`（客户端饱和检测）、`time.zig`（时间原语） |
 | `src/report/` | `report.zig`（报表编排入口）、`html.zig`（HTML 报表）、`markdown.zig`（Markdown 摘要）、`prometheus.zig`（Prometheus/Grafana）、`csv.zig`（CSV/JUnit XML）、`timeseries.zig`（区间时序） |
-| `src/orchestrator/` | `cluster.zig`（集群协同）、`agent_cluster.zig`（Agent 模式编排）、`remote_exec.zig`（远程执行原语） |
+| `src/orchestrator/` | `cluster.zig`（集群协同）、`cluster_manager.zig`（Agent 模式编排）、`remote_exec.zig`（远程执行原语） |
 | `src/config/` | `config.zig`（配置结构/校验）、`toml.zig`（TOML 解析器） |
 | `src/webui/` | `webui.zig`（façade）、`routes.zig`（HTTP 路由：集群/状态/WS/提交）、`routes_jobs.zig`（Job 列表/详情/证据/导出）、`routes_dispatch.zig`（连接读取/鉴权/路径分发）、`jobs.zig`（任务状态机）、`job_store.zig`（任务落盘）、`http_util.zig`（收分片/鉴权/响应）、`futex.zig`（futex 互斥量）、`static.zig`（嵌入式 SPA） |
 | `src/security/` `src/agent/` `src/doctor/` `src/tests/` | `guard.zig`（白名单/SSRF/注入防护）、`agent.zig`（Agent Daemon）、`doctor.zig`（环境诊断）、`integration_test.zig`（集成测试） |

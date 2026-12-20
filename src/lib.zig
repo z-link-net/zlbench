@@ -9,4 +9,4 @@ const build_options = @import("build_options");
 pub const webui = if (build_options.webui) @import("webui/webui.zig") else struct {};
 pub const agent = if (build_options.agent) @import("agent/agent.zig") else struct {};
 pub const orchestrator = if (build_options.orchestrator) @import("orchestrator/cluster.zig") else struct {};
-pub const agent_cluster = if (build_options.orchestrator) @import("orchestrator/agent_cluster.zig") else struct {};
+pub const cluster_manager = if (build_options.orchestrator) @import("orchestrator/cluster_manager.zig") else struct {};

@@ -6,6 +6,7 @@ const routes_jobs = @import("routes_jobs.zig");
 const static = routes.static;
 const http_util = @import("http_util.zig");
 const jobs = @import("jobs.zig");
+const jobs_baseline = @import("jobs_baseline.zig");
 const http_request = @import("../proto/http_request.zig");
 const swallowed = @import("../swallowed.zig");
 
@@ -48,7 +49,7 @@ const requestJobStop = routes_jobs.requestJobStop;
 pub fn handleClientThread(allocator: std.mem.Allocator, fd: c_int) void {
     defer {
         _ = c.close(fd);
-        _ = http_util.g_concurrent_requests.fetchSub(1, .release);
+        _ = http_util.g_conn_gate.active.fetchSub(1, .release);
     }
     handleClient(allocator, fd) catch |err| {
         std.debug.print("WebUI API error: {any}\n", .{err});
@@ -179,7 +180,7 @@ pub fn handleClient(allocator: std.mem.Allocator, fd: c_int) !void {
             if (raw_path.len <= "/api/v1/jobs/".len + suffix) return sendNotFound(fd);
             const id = raw_path["/api/v1/jobs/".len .. raw_path.len - suffix];
             if (id.len == 0 or std.mem.indexOfScalar(u8, id, '/') != null) return sendNotFound(fd);
-            jobs.changeBaseline(allocator, id, if (pin) .pin else .unpin) catch |err| switch (err) {
+            jobs_baseline.changeBaseline(allocator, id, if (pin) .pin else .unpin) catch |err| switch (err) {
                 error.JobNotFound => return sendNotFound(fd),
                 error.InvalidBaseline => return sendJsonResponse(fd, 409, "{\"message\":\"Only completed, valid jobs with saved evidence can be pinned\"}"),
                 error.BaselineLimit => return sendJsonResponse(fd, 409, "{\"message\":\"The baseline archive is full\"}"),

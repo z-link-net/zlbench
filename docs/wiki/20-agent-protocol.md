@@ -272,7 +272,7 @@ SSH 模式（`cluster.zig`）：
 
 `cluster.zig` 经 SSH 向各节点派生 `zlbench` 子进程：免常驻部署，代价是每轮 ssh 启动的时间抖动。
 
-Agent 模式（`agent_cluster.zig`）：
+Agent 模式（`cluster_manager.zig`）：
 
 ```toml
 [cluster]
@@ -285,7 +285,7 @@ hosts = ["192.168.2.31", "192.168.2.32"]
 ./zig-out/bin/zlbench run -D -c 6000 http://192.168.2.148:8080/
 ```
 
-- `agent_cluster.zig` 经 HTTP RPC 向常驻 Agent 派发，按 T0 齐发，省掉 ssh 拉起进程的抖动；
+- `cluster_manager.zig` 经 HTTP RPC 向常驻 Agent 派发，按 T0 齐发，省掉 ssh 拉起进程的抖动；
   指标流式聚合：轮询各节点 `task/status` 加权合并
 
 ## 相关页面

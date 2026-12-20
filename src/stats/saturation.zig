@@ -1,6 +1,6 @@
 //! 客户端饱和判定：CPU 阈值与严重程度分级。
 const std = @import("std");
-pub const procsample = @import("procsample.zig");
+pub const proc_sample = @import("proc_sample.zig");
 
 /// 客户端饱和判定的严重程度。
 /// * none：发压机还有余量，吞吐数字可以当作被测系统（SUT）的能力
@@ -92,9 +92,9 @@ pub const Monitor = struct {
 
     pub fn init(include_tcp_retrans: bool) Monitor {
         var m = Monitor{ .include_tcp_retrans = include_tcp_retrans };
-        const sampler = procsample.Sampler.init();
+        const sampler = proc_sample.Sampler.init();
         m.cores = sampler.cores;
-        m.fd_limit = procsample.fdLimit();
+        m.fd_limit = proc_sample.fdLimit();
         return m;
     }
 

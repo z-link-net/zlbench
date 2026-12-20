@@ -76,7 +76,7 @@ zlbench/
 │   │   ├── cluster_agent.zig / cluster_deploy.zig / cluster_start.zig
 │   │   ├── cluster_live.zig / cluster_result.zig / cluster_types.zig
 │   │   ├── cluster_worker.zig / cluster_worker_exec.zig
-│   │   ├── agent_cluster.zig          # agent 集群调度与聚合
+│   │   ├── cluster_manager.zig          # agent 集群调度与聚合
 │   │   └── remote_args.zig / remote_exec.zig
 │   ├── doctor/
 │   │   └── doctor.zig                 # NUMA、大页、NIC 队列与 sysctl/ulimit 检查
@@ -94,7 +94,7 @@ zlbench/
 │   │   ├── metrics_aggregate.zig      # 多 worker / 多节点聚合
 │   │   ├── stdout.zig                 # --json 输出通道
 │   │   ├── environ.zig                # 环境元数据与 run_id
-│   │   ├── procsample.zig             # /proc 采样（RSS/fd/CPU tick/drop/重传）
+│   │   ├── proc_sample.zig             # /proc 采样（RSS/fd/CPU tick/drop/重传）
 │   │   ├── saturation.zig             # 发压端饱和判定
 │   │   ├── affinity.zig               # CPU 亲和
 │   │   ├── ddsketch.zig               # DDSketch 分位

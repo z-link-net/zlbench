@@ -31,11 +31,15 @@ pub fn startServer(allocator: std.mem.Allocator, host: []const u8, port: u16, zl
     http_util.g_api_token = loadApiToken();
     http_util.g_bind_host = host;
     if (!security.isLoopbackBind(host) and http_util.g_api_token.len == 0) {
-        std.debug.print(
-            "Security:           [WARN] 控制面绑定 {s} 但 ZLBENCH_API_TOKEN 未设置 —— REST API 处于未鉴权开放状态，仅限可信内网使用。\n" ++
-                "                    如需鉴权：先 export ZLBENCH_API_TOKEN=<token>\n",
-            .{if (host.len == 0) "::" else host},
-        );
+        if (!security.insecureBindOverride()) {
+            std.debug.print(
+                "Security:           [FATAL] 控制面绑定 {s}（非回环）但 ZLBENCH_API_TOKEN 未设置，拒绝启动。\n" ++
+                    "                    修复：export ZLBENCH_API_TOKEN=<token>，或只绑回环（--host 127.0.0.1）。\n" ++
+                    "                    显式承担风险继续：export ZLBENCH_INSECURE_UNAUTH_BIND=1（仍不建议）。\n",
+                .{if (host.len == 0) "::" else host},
+            );
+            std.process.exit(2);
+        }
     }
     // 评审 P2-9：重启不丢任务历史（面板与 CI 都能回看上一次判定）
     const restored_jobs = restoreJobHistory(allocator);
@@ -100,7 +104,7 @@ pub fn startServer(allocator: std.mem.Allocator, host: []const u8, port: u16, zl
     // 横幅必须显示真实绑定地址：绑全部接口时打印 [::] 并显式告警，
     // 不得把 0.0.0.0 显示成 127.0.0.1（会掩盖控制面对网络的暴露面）。
     var banner_buf: [80]u8 = undefined;
-    const bind_all = std.mem.eql(u8, host, "0.0.0.0") or std.mem.eql(u8, host, "::") or host.len == 0; // allow-hardcoded: 全接口绑定语义判定
+    const bind_all = security.isWildcardBind(host);
     const banner_host = blk: {
         if (bind_all) break :blk "[::]";
         if (std.mem.indexOfScalar(u8, host, ':') != null) {
@@ -113,7 +117,7 @@ pub fn startServer(allocator: std.mem.Allocator, host: []const u8, port: u16, zl
     std.debug.print("Job Queue API:      POST http://{s}:{d}/api/v1/jobs, GET /api/v1/jobs\n", .{ banner_host, port });
     std.debug.print("Static Assets:      {s}/ (hot-reload, no recompile needed)\n", .{http_util.g_webui_dir});
     std.debug.print("Status:             Online & Listening for CI/CD invocations\n", .{});
-    http_util.g_max_concurrent = blk: {
+    http_util.g_conn_gate.max = blk: {
         const env = c.getenv("ZLBENCH_MAX_CONCURRENT");
         if (env) |e| {
             const s = std.mem.span(e);
@@ -122,7 +126,11 @@ pub fn startServer(allocator: std.mem.Allocator, host: []const u8, port: u16, zl
         break :blk DEFAULT_MAX_CONCURRENT;
     };
     if (http_util.g_api_token.len == 0) {
-        std.debug.print("Security:           ZLBENCH_API_TOKEN 未设置 —— 仅回环可达，/api/* 无鉴权\n", .{});
+        const sec_msg = if (security.insecureBindOverride() and !security.isLoopbackBind(host))
+            "[WARN] ZLBENCH_INSECURE_UNAUTH_BIND=1 已显式放行未鉴权非回环绑定 —— REST API 处于未鉴权开放状态，仅限可信内网使用"
+        else
+            "ZLBENCH_API_TOKEN 未设置 —— /api/* 无鉴权，请确认仅回环/可信网络可达";
+        std.debug.print("Security:           {s}\n", .{sec_msg});
     } else {
         std.debug.print("Security:           Bearer token auth ENABLED (/api/* requires Authorization header)\n", .{});
     }
@@ -145,7 +153,7 @@ pub fn startServer(allocator: std.mem.Allocator, host: []const u8, port: u16, zl
             jobs.global_ui_state.lock.lock();
             const running = jobs.global_ui_state.running;
             jobs.global_ui_state.lock.unlock();
-            if (!running and http_util.g_concurrent_requests.load(.acquire) == 0) break;
+            if (!running and http_util.g_conn_gate.active.load(.acquire) == 0) break;
             time.sleepNs(10_000_000);
         }
         http_util.g_zl_cfg = null;
@@ -178,9 +186,9 @@ pub fn startServer(allocator: std.mem.Allocator, host: []const u8, port: u16, zl
 
         // P1-4: 非阻塞处理——每个客户端连接独立线程处理，accept 循环不被阻塞
         // P3-16: 并发请求限制——防止恶意/误操作耗尽 fd/线程资源
-        const acquired = http_util.g_concurrent_requests.fetchAdd(1, .acq_rel);
-        if (acquired >= http_util.g_max_concurrent) {
-            _ = http_util.g_concurrent_requests.fetchSub(1, .release);
+        const acquired = http_util.g_conn_gate.active.fetchAdd(1, .acq_rel);
+        if (acquired >= http_util.g_conn_gate.max) {
+            _ = http_util.g_conn_gate.active.fetchSub(1, .release);
             const msg = "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 16\r\nConnection: close\r\n\r\n429 Rate Limited\n";
             _ = c.send(client_fd, msg.ptr, msg.len, 0);
             _ = c.close(client_fd);
@@ -188,7 +196,7 @@ pub fn startServer(allocator: std.mem.Allocator, host: []const u8, port: u16, zl
         }
 
         const thread = std.Thread.spawn(.{}, handleClientThread, .{ allocator, client_fd }) catch {
-            _ = http_util.g_concurrent_requests.fetchSub(1, .release);
+            _ = http_util.g_conn_gate.active.fetchSub(1, .release);
             _ = c.close(client_fd);
             continue;
         };

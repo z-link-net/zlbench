@@ -46,7 +46,7 @@ HTML 报表同时绘制吞吐与区间 P99。
 
 > 分布式模式下各节点只做本地区间采样，`--timeseries` 自动跳过并告警。
 
-## 5. /proc 采样（`stats/procsample.zig`）
+## 5. /proc 采样（`stats/proc_sample.zig`）
 
 控制线程周期采 `/proc`：
 
