@@ -29,6 +29,7 @@ const loadApiToken = http_util.loadApiToken;
 const restoreJobHistory = jobs.restoreJobHistory;
 pub fn startServer(allocator: std.mem.Allocator, host: []const u8, port: u16, zl_cfg: config_mod.ZlbenchConfig) !void {
     http_util.g_api_token = loadApiToken();
+    http_util.g_bind_host = host;
     if (!security.isLoopbackBind(host) and http_util.g_api_token.len == 0) {
         std.debug.print(
             "Security:           [WARN] 控制面绑定 {s} 但 ZLBENCH_API_TOKEN 未设置 —— REST API 处于未鉴权开放状态，仅限可信内网使用。\n" ++

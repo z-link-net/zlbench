@@ -63,6 +63,9 @@ pub fn handleClient(allocator: std.mem.Allocator, fd: c_int) !void {
         if (err == error.TooLarge) {
             const msg = "HTTP/1.1 413 Content Too Large\r\nConnection: close\r\n\r\n";
             _ = c.send(fd, msg.ptr, msg.len, 0);
+        } else if (err == error.InvalidContentLength) {
+            const msg = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
+            _ = c.send(fd, msg.ptr, msg.len, 0);
         }
         return;
     };
@@ -96,6 +99,10 @@ pub fn handleClient(allocator: std.mem.Allocator, fd: c_int) !void {
             } else {
                 try sendNotFound(fd);
             }
+            return;
+        }
+        if (requiresAuthForGet(raw_path) and !http_util.requestHostAllowed(req)) {
+            try sendJsonResponse(fd, 403, "{\"status\":\"error\",\"message\":\"forbidden host\"}");
             return;
         }
         if (requiresAuthForGet(raw_path) and !authorized(req)) {
@@ -145,6 +152,14 @@ pub fn handleClient(allocator: std.mem.Allocator, fd: c_int) !void {
             return;
         }
     } else if (std.mem.eql(u8, method, "POST")) {
+        if (!http_util.requestHostAllowed(req) or !http_util.sameOriginAllowed(req)) {
+            try sendJsonResponse(fd, 403, "{\"status\":\"error\",\"message\":\"forbidden origin\"}");
+            return;
+        }
+        if (http_util.requiresJsonContentType(raw_path) and !http_util.jsonContentTypeAllowed(req)) {
+            try sendJsonResponse(fd, 415, "{\"status\":\"error\",\"message\":\"unsupported media type\"}");
+            return;
+        }
         // 所有写操作端点统一鉴权
         if (!authorized(req)) {
             try sendJsonResponse(fd, 401, "{\"status\":\"error\",\"message\":\"unauthorized\"}");

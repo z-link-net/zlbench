@@ -61,6 +61,7 @@ pub var g_zl_cfg: ?*const config_mod.ZlbenchConfig = null;
 /// CI/CD API 鉴权令牌（来自环境变量 ZLBENCH_API_TOKEN）。
 /// 为空表示未启用鉴权 —— 启动时会显著告警，REST API 完全开放，仅限可信内网/本地开发。
 pub var g_api_token: []const u8 = "";
+pub var g_bind_host: []const u8 = "";
 
 pub fn loadApiToken() []const u8 {
     // libc getenv：进程环境字符串，生命周期与进程一致，无需复制
@@ -195,6 +196,74 @@ pub fn requiresAuthForGet(path: []const u8) bool {
         std.mem.eql(u8, path, "/ws/realtime");
 }
 
+fn hostWithoutPort(host_header: []const u8) []const u8 {
+    if (host_header.len == 0) return host_header;
+    if (host_header[0] == '[') {
+        if (std.mem.indexOfScalar(u8, host_header, ']')) |end| return host_header[0 .. end + 1];
+        return host_header;
+    }
+    if (std.mem.indexOfScalar(u8, host_header, ':')) |idx| return host_header[0..idx];
+    return host_header;
+}
+
+pub fn requestHostAllowed(req: []const u8) bool {
+    const host_header = httpHeader(req, "host") orelse return false;
+    const host_only = hostWithoutPort(host_header);
+    if (host_only.len == 0) return false;
+    if (std.ascii.eqlIgnoreCase(host_only, "localhost")) return true;
+    var ip_raw = host_only;
+    if (ip_raw[0] == '[' and std.mem.endsWith(u8, ip_raw, "]")) ip_raw = ip_raw[1 .. ip_raw.len - 1];
+    var zbuf: [64]u8 = undefined;
+    if (ip_raw.len < zbuf.len) {
+        @memcpy(zbuf[0..ip_raw.len], ip_raw);
+        zbuf[ip_raw.len] = 0;
+        var a4: c.in_addr = undefined;
+        if (c.inet_pton(c.AF_INET, &zbuf, &a4) == 1) return true;
+        var a6: c.in6_addr = undefined;
+        if (c.inet_pton(c.AF_INET6, &zbuf, &a6) == 1) return true;
+    }
+    if (g_bind_host.len > 0 and
+        !std.mem.eql(u8, g_bind_host, "0.0.0.0") and
+        !std.mem.eql(u8, g_bind_host, "::") and
+        std.ascii.eqlIgnoreCase(host_only, g_bind_host))
+    {
+        return true;
+    }
+    return false;
+}
+
+pub fn sameOriginAllowed(req: []const u8) bool {
+    const origin = httpHeader(req, "origin") orelse return true;
+    if (std.ascii.eqlIgnoreCase(origin, "null")) return false;
+    const rest = if (std.ascii.startsWithIgnoreCase(origin, "http://"))
+        origin[7..]
+    else if (std.ascii.startsWithIgnoreCase(origin, "https://"))
+        origin[8..]
+    else
+        return false;
+    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+    const origin_host = rest[0..slash];
+    const host_header = httpHeader(req, "host") orelse return false;
+    return std.ascii.eqlIgnoreCase(origin_host, std.mem.trim(u8, host_header, " "));
+}
+
+pub fn requiresJsonContentType(path: []const u8) bool {
+    return std.mem.startsWith(u8, path, "/api/start") or
+        std.mem.startsWith(u8, path, "/api/v1/benchmark") or
+        std.mem.startsWith(u8, path, "/api/benchmark") or
+        std.mem.eql(u8, path, "/api/v1/jobs") or
+        std.mem.eql(u8, path, "/api/jobs") or
+        std.mem.eql(u8, path, "/api/v1/jobs/import") or
+        std.mem.eql(u8, path, "/api/jobs/import") or
+        std.mem.eql(u8, path, "/api/cluster/preflight");
+}
+
+pub fn jsonContentTypeAllowed(req: []const u8) bool {
+    const ct = httpHeader(req, "content-type") orelse return false;
+    const semi = std.mem.indexOfScalar(u8, ct, ';') orelse ct.len;
+    return std.ascii.eqlIgnoreCase(std.mem.trim(u8, ct[0..semi], " "), "application/json");
+}
+
 pub fn sendHtmlResponse(fd: c_int, content: []const u8, is_head: bool) !void {
     var header_buf: [256]u8 = undefined;
     const header = try std.fmt.bufPrint(&header_buf, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{content.len});
@@ -311,4 +380,24 @@ test "http_util: static asset routing blocks traversal and maps content types" {
     try std.testing.expect(loadStaticAsset(std.testing.allocator, "/assets/../../etc/passwd") == null);
     try std.testing.expect(loadStaticAsset(std.testing.allocator, "/etc/passwd") == null);
     try std.testing.expect(loadStaticAsset(std.testing.allocator, "/assets/") == null);
+}
+
+test "http_util: Host/Origin/Content-Type guards reject cross-site and rebinding requests" {
+    const same_host = "POST /api/start HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: http://127.0.0.1:8080\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+    try std.testing.expect(http_util.requestHostAllowed(same_host));
+    try std.testing.expect(http_util.sameOriginAllowed(same_host));
+    try std.testing.expect(http_util.jsonContentTypeAllowed(same_host));
+    try std.testing.expect(http_util.requiresJsonContentType("/api/start"));
+
+    const localhost_req = "GET /api/status HTTP/1.1\r\nHost: localhost:8080\r\n\r\n";
+    try std.testing.expect(http_util.requestHostAllowed(localhost_req));
+    const ipv6_req = "GET /api/status HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n";
+    try std.testing.expect(http_util.requestHostAllowed(ipv6_req));
+    const rebinding = "GET /api/export HTTP/1.1\r\nHost: evil.example:8080\r\n\r\n";
+    try std.testing.expect(!http_util.requestHostAllowed(rebinding));
+    const cross_origin = "POST /api/start HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: http://evil.example\r\nContent-Type: text/plain\r\n\r\n{}";
+    try std.testing.expect(!http_util.sameOriginAllowed(cross_origin));
+    try std.testing.expect(!http_util.jsonContentTypeAllowed(cross_origin));
+    const null_origin = "POST /api/start HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: null\r\n\r\n";
+    try std.testing.expect(!http_util.sameOriginAllowed(null_origin));
 }
