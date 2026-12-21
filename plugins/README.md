@@ -1,4 +1,4 @@
-# plugins/ — 被测服务接入与调优 Profile
+# plugins/ — 被测服务接入 Profile（文档）
 
 本目录是 zlbench 的**被测服务（SUT）接入说明集合**，不是运行时代码插件：
 

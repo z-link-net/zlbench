@@ -31,7 +31,7 @@
 | 19 | [引擎内部机制](19-engine-internals.md) | Worker 线程模型、各引擎状态机与数据结构、热路径 |
 | 20 | [Agent 协议](20-agent-protocol.md) | RPC 端点、任务状态机、多任务槽、停机语义 |
 | 21 | [WebUI API](21-webui-api.md) | REST 端点、阻塞式与异步作业、WebSocket、鉴权 |
-| 22 | [插件与被测服务接入](22-plugins-sut-guide.md) | nginx/Envoy/generic_http/zlstack 的调优与接入 |
+| 22 | [被测服务接入 Profile（文档）](22-plugins-sut-guide.md) | nginx/Envoy/generic_http/zlstack 的调优与接入说明 |
 | 23 | [代码约定](23-code-conventions.md) | 零分配、fail-closed、comptime 约定、Zig 0.16 注意事项 |
 
 ## 版本与依赖
@@ -49,7 +49,7 @@ zlbench/
 ├── src/            引擎、场景、编排、统计、报表、WebUI、安全
 ├── scripts/        测试用门禁脚本，不参与运行时
 ├── ci/             外部项目的 CI 集成模板
-├── plugins/        被测服务接入说明
+├── plugins/        被测服务接入 Profile（文档）
 ├── docs/           本目录
 ├── build.zig       Zig 构建脚本
 ├── build.zig.zon   依赖声明（zlcore, zlquic）

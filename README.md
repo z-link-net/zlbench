@@ -136,7 +136,7 @@ zlbench/
 │   ├── h3_interop_smoke.sh            # H3 与 aioquic 的互操作冒烟（非门禁）
 │   └── h3_aioquic_server.py           # 上述冒烟用的 aioquic 服务端
 │
-├── plugins/                           # 被测服务调优与接入说明
+├── plugins/                           # 被测服务接入 Profile（文档，非代码插件）
 │   ├── README.md                      # 总览、接入流程与新增 profile 约定
 │   ├── nginx/README.md
 │   ├── envoy/README.md

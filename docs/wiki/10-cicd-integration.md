@@ -118,9 +118,9 @@ performance-gate:
 | 同步阻塞 | `POST /api/v1/benchmark` | CI 一步判完：压测在专用线程内跑完才返回，200/412 决定门禁 |
 | 异步作业 | `POST /api/v1/jobs` → 轮询 `/api/v1/jobs/{id}` | 长场景（soak/ladder）、WebUI 面板、需中途查状态或终止 |
 
-## 7. 被测服务接入（`plugins/`）
+## 7. 被测服务接入 Profile（`plugins/`，文档）
 
-| 插件 | 内容 |
+| Profile | 内容 |
 |:---|:---|
 | `nginx/` | nginx 反代/Web 压测配置模板与调优（worker、epoll、rlimit） |
 | `envoy/` | Envoy 压测配置与验证钩子 |
