@@ -51,7 +51,7 @@ pub fn formatForPath(path: []const u8) Format {
 
 pub fn headerLine(format: Format) []const u8 {
     return switch (format) {
-        .csv => "t_s,interval_s,qps,requests,errors,bytes,p50_ms,p99_ms,rss_kb,fds,cpu_pct\n",
+        .csv => "t_s,interval_s,qps,requests,errors,bytes,p50_ms,p99_ms,rss_kb,fds,cpu_pct,success,non_2xx,failed,success_qps,error_qps\n",
         .jsonl => "",
     };
 }
@@ -61,15 +61,24 @@ pub fn headerLine(format: Format) []const u8 {
 pub fn formatRow(row: Row, format: Format, buf: []u8) []const u8 {
     const p50_ms = @as(f64, @floatFromInt(row.p50_ns)) / 1_000_000.0;
     const p99_ms = @as(f64, @floatFromInt(row.p99_ns)) / 1_000_000.0;
+    const success_qps: f64 = if (row.interval_s > 0)
+        @as(f64, @floatFromInt(row.outcomes.success)) / row.interval_s
+    else
+        0;
+    const error_qps: f64 = if (row.interval_s > 0)
+        @as(f64, @floatFromInt(row.outcomes.non_2xx +| row.outcomes.failed)) / row.interval_s
+    else
+        0;
     return switch (format) {
-        .csv => std.fmt.bufPrint(buf, "{d:.2},{d:.2},{d:.1},{d},{d},{d},{d:.3},{d:.3},{d},{d},{d:.1}\n", .{
-            row.t_s, row.interval_s, row.qps,    row.requests, row.errors,  row.bytes,
-            p50_ms,  p99_ms,         row.rss_kb, row.fds,      row.cpu_pct,
+        .csv => std.fmt.bufPrint(buf, "{d:.2},{d:.2},{d:.1},{d},{d},{d},{d:.3},{d:.3},{d},{d},{d:.1},{d},{d},{d},{d:.1},{d:.1}\n", .{
+            row.t_s,              row.interval_s,      row.qps,     row.requests, row.errors,  row.bytes,
+            p50_ms,               p99_ms,              row.rss_kb,  row.fds,      row.cpu_pct, row.outcomes.success,
+            row.outcomes.non_2xx, row.outcomes.failed, success_qps, error_qps,
         }) catch "",
-        .jsonl => std.fmt.bufPrint(buf, "{{\"t_s\":{d:.2},\"interval_s\":{d:.2},\"qps\":{d:.1},\"requests\":{d},\"errors\":{d},\"bytes\":{d},\"p50_ms\":{d:.3},\"p99_ms\":{d:.3},\"rss_kb\":{d},\"fds\":{d},\"cpu_pct\":{d:.1},\"window_start_ns\":{d},\"window_end_ns\":{d},\"outcomes\":{{\"success\":{d},\"non_2xx\":{d},\"failed\":{d}}}}}\n", .{
-            row.t_s,           row.interval_s,       row.qps,              row.requests,        row.errors,  row.bytes,
-            p50_ms,            p99_ms,               row.rss_kb,           row.fds,             row.cpu_pct, row.window_start_ns,
-            row.window_end_ns, row.outcomes.success, row.outcomes.non_2xx, row.outcomes.failed,
+        .jsonl => std.fmt.bufPrint(buf, "{{\"t_s\":{d:.2},\"interval_s\":{d:.2},\"qps\":{d:.1},\"requests\":{d},\"errors\":{d},\"bytes\":{d},\"p50_ms\":{d:.3},\"p99_ms\":{d:.3},\"rss_kb\":{d},\"fds\":{d},\"cpu_pct\":{d:.1},\"success_qps\":{d:.1},\"error_qps\":{d:.1},\"window_start_ns\":{d},\"window_end_ns\":{d},\"outcomes\":{{\"success\":{d},\"non_2xx\":{d},\"failed\":{d}}}}}\n", .{
+            row.t_s,   row.interval_s,      row.qps,           row.requests,         row.errors,           row.bytes,
+            p50_ms,    p99_ms,              row.rss_kb,        row.fds,              row.cpu_pct,          success_qps,
+            error_qps, row.window_start_ns, row.window_end_ns, row.outcomes.success, row.outcomes.non_2xx, row.outcomes.failed,
         }) catch "",
     };
 }
@@ -232,9 +241,10 @@ test "timeseries: formatRow emits one complete csv line with milliseconds" {
         .rss_kb = 41000,
         .fds = 128,
         .cpu_pct = 87.5,
+        .outcomes = .{ .success = 1230, .non_2xx = 1, .failed = 1 },
     };
     const csv = formatRow(row, .csv, &buf);
-    try std.testing.expectEqualStrings("2.00,1.00,1234.5,1234,2,65536,0.500,12.500,41000,128,87.5\n", csv);
+    try std.testing.expectEqualStrings("2.00,1.00,1234.5,1234,2,65536,0.500,12.500,41000,128,87.5,1230,1,1,1230.0,2.0\n", csv);
     try std.testing.expectEqual(@as(u8, '\n'), csv[csv.len - 1]);
 }
 
@@ -245,6 +255,8 @@ test "timeseries: formatRow emits parseable jsonl" {
     const trimmed = std.mem.trimEnd(u8, line, "\n");
     try std.testing.expect(std.mem.startsWith(u8, trimmed, "{\"t_s\":1.00,"));
     try std.testing.expect(std.mem.indexOf(u8, trimmed, "\"p99_ms\":2.000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, trimmed, "\"success_qps\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, trimmed, "\"error_qps\":") != null);
 }
 
 test "timeseries: Sink writes header then rows to a real file" {

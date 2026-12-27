@@ -276,9 +276,72 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
             if (config.max_steps) |m| zl_cfg.adaptive.max_steps = m;
 
+            const srv_rec_mod = @import("stats/server_sample_recorder.zig");
+            var ad_rec_stop = std.atomic.Value(bool).init(false);
+            var ad_rec_failed = std.atomic.Value(bool).init(false);
+            var ad_rec_samples = std.atomic.Value(u64).init(0);
+            var ad_rec_thread: ?std.Thread = null;
+            var ad_recorder: srv_rec_mod.Recorder = undefined;
+            if (!config.distributed and config.server_mgmt_socket != null and config.server_timeseries_output != null) {
+                ad_recorder = .{
+                    .allocator = allocator,
+                    .socket_path = config.server_mgmt_socket.?,
+                    .output_path = config.server_timeseries_output.?,
+                    .stop = &ad_rec_stop,
+                    .failed = &ad_rec_failed,
+                    .samples = &ad_rec_samples,
+                };
+                ad_rec_thread = std.Thread.spawn(.{}, srv_rec_mod.Recorder.run, .{&ad_recorder}) catch null;
+            }
+            defer if (ad_rec_thread) |t| {
+                ad_rec_stop.store(true, .release);
+                t.join();
+            };
             const res = try adaptive.runAdaptive(allocator, zl_cfg, config);
+            if (ad_rec_thread) |t| {
+                ad_rec_stop.store(true, .release);
+                t.join();
+                ad_rec_thread = null;
+            }
+            if (config.server_timeseries_output) |sp| {
+                if (!config.json_output) std.debug.print("Server samples: {s} ({d} rows, failed={})\n", .{ sp, ad_rec_samples.load(.monotonic), ad_rec_failed.load(.acquire) });
+            }
             if (config.html_output != null or config.prom_output != null or config.markdown_output != null) {
                 try report.exportAdaptiveReports(allocator, config.html_output, config.prom_output, config.markdown_output, res);
+            }
+            if (config.artifact_index_output) |index_path| {
+                var coll = report.artifact_index.Collector{};
+                coll.add("html", config.html_output);
+                coll.add("prometheus", config.prom_output);
+                coll.add("markdown", config.markdown_output);
+                if (config.server_timeseries_output != null and !ad_rec_failed.load(.acquire)) {
+                    coll.add("server_timeseries", config.server_timeseries_output);
+                }
+                const env = environ.Environment.capture(res.proto, "local", config.seed);
+                report.artifact_index.writeToFile(allocator, index_path, .{
+                    .run_id = env.run_id.slice(),
+                    .timestamp = env.timestamp_utc.slice(),
+                    .version = env.version.slice(),
+                    .git_sha = env.git_sha.slice(),
+                    .sut_sha = env.sut_sha.slice(),
+                    .nodes = env.nodes.slice(),
+                    .target_url = res.target_url,
+                    .proto = res.proto,
+                    .concurrency = res.peak_concurrency,
+                    .valid = !res.circuit_broken,
+                    .validity_reason = if (res.circuit_broken) "circuit_broken" else "ok",
+                    .qps = res.peak_qps,
+                    .p99_ms = res.knee_point_p99_ms,
+                    .requests_completed = 0,
+                    .requests_failed = 0,
+                    .status_2xx = 0,
+                    .errors_total = 0,
+                    .timeseries_rows = 0,
+                    .artifacts = coll.slice(),
+                }) catch |err| {
+                    std.debug.print("warning: artifact index write failed ({s}): {any}\n", .{ index_path, err });
+                };
+                if (!config.json_output) std.debug.print("  [✓] Artifact index exported:        {s}\n", .{index_path});
             }
             return;
         },
@@ -440,6 +503,28 @@ pub fn main(init: std.process.Init.Minimal) !void {
             // 分布式模式没有本地区间采样：既不出时序，也不谎报客户端饱和
             const sample_hook: ?runner.SampleHook = if (config.distributed) null else recorder.hook(1.0);
 
+            var server_rec_stop = std.atomic.Value(bool).init(false);
+            var server_rec_failed = std.atomic.Value(bool).init(false);
+            var server_rec_samples = std.atomic.Value(u64).init(0);
+            var server_rec_thread: ?std.Thread = null;
+            var server_recorder: @import("stats/server_sample_recorder.zig").Recorder = undefined;
+            if (!config.distributed and config.server_mgmt_socket != null and config.server_timeseries_output != null) {
+                server_recorder = .{
+                    .allocator = allocator,
+                    .socket_path = config.server_mgmt_socket.?,
+                    .output_path = config.server_timeseries_output.?,
+                    .stop = &server_rec_stop,
+                    .failed = &server_rec_failed,
+                    .samples = &server_rec_samples,
+                };
+                server_rec_thread = std.Thread.spawn(.{}, @import("stats/server_sample_recorder.zig").Recorder.run, .{&server_recorder}) catch null;
+            }
+            defer {
+                if (server_rec_thread) |t| {
+                    server_rec_stop.store(true, .release);
+                    t.join();
+                }
+            }
             var agg = if (config.distributed)
                 cluster.runDistributed(allocator, zl_cfg, effective_config, false, true) catch |err| switch (err) {
                     // 分发前置门（构建一致性 sha）拒绝是"运维可预期失败"：runDistributed
@@ -462,6 +547,16 @@ pub fn main(init: std.process.Init.Minimal) !void {
             // 把客户端侧结论并入聚合结果：critical 直接推翻样例有效性，
             // 因为这些数字测的是发压机的天花板，不是被测系统的能力。
             if (!config.distributed) sat_monitor.applyTo(&agg);
+            if (server_rec_thread) |t| {
+                server_rec_stop.store(true, .release);
+                t.join();
+                server_rec_thread = null;
+                if (config.server_timeseries_output) |out_path| {
+                    if (!config.json_output) {
+                        std.debug.print("Server samples: {s} ({d} rows)\n", .{ out_path, server_rec_samples.load(.monotonic) });
+                    }
+                }
+            }
 
             if (ts_sink) |*s| {
                 if (!config.json_output) {
@@ -506,6 +601,86 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     .timeline = recorder.rows.items,
                 };
                 try report.exportRunReportsFull(allocator, config.html_output, config.prom_output, config.markdown_output, config.csv_output, config.junit_output, meta, &agg);
+            }
+            var server_sample_written = false;
+            if (config.server_mgmt_socket) |sock_path| {
+                const server_client = @import("stats/server_sample_client.zig");
+                const server_parser = @import("stats/server_sample.zig");
+                if (server_client.fetchAppRuntimeJson(allocator, sock_path, 2_000)) |raw_json| {
+                    defer allocator.free(raw_json);
+                    if (server_parser.parse(allocator, raw_json)) |parsed_sample| {
+                        var sample = parsed_sample;
+                        sample.deinit(allocator);
+                        if (config.server_stats_output) |out_path| {
+                            report.saveBufferToFile(allocator, out_path, raw_json) catch |err| {
+                                std.debug.print("warning: server stats write failed ({s}): {any}\n", .{ out_path, err });
+                            };
+                            server_sample_written = true;
+                        }
+                    } else |err| {
+                        std.debug.print("warning: server sample schema invalid from {s}: {any}\n", .{ sock_path, err });
+                    }
+                } else |err| {
+                    std.debug.print("warning: server sample fetch failed from {s}: {any}\n", .{ sock_path, err });
+                }
+            }
+            if (config.artifact_index_output) |index_path| {
+                var artifacts_buf: [8]report.artifact_index.Artifact = undefined;
+                var artifact_count: usize = 0;
+                const add_artifact = struct {
+                    fn add(buf: *[8]report.artifact_index.Artifact, count: *usize, kind: []const u8, path: ?[]const u8) void {
+                        if (path) |p| {
+                            if (p.len > 0 and count.* < buf.len) {
+                                buf[count.*] = .{ .kind = kind, .path = p };
+                                count.* += 1;
+                            }
+                        }
+                    }
+                }.add;
+                add_artifact(&artifacts_buf, &artifact_count, "html", config.html_output);
+                add_artifact(&artifacts_buf, &artifact_count, "prometheus", config.prom_output);
+                add_artifact(&artifacts_buf, &artifact_count, "markdown", config.markdown_output);
+                add_artifact(&artifacts_buf, &artifact_count, "csv", config.csv_output);
+                add_artifact(&artifacts_buf, &artifact_count, "junit", config.junit_output);
+                add_artifact(&artifacts_buf, &artifact_count, "timeseries", config.timeseries_output);
+                if (server_sample_written) add_artifact(&artifacts_buf, &artifact_count, "server_stats", config.server_stats_output);
+                if (config.server_timeseries_output != null and !server_rec_failed.load(.acquire)) {
+                    add_artifact(&artifacts_buf, &artifact_count, "server_timeseries", config.server_timeseries_output);
+                }
+                const errors_total = agg.errors_connect + agg.errors_timeout + agg.errors_read_write + agg.requests_failed;
+                const p99_ms = if (agg.requests_completed > 0)
+                    @as(f64, @floatFromInt(agg.latency.percentile(99.0))) / 1_000_000.0
+                else
+                    0.0;
+                const ts_rows: usize = if (ts_sink) |*s| s.rows else 0;
+                report.artifact_index.writeToFile(allocator, index_path, .{
+                    .run_id = env.run_id.slice(),
+                    .timestamp = env.timestamp_utc.slice(),
+                    .version = env.version.slice(),
+                    .git_sha = env.git_sha.slice(),
+                    .sut_sha = env.sut_sha.slice(),
+                    .nodes = env.nodes.slice(),
+                    .target_url = config.raw_url,
+                    .proto = @tagName(config.proto),
+                    .duration_s = config.duration_s,
+                    .concurrency = config.connections,
+                    .workers = effective_config.threads,
+                    .valid = agg.valid,
+                    .validity_reason = agg.validity_reason,
+                    .qps = agg.qps,
+                    .p99_ms = p99_ms,
+                    .requests_completed = agg.requests_completed,
+                    .requests_failed = agg.requests_failed,
+                    .status_2xx = agg.status_2xx,
+                    .errors_total = errors_total,
+                    .timeseries_rows = ts_rows,
+                    .artifacts = artifacts_buf[0..artifact_count],
+                }) catch |err| {
+                    std.debug.print("warning: artifact index write failed ({s}): {any}\n", .{ index_path, err });
+                };
+                if (!config.json_output) {
+                    std.debug.print("  [✓] Artifact index exported:        {s}\n", .{index_path});
+                }
             }
 
             if (!agg.valid) std.process.exit(2);
@@ -614,6 +789,34 @@ fn handleJsonReportConversion(allocator: std.mem.Allocator, input_path: []const 
                 .sla_verdict = "PASS",
             };
             try report.exportLadderReports(allocator, config.html_output, config.prom_output, config.markdown_output, meta, steps_list.items);
+            if (config.artifact_index_output) |index_path| {
+                var peak_qps: f64 = 0;
+                var max_p99: f64 = 0;
+                var total_errors: u64 = 0;
+                var all_pass = true;
+                for (steps_list.items) |step| {
+                    peak_qps = @max(peak_qps, step.qps);
+                    max_p99 = @max(max_p99, step.p99_ms);
+                    total_errors +%= step.errors;
+                    if (!step.sla_pass) all_pass = false;
+                }
+                var coll = report.artifact_index.Collector{};
+                coll.add("html", config.html_output);
+                coll.add("prometheus", config.prom_output);
+                coll.add("markdown", config.markdown_output);
+                try report.artifact_index.writeToFile(allocator, index_path, .{
+                    .target_url = "JSON Import",
+                    .proto = "Auto",
+                    .valid = all_pass,
+                    .validity_reason = if (all_pass) "ok" else "ladder_sla_fail",
+                    .qps = peak_qps,
+                    .p99_ms = max_p99,
+                    .errors_total = total_errors,
+                    .requests_failed = total_errors,
+                    .artifacts = coll.slice(),
+                });
+                if (!config.json_output) std.debug.print("  [\u{2713}] Artifact index exported:        {s}\n", .{index_path});
+            }
             return;
         }
     }
@@ -695,6 +898,35 @@ fn handleJsonReportConversion(allocator: std.mem.Allocator, input_path: []const 
         .sla_verdict = if (agg.valid) "PASS" else "FAIL",
     };
     try report.exportRunReports(allocator, config.html_output, config.prom_output, config.markdown_output, meta, &agg);
+    if (config.artifact_index_output) |index_path| {
+        var coll = report.artifact_index.Collector{};
+        coll.add("html", config.html_output);
+        coll.add("prometheus", config.prom_output);
+        coll.add("markdown", config.markdown_output);
+        coll.add("csv", config.csv_output);
+        coll.add("junit", config.junit_output);
+        const p99_ms = if (agg.requests_completed > 0)
+            @as(f64, @floatFromInt(agg.latency.percentile(99.0))) / 1_000_000.0
+        else
+            0.0;
+        try report.artifact_index.writeToFile(allocator, index_path, .{
+            .target_url = "JSON Import",
+            .proto = "Auto",
+            .duration_s = agg.duration_s,
+            .concurrency = agg.concurrency,
+            .workers = agg.total_workers,
+            .valid = agg.valid,
+            .validity_reason = if (agg.valid) "ok" else "invalid",
+            .qps = agg.qps,
+            .p99_ms = p99_ms,
+            .requests_completed = agg.requests_completed,
+            .requests_failed = agg.requests_failed,
+            .status_2xx = agg.status_2xx,
+            .errors_total = agg.errors_connect + agg.errors_timeout + agg.errors_read_write + agg.requests_failed,
+            .artifacts = coll.slice(),
+        });
+        if (!config.json_output) std.debug.print("  [\u{2713}] Artifact index exported:        {s}\n", .{index_path});
+    }
 }
 
 test "main: ignoreSigPipe 让写已关闭管道返回 EPIPE 而不是打死进程" {
@@ -743,6 +975,9 @@ test {
         _ = @import("orchestrator/cluster_manager.zig");
     }
     _ = @import("report/report.zig");
+    _ = @import("report/artifact_index.zig");
+    _ = @import("stats/server_sample.zig");
+    _ = @import("stats/server_sample_client.zig");
     _ = @import("report/csv.zig");
     _ = @import("proto/address.zig");
     _ = @import("proto/http_request.zig");

@@ -232,6 +232,28 @@ pub fn runSoak(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli_cfg
     run_cfg.connections = conns;
     run_cfg.duration_s = duration_s;
 
+    const srv_rec_mod = @import("../stats/server_sample_recorder.zig");
+    var srv_stop = std.atomic.Value(bool).init(false);
+    var srv_failed = std.atomic.Value(bool).init(false);
+    var srv_samples = std.atomic.Value(u64).init(0);
+    var srv_thread: ?std.Thread = null;
+    var srv_recorder: srv_rec_mod.Recorder = undefined;
+    if (!base_cli_cfg.distributed and base_cli_cfg.server_mgmt_socket != null and base_cli_cfg.server_timeseries_output != null) {
+        srv_recorder = .{
+            .allocator = allocator,
+            .socket_path = base_cli_cfg.server_mgmt_socket.?,
+            .output_path = base_cli_cfg.server_timeseries_output.?,
+            .stop = &srv_stop,
+            .failed = &srv_failed,
+            .samples = &srv_samples,
+        };
+        srv_thread = std.Thread.spawn(.{}, srv_rec_mod.Recorder.run, .{&srv_recorder}) catch null;
+    }
+    defer if (srv_thread) |t| {
+        srv_stop.store(true, .release);
+        t.join();
+    };
+
     var sampled_in_run = true;
     const agg = if (base_cli_cfg.distributed) blk: {
         sampled_in_run = false;
@@ -245,6 +267,11 @@ pub fn runSoak(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli_cfg
             .on_sample = Sampler.onSample,
         });
     };
+    if (srv_thread) |t| {
+        srv_stop.store(true, .release);
+        t.join();
+        srv_thread = null;
+    }
 
     // 错误总数必须覆盖全部失败类别：requests_failed 只统计"请求已发出但失败"，
     // 建连失败 / 超时 / 读写错误原先被 soak 漏掉，导致长稳里"零错误"假通过。
@@ -391,7 +418,48 @@ pub fn runSoak(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli_cfg
                 base_cli_cfg.timeseries_output.?, s.rows, s.write_errors,
             });
         }
+        if (base_cli_cfg.server_timeseries_output) |sp| {
+            std.debug.print("Server samples:        {s} ({d} rows, failed={})\n", .{
+                sp, srv_samples.load(.monotonic), srv_failed.load(.acquire),
+            });
+        }
         std.debug.print("====================================================================================\n", .{});
+    }
+
+    if (base_cli_cfg.artifact_index_output) |index_path| {
+        const report = @import("../report/report.zig");
+        var coll = report.artifact_index.Collector{};
+        if (ts_sink != null) coll.add("timeseries", base_cli_cfg.timeseries_output);
+        if (base_cli_cfg.server_timeseries_output != null and !srv_failed.load(.acquire)) {
+            coll.add("server_timeseries", base_cli_cfg.server_timeseries_output);
+        }
+        const ts_rows: usize = if (ts_sink) |*sink| sink.rows else 0;
+        report.artifact_index.writeToFile(allocator, index_path, .{
+            .run_id = env.run_id.slice(),
+            .timestamp = env.timestamp_utc.slice(),
+            .version = env.version.slice(),
+            .git_sha = env.git_sha.slice(),
+            .sut_sha = env.sut_sha.slice(),
+            .nodes = env.nodes.slice(),
+            .target_url = base_cli_cfg.raw_url,
+            .proto = @tagName(base_cli_cfg.proto),
+            .duration_s = duration_s,
+            .concurrency = conns,
+            .workers = run_cfg.threads,
+            .valid = run_total.valid,
+            .validity_reason = run_total.validity_reason,
+            .qps = run_total.qps,
+            .p99_ms = run_total.p99_ms,
+            .requests_completed = run_total.requests,
+            .requests_failed = run_total.errors,
+            .status_2xx = run_total.requests -| run_total.errors,
+            .errors_total = run_total.errors,
+            .timeseries_rows = ts_rows,
+            .artifacts = coll.slice(),
+        }) catch |err| {
+            std.debug.print("warning: artifact index write failed ({s}): {any}\n", .{ index_path, err });
+        };
+        if (!base_cli_cfg.json_output) std.debug.print("  [\u{2713}] Artifact index exported:        {s}\n", .{index_path});
     }
 
     if (!all_passed) std.process.exit(3);
