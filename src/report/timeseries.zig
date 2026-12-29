@@ -33,7 +33,15 @@ pub const Row = struct {
     rss_kb: u64 = 0,
     fds: u64 = 0,
     cpu_pct: f64 = 0,
+    /// 分布式客户端逐秒时序的节点归属；单机为 null（JSONL 行格式不变）。
+    node: ?[]const u8 = null,
+    node_index: usize = 0,
+    /// ladder/adaptive 多步场景的步号/重复号；单步场景为 null。
+    step: ?usize = null,
+    repeat: ?usize = null,
 };
+
+const quoteJsonField = @import("../stats/metrics_aggregate.zig").quoteJsonField;
 
 pub const Format = enum { csv, jsonl };
 const max_sparse_bytes = metrics.LatencyHistogram.BUCKET_COUNT * 26;
@@ -59,6 +67,41 @@ pub fn headerLine(format: Format) []const u8 {
 /// 单行序列化（纯函数，便于单测）。缓冲不足时截断并用空行表示失败，
 /// 调用方因此永远不会写出半行 CSV 破坏下游解析。
 pub fn formatRow(row: Row, format: Format, buf: []u8) []const u8 {
+    if (format == .jsonl and (row.node != null or row.step != null or row.repeat != null)) {
+        var base_buf: [512]u8 = undefined;
+        var base_row = row;
+        base_row.node = null;
+        base_row.step = null;
+        base_row.repeat = null;
+        const base = formatRowBase(base_row, .jsonl, &base_buf);
+        if (base.len < 2 or base[base.len - 1] != '\n' or base[base.len - 2] != '}') return "";
+        var extra_buf: [192]u8 = undefined;
+        var extra_len: usize = 0;
+        if (row.node) |node| {
+            var quoted_buf: [256]u8 = undefined;
+            const quoted = quoteJsonField(&quoted_buf, node) orelse return "";
+            const piece = std.fmt.bufPrint(extra_buf[extra_len..], ",\"node\":{s},\"node_index\":{d}", .{
+                quoted, row.node_index,
+            }) catch return "";
+            extra_len += piece.len;
+        }
+        if (row.step) |step| {
+            const piece = std.fmt.bufPrint(extra_buf[extra_len..], ",\"step\":{d}", .{step}) catch return "";
+            extra_len += piece.len;
+        }
+        if (row.repeat) |repeat| {
+            const piece = std.fmt.bufPrint(extra_buf[extra_len..], ",\"repeat\":{d}", .{repeat}) catch return "";
+            extra_len += piece.len;
+        }
+        const head = std.fmt.bufPrint(buf, "{s}{s}}}", .{ base[0 .. base.len - 2], extra_buf[0..extra_len] }) catch return "";
+        if (buf.len - head.len < 1) return "";
+        buf[head.len] = '\n';
+        return buf[0 .. head.len + 1];
+    }
+    return formatRowBase(row, format, buf);
+}
+
+fn formatRowBase(row: Row, format: Format, buf: []u8) []const u8 {
     const p50_ms = @as(f64, @floatFromInt(row.p50_ns)) / 1_000_000.0;
     const p99_ms = @as(f64, @floatFromInt(row.p99_ns)) / 1_000_000.0;
     const success_qps: f64 = if (row.interval_s > 0)
@@ -257,6 +300,15 @@ test "timeseries: formatRow emits parseable jsonl" {
     try std.testing.expect(std.mem.indexOf(u8, trimmed, "\"p99_ms\":2.000") != null);
     try std.testing.expect(std.mem.indexOf(u8, trimmed, "\"success_qps\":") != null);
     try std.testing.expect(std.mem.indexOf(u8, trimmed, "\"error_qps\":") != null);
+}
+
+test "timeseries: distributed node attribution is emitted as extra jsonl fields" {
+    var buf: [512]u8 = undefined;
+    const plain = formatRow(Row{ .t_s = 1.0, .interval_s = 1.0, .qps = 10.0 }, .jsonl, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "\"node\"") == null);
+    const with_node = formatRow(Row{ .t_s = 1.0, .interval_s = 1.0, .qps = 10.0, .node = "192.168.2.31", .node_index = 2, .step = 3, .repeat = 1 }, .jsonl, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, with_node, "\"node\":\"192.168.2.31\",\"node_index\":2,\"step\":3,\"repeat\":1}") != null);
+    try std.testing.expect(std.mem.endsWith(u8, with_node, "}\n"));
 }
 
 test "timeseries: Sink writes header then rows to a real file" {

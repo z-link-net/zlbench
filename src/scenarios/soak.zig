@@ -10,6 +10,7 @@ pub const time = @import("../stats/time.zig");
 pub const environ = @import("../stats/environ.zig");
 pub const proc_sample = @import("../stats/proc_sample.zig");
 pub const timeseries = @import("../report/timeseries.zig");
+pub const dist_timeseries = @import("../orchestrator/dist_timeseries.zig");
 pub const saturation = @import("../stats/saturation.zig");
 
 /// 单个稳定性采样窗口。
@@ -203,16 +204,19 @@ pub fn runSoak(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli_cfg
     }
 
     // P3-2: 长稳是"时序曲线"最有价值的场景（数小时里哪一段开始劣化）。
-    // 分布式模式下没有本地区间采样，跳过并告警。
+    // 单机走本地 Sampler；distributed 通过节点 live 遥测逐秒采集。
     var ts_sink: ?timeseries.Sink = null;
     if (base_cli_cfg.timeseries_output) |path| {
-        if (base_cli_cfg.distributed) {
-            std.debug.print("warning: --timeseries is ignored in distributed mode (interval sampling is local-only)\n", .{});
-        } else {
+        if (!base_cli_cfg.distributed) {
             ts_sink = try timeseries.Sink.open(allocator, path);
         }
     }
     defer if (ts_sink) |*s| s.close();
+    var dist_collector = dist_timeseries.Collector.init(allocator, base_cli_cfg.timeseries_histogram);
+    defer dist_collector.deinit();
+    var dist_timeseries_written = false;
+    var dist_timeseries_rows: usize = 0;
+    var dist_timeseries_nodes: usize = 0;
 
     var sat_monitor = saturation.Monitor.init(base_cli_cfg.proto != .h3);
     var sampler = Sampler{
@@ -238,7 +242,7 @@ pub fn runSoak(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli_cfg
     var srv_samples = std.atomic.Value(u64).init(0);
     var srv_thread: ?std.Thread = null;
     var srv_recorder: srv_rec_mod.Recorder = undefined;
-    if (!base_cli_cfg.distributed and base_cli_cfg.server_mgmt_socket != null and base_cli_cfg.server_timeseries_output != null) {
+    if (base_cli_cfg.server_mgmt_socket != null and base_cli_cfg.server_timeseries_output != null) {
         srv_recorder = .{
             .allocator = allocator,
             .socket_path = base_cli_cfg.server_mgmt_socket.?,
@@ -257,7 +261,8 @@ pub fn runSoak(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli_cfg
     var sampled_in_run = true;
     const agg = if (base_cli_cfg.distributed) blk: {
         sampled_in_run = false;
-        break :blk try cluster.runDistributed(allocator, zl_cfg, run_cfg, true, false);
+        const dist_obs = if (base_cli_cfg.timeseries_output != null) dist_collector.observer() else null;
+        break :blk try cluster.runDistributedObserved(allocator, zl_cfg, run_cfg, true, false, dist_obs);
     } else blk: {
         // ws/grpc 走独立执行器，不支持区间回调：退化为单样本（见下方补齐）。
         if (run_cfg.proto == .ws or run_cfg.proto == .grpc) sampled_in_run = false;
@@ -271,6 +276,22 @@ pub fn runSoak(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli_cfg
         srv_stop.store(true, .release);
         t.join();
         srv_thread = null;
+    }
+    if (base_cli_cfg.distributed) {
+        if (base_cli_cfg.timeseries_output) |path| {
+            if (dist_collector.writeToFile(path, base_cli_cfg.timeseries_histogram)) |res| {
+                dist_timeseries_written = true;
+                dist_timeseries_rows = res.rows;
+                dist_timeseries_nodes = res.nodes;
+                if (!base_cli_cfg.json_output) {
+                    std.debug.print("Timeseries:            {s} ({d} rows, {d} nodes, {d} duplicate samples, {d} write errors)\n", .{
+                        path, res.rows, res.nodes, res.duplicate_samples, res.write_errors,
+                    });
+                }
+            } else |err| {
+                std.debug.print("warning: distributed timeseries write failed ({s}): {any}\n", .{ path, err });
+            }
+        }
     }
 
     // 错误总数必须覆盖全部失败类别：requests_failed 只统计"请求已发出但失败"，
@@ -417,6 +438,10 @@ pub fn runSoak(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli_cfg
             std.debug.print("Timeseries:            {s} ({d} rows, {d} write errors)\n", .{
                 base_cli_cfg.timeseries_output.?, s.rows, s.write_errors,
             });
+        } else if (dist_timeseries_written) {
+            std.debug.print("Timeseries:            {s} ({d} rows, {d} nodes)\n", .{
+                base_cli_cfg.timeseries_output.?, dist_timeseries_rows, dist_timeseries_nodes,
+            });
         }
         if (base_cli_cfg.server_timeseries_output) |sp| {
             std.debug.print("Server samples:        {s} ({d} rows, failed={})\n", .{
@@ -429,11 +454,11 @@ pub fn runSoak(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli_cfg
     if (base_cli_cfg.artifact_index_output) |index_path| {
         const report = @import("../report/report.zig");
         var coll = report.artifact_index.Collector{};
-        if (ts_sink != null) coll.add("timeseries", base_cli_cfg.timeseries_output);
+        if (ts_sink != null or dist_timeseries_written) coll.add("timeseries", base_cli_cfg.timeseries_output);
         if (base_cli_cfg.server_timeseries_output != null and !srv_failed.load(.acquire)) {
             coll.add("server_timeseries", base_cli_cfg.server_timeseries_output);
         }
-        const ts_rows: usize = if (ts_sink) |*sink| sink.rows else 0;
+        const ts_rows: usize = if (ts_sink) |*sink| sink.rows else if (dist_timeseries_written) dist_timeseries_rows else 0;
         report.artifact_index.writeToFile(allocator, index_path, .{
             .run_id = env.run_id.slice(),
             .timestamp = env.timestamp_utc.slice(),

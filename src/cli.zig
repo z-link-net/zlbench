@@ -205,6 +205,8 @@ pub const Config = struct {
     server_stats_output: ?[]const u8 = null,
     /// 服务端逐秒采样 JSONL 输出文件。
     server_timeseries_output: ?[]const u8 = null,
+    /// P7 D7.1 客户端逐秒窗口与服务端采样 JSONL 配对输出（JSONL）。
+    pair_output: ?[]const u8 = null,
     /// 区间时序导出（P3-2）：`.jsonl` 走 JSONL，其余按 CSV。
     /// 按秒记录 qps/requests/errors/p50/p99/rss/fds/cpu，用于定位拐点。
     timeseries_output: ?[]const u8 = null,

@@ -24,6 +24,30 @@ fn ratePollTimeout(now: u64, token_ns: u64, quic_ns: ?u64, cutoff_ns: u64) c_int
     return @intCast(@max(1, (wait_ns + std.time.ns_per_ms - 1) / std.time.ns_per_ms));
 }
 
+fn tickAwaitingConnections(conns: anytype, epoll_fd: c_int, m: *metrics.WorkerMetrics, cursor: *usize) void {
+    if (conns.len == 0) return;
+    const start = cursor.* % conns.len;
+    var i: usize = 0;
+    while (i < conns.len) : (i += 1) {
+        const idx = (start + i) % conns.len;
+        const conn = &conns[idx];
+        if (!conn.awaiting_rate) continue;
+        conn.tick(epoll_fd, m);
+        if (!conn.awaiting_rate) {
+            cursor.* = (idx + 1) % conns.len;
+        } else if (m.rate_limit_per_worker > 0 and m.rate_tokens < 1.0) {
+            cursor.* = idx;
+            break;
+        }
+    }
+}
+
+fn shouldTickAwaiting(n: c_int, rate_limited: bool, awaiting_count: u64, rate_tokens: f64) bool {
+    if (awaiting_count == 0) return false;
+    if (n == 0) return true;
+    return rate_limited and rate_tokens >= 1.0;
+}
+
 const CpuReading = struct {
     wall_ns: u64,
     cpu_ns: u64,
@@ -68,6 +92,8 @@ pub const Worker = struct {
     /// 快照发布间隔（纳秒）。0 表示沿用进度发布节流（20ms）。
     snapshot_interval_ns: u64 = 0,
     last_snapshot_ns: u64 = 0,
+    /// 限速挂起连接轮转游标：避免每次从连接 0 重扫导致高索引连接被饿死。
+    awaiting_cursor: usize = 0,
 
     /// --sock-buf <KB> 换算成字节；0 表示沿用协议默认值
     fn sockBufBytes(config: cli.Config) c_int {
@@ -215,6 +241,7 @@ pub const Worker = struct {
                     config.headers,
                     config.data,
                 );
+                conn.worker_tag = @intCast(worker_id);
                 initialized += 1;
                 conn.sock_buf_bytes = sockBufBytes(config);
             }
@@ -301,6 +328,7 @@ pub const Worker = struct {
         var events: [256]c.epoll_event = undefined;
         var idle_streak: u32 = 0;
         var cpu_reading: ?CpuReading = null;
+        var prev_loop_ns = time.nanoTimestamp();
 
         while (!stop.load(.acquire)) {
             if (measurement_active.load(.acquire)) {
@@ -315,6 +343,20 @@ pub const Worker = struct {
                 self.metrics.measurement_active = false;
             }
             const loop_now = time.nanoTimestamp();
+            if (prev_loop_ns != 0 and loop_now > prev_loop_ns) {
+                const gap_ns = loop_now - prev_loop_ns;
+                if (gap_ns > 500 * std.time.ns_per_ms) {
+                    std.log.warn("WORKER_GAP|worker={d}|ts_ns={d}|gap_ms={d}|rate_limited={}|awaiting={d}|idle_streak={d}", .{
+                        @as(u32, @intCast(self.worker_id)),
+                        loop_now,
+                        gap_ns / std.time.ns_per_ms,
+                        self.metrics.rate_limit_per_worker > 0,
+                        self.metrics.awaiting_rate_count,
+                        idle_streak,
+                    });
+                }
+            }
+            prev_loop_ns = loop_now;
             const is_draining = self.metrics.measurement_active and self.metrics.measurement_end_ns != 0 and loop_now >= self.metrics.measurement_end_ns;
             if (is_draining) {
                 self.captureCutoff(&cpu_reading, loop_now);
@@ -360,6 +402,17 @@ pub const Worker = struct {
                 idle_streak = 0;
             }
 
+            // 限速挂起连接需要 Worker 自驱动（ET epoll 不会重复投递），且必须在处理
+            // 本轮 epoll 事件之前先分配令牌：否则持续有响应的连接会在 handleEvent
+            // 内立即抢走令牌，其他等待令牌的连接仍会被饿死，最终超过服务端
+            // keepalive idle timeout 后被关闭。
+            if (rate_limited and self.metrics.awaiting_rate_count > 0 and self.http3_conns == null) {
+                self.metrics.refillRateTokensAt(time.nanoTimestamp());
+                if (shouldTickAwaiting(n, true, self.metrics.awaiting_rate_count, self.metrics.rate_tokens)) {
+                    self.tickAwaitingConns();
+                }
+            }
+
             for (0..@intCast(n)) |i| {
                 const ev = events[i];
                 const conn_id = ev.data.u64;
@@ -382,11 +435,6 @@ pub const Worker = struct {
                         };
                     }
                 }
-            }
-
-            // 空闲且存在限速挂起连接：主动 retry（ET epoll 不会重复投递，需 Worker 自驱动）
-            if (n == 0 and any_awaiting and self.http3_conns == null) {
-                self.tickAwaitingConns();
             }
 
             // ET 模式下合并令牌重试、补流和发送，记录推进后的最近定时器。
@@ -562,9 +610,9 @@ pub const Worker = struct {
 
     fn tickAwaitingConns(self: *Worker) void {
         if (self.http2_conns) |conns| {
-            for (conns) |*conn| conn.tick(self.epoll_fd, &self.metrics);
+            tickAwaitingConnections(conns, self.epoll_fd, &self.metrics, &self.awaiting_cursor);
         } else if (self.http1_conns) |conns| {
-            for (conns) |*conn| conn.tick(self.epoll_fd, &self.metrics);
+            tickAwaitingConnections(conns, self.epoll_fd, &self.metrics, &self.awaiting_cursor);
         }
     }
 
@@ -598,6 +646,38 @@ test "worker: unexpected epoll exit is reported as a measured generator error" {
     const thread = try std.Thread.spawn(.{}, Worker.run, .{ &w, &stop, &measurement_active, &start_ns, &end_ns });
     thread.join();
     try std.testing.expectEqual(@as(u64, 1), w.metrics.errors_read_write);
+}
+
+test "worker: awaiting-rate connections are ticked even when epoll has events" {
+    try std.testing.expect(!shouldTickAwaiting(1, true, 0, 10.0));
+    try std.testing.expect(shouldTickAwaiting(0, true, 1, 0.0));
+    try std.testing.expect(shouldTickAwaiting(1, true, 1, 1.0));
+    try std.testing.expect(!shouldTickAwaiting(1, true, 1, 0.99));
+    try std.testing.expect(!shouldTickAwaiting(1, false, 1, 10.0));
+}
+
+test "worker: awaiting-rate tick rotates connections to avoid high-index starvation" {
+    const FakeConn = struct {
+        awaiting_rate: bool = true,
+        fn tick(self: *@This(), epoll_fd: c_int, m: *metrics.WorkerMetrics) void {
+            _ = epoll_fd;
+            if (m.rate_tokens >= 1.0) {
+                m.rate_tokens -= 1.0;
+                self.awaiting_rate = false;
+            }
+        }
+    };
+    var conns = [_]FakeConn{ .{}, .{}, .{}, .{} };
+    var m = metrics.WorkerMetrics{ .rate_limit_per_worker = 1.0, .rate_tokens = 1.0 };
+    var cursor: usize = 0;
+    for (0..conns.len) |expected| {
+        m.rate_tokens = 1.0;
+        tickAwaitingConnections(conns[0..], -1, &m, &cursor);
+        for (conns, 0..) |conn, idx| {
+            try std.testing.expectEqual(idx > expected, conn.awaiting_rate);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), cursor);
 }
 
 test "worker: rate wait is bounded by QUIC expiry and the measurement cutoff" {

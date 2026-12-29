@@ -23,6 +23,7 @@ const ZLBENCH_VERSION = build_options.version;
 pub const template = @import("scenarios/template.zig");
 pub const environ = @import("stats/environ.zig");
 pub const timeseries = @import("report/timeseries.zig");
+pub const dist_timeseries = @import("orchestrator/dist_timeseries.zig");
 pub const saturation = @import("stats/saturation.zig");
 pub const transaction = @import("scenarios/transaction.zig");
 const posix_c = @import("engine/csys.zig").c;
@@ -260,6 +261,28 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 return;
             }
 
+            if (config.pair_output) |pair_path| {
+                const client_path = config.timeseries_output orelse {
+                    std.debug.print("Error: --pair-output requires --timeseries <client.jsonl>\n", .{});
+                    return error.MissingArgumentValue;
+                };
+                const server_path = config.server_timeseries_output orelse {
+                    std.debug.print("Error: --pair-output requires --server-timeseries <server.jsonl>\n", .{});
+                    return error.MissingArgumentValue;
+                };
+                const pairing = @import("report/server_pairing.zig");
+                const result = pairing.exportPairing(allocator, client_path, server_path, pair_path) catch |err| {
+                    std.debug.print("Error: server pairing failed: {any}\n", .{err});
+                    std.process.exit(1);
+                };
+                if (!config.json_output) {
+                    std.debug.print("Server pairing: {s} ({d} windows, paired={d}, unpaired={d}, apps={d}, dropped_apps={d})\n", .{
+                        pair_path, result.windows, result.paired_windows, result.unpaired_windows, result.apps_emitted, result.dropped_apps,
+                    });
+                }
+                return;
+            }
+
             if (config.report_input_json) |input_path| {
                 try handleJsonReportConversion(allocator, input_path, config);
                 return;
@@ -282,7 +305,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             var ad_rec_samples = std.atomic.Value(u64).init(0);
             var ad_rec_thread: ?std.Thread = null;
             var ad_recorder: srv_rec_mod.Recorder = undefined;
-            if (!config.distributed and config.server_mgmt_socket != null and config.server_timeseries_output != null) {
+            if (config.server_mgmt_socket != null and config.server_timeseries_output != null) {
                 ad_recorder = .{
                     .allocator = allocator,
                     .socket_path = config.server_mgmt_socket.?,
@@ -314,6 +337,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 coll.add("html", config.html_output);
                 coll.add("prometheus", config.prom_output);
                 coll.add("markdown", config.markdown_output);
+                if (res.timeseries_written) coll.add("timeseries", config.timeseries_output);
                 if (config.server_timeseries_output != null and !ad_rec_failed.load(.acquire)) {
                     coll.add("server_timeseries", config.server_timeseries_output);
                 }
@@ -336,7 +360,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     .requests_failed = 0,
                     .status_2xx = 0,
                     .errors_total = 0,
-                    .timeseries_rows = 0,
+                    .timeseries_rows = if (res.timeseries_written) res.timeseries_rows else 0,
                     .artifacts = coll.slice(),
                 }) catch |err| {
                     std.debug.print("warning: artifact index write failed ({s}): {any}\n", .{ index_path, err });
@@ -473,13 +497,16 @@ pub fn main(init: std.process.Init.Minimal) !void {
             var zl_cfg = try config_mod.ZlbenchConfig.loadDefaultOrFile(allocator, config.config_file);
             defer zl_cfg.deinit();
 
-            // P3-2: 区间时序导出（CSV/JSONL）。分布式模式下各节点没有本地监控循环，
-            // 拿不到区间快照，直接跳过并告警——宁缺毋滥，不输出假曲线。
+            // P3-2: 区间时序导出（CSV/JSONL）。单机走本地 SampleRecorder；
+            // distributed 通过节点 live 遥测（SSH live-stderr / Agent sample_page）
+            // 在控制机汇总为逐节点 JSONL 或对齐窗口 CSV。
             var ts_sink: ?timeseries.Sink = null;
+            var dist_collector = dist_timeseries.Collector.init(allocator, config.timeseries_histogram);
+            defer dist_collector.deinit();
+            var dist_timeseries_written = false;
+            var dist_timeseries_rows: usize = 0;
             if (config.timeseries_output) |path| {
-                if (config.distributed) {
-                    std.debug.print("warning: --timeseries is ignored in distributed mode (interval sampling is local-only)\n", .{});
-                } else {
+                if (!config.distributed) {
                     ts_sink = if (config.timeseries_spool_bytes) |budget|
                         timeseries.Sink.openSpool(allocator, path, budget) catch null
                     else
@@ -508,7 +535,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             var server_rec_samples = std.atomic.Value(u64).init(0);
             var server_rec_thread: ?std.Thread = null;
             var server_recorder: @import("stats/server_sample_recorder.zig").Recorder = undefined;
-            if (!config.distributed and config.server_mgmt_socket != null and config.server_timeseries_output != null) {
+            if (config.server_mgmt_socket != null and config.server_timeseries_output != null) {
                 server_recorder = .{
                     .allocator = allocator,
                     .socket_path = config.server_mgmt_socket.?,
@@ -525,8 +552,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     t.join();
                 }
             }
-            var agg = if (config.distributed)
-                cluster.runDistributed(allocator, zl_cfg, effective_config, false, true) catch |err| switch (err) {
+            var agg = if (config.distributed) blk: {
+                const dist_obs = if (config.timeseries_output != null) dist_collector.observer() else null;
+                break :blk cluster.runDistributedObserved(allocator, zl_cfg, effective_config, false, true, dist_obs) catch |err| switch (err) {
                     // 分发前置门（构建一致性 sha）拒绝是"运维可预期失败"：runDistributed
                     // 已经打印了带修复建议的 Error 行，再甩一段 Zig 栈回溯只会让人以为
                     // 工具自己崩了，把真正的原因淹没在噪声里。其余错误仍照常上抛。
@@ -536,9 +564,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
                         std.process.exit(1);
                     },
                     else => return err,
-                }
-            else
-                try runner.runEngineWithHook(allocator, effective_config, false, sample_hook);
+                };
+            } else try runner.runEngineWithHook(allocator, effective_config, false, sample_hook);
 
             // 分布式采集路径（collect_per_node=true）把每 endpoint 明细挂在 agg.per_node 上，
             // host/bind_ip 借用 zl_cfg、error_msg 是独立 dupe；打印完成后必须显式释放堆。
@@ -558,6 +585,24 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 }
             }
 
+            if (config.distributed) {
+                if (config.timeseries_output) |path| {
+                    if (dist_collector.writeToFile(path, config.timeseries_histogram)) |res| {
+                        dist_timeseries_written = true;
+                        dist_timeseries_rows = res.rows;
+                        if (!config.json_output) {
+                            std.debug.print("Timeseries:     {s} ({d} rows, {d} nodes, {d} duplicate samples, {d} write errors)\n", .{
+                                path, res.rows, res.nodes, res.duplicate_samples, res.write_errors,
+                            });
+                        }
+                        if (res.write_errors > 0) {
+                            std.debug.print("warning: distributed timeseries write errors: {d}\n", .{res.write_errors});
+                        }
+                    } else |err| {
+                        std.debug.print("warning: distributed timeseries write failed ({s}): {any}\n", .{ path, err });
+                    }
+                }
+            }
             if (ts_sink) |*s| {
                 if (!config.json_output) {
                     std.debug.print("Timeseries:     {s} ({d} rows, {d} write errors)\n", .{
@@ -566,6 +611,25 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 }
                 if (s.write_errors > 0) {
                     std.debug.print("warning: {d} timeseries rows failed to write\n", .{s.write_errors});
+                }
+            }
+            var server_pair_written = false;
+            if (config.pair_output) |pair_path| {
+                const client_is_jsonl = config.timeseries_output != null and timeseries.formatForPath(config.timeseries_output.?) == .jsonl;
+                if (client_is_jsonl and config.server_timeseries_output != null) {
+                    const pairing = @import("report/server_pairing.zig");
+                    if (pairing.exportPairing(allocator, config.timeseries_output.?, config.server_timeseries_output.?, pair_path)) |pair_res| {
+                        server_pair_written = true;
+                        if (!config.json_output) {
+                            std.debug.print("Server pairs:   {s} ({d} windows, paired={d}, unpaired={d}, apps={d}, dropped_apps={d})\n", .{
+                                pair_path, pair_res.windows, pair_res.paired_windows, pair_res.unpaired_windows, pair_res.apps_emitted, pair_res.dropped_apps,
+                            });
+                        }
+                    } else |err| {
+                        std.debug.print("warning: server pairing failed: {any}\n", .{err});
+                    }
+                } else if (!config.json_output) {
+                    std.debug.print("warning: --pair-output requires --timeseries <client.jsonl> and --server-timeseries\n", .{});
                 }
             }
 
@@ -625,10 +689,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 }
             }
             if (config.artifact_index_output) |index_path| {
-                var artifacts_buf: [8]report.artifact_index.Artifact = undefined;
+                var artifacts_buf: [16]report.artifact_index.Artifact = undefined;
                 var artifact_count: usize = 0;
                 const add_artifact = struct {
-                    fn add(buf: *[8]report.artifact_index.Artifact, count: *usize, kind: []const u8, path: ?[]const u8) void {
+                    fn add(buf: *[16]report.artifact_index.Artifact, count: *usize, kind: []const u8, path: ?[]const u8) void {
                         if (path) |p| {
                             if (p.len > 0 and count.* < buf.len) {
                                 buf[count.*] = .{ .kind = kind, .path = p };
@@ -647,12 +711,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 if (config.server_timeseries_output != null and !server_rec_failed.load(.acquire)) {
                     add_artifact(&artifacts_buf, &artifact_count, "server_timeseries", config.server_timeseries_output);
                 }
+                if (server_pair_written) add_artifact(&artifacts_buf, &artifact_count, "server_pairs", config.pair_output);
                 const errors_total = agg.errors_connect + agg.errors_timeout + agg.errors_read_write + agg.requests_failed;
                 const p99_ms = if (agg.requests_completed > 0)
                     @as(f64, @floatFromInt(agg.latency.percentile(99.0))) / 1_000_000.0
                 else
                     0.0;
-                const ts_rows: usize = if (ts_sink) |*s| s.rows else 0;
+                const ts_rows: usize = if (ts_sink) |*s| s.rows else if (dist_timeseries_written) dist_timeseries_rows else 0;
                 report.artifact_index.writeToFile(allocator, index_path, .{
                     .run_id = env.run_id.slice(),
                     .timestamp = env.timestamp_utc.slice(),
@@ -978,6 +1043,8 @@ test {
     _ = @import("report/artifact_index.zig");
     _ = @import("stats/server_sample.zig");
     _ = @import("stats/server_sample_client.zig");
+    _ = @import("report/server_pairing.zig");
+    _ = @import("orchestrator/dist_timeseries.zig");
     _ = @import("report/csv.zig");
     _ = @import("proto/address.zig");
     _ = @import("proto/http_request.zig");

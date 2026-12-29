@@ -66,7 +66,7 @@ pub fn printHelp() void {
         \\      --latency              Print detailed percentile latency table
         \\      --tolerate-errors      Keep counting but relax fail-closed gating
         \\      --json                 Output machine-readable JSON metrics report
-        \\      --timeseries <path>    Per-interval timeseries export (.csv / .jsonl: qps,p50,p99,rss,fds,cpu,success/error)
+        \\      --timeseries <path>    Per-interval timeseries export (.csv / .jsonl: qps,p50,p99,rss,fds,cpu,success/error; distributed: per-node JSONL / window-aggregated CSV)
         \\      --sock-buf <KB>        Socket buffer size in KB (0 = kernel autotune; raise for high-BDP links)
         \\  -h, --help                 Display this help message
         \\  -v, --version              Display version
@@ -244,6 +244,8 @@ pub fn printReportHelp() void {
         \\      --server-mgmt-socket <path> Sample zlstack mgmt UDS (show app-runtime-json)
         \\      --server-stats-output <f>   Write server app-runtime sample JSON
         \\      --server-timeseries <f>     Write periodic server app-runtime JSONL
+        \\      --pair-output <f>           Pair client JSONL windows with server samples
+        \\      --timeseries <f>            Client timeseries JSONL input for --pair-output
         \\      --grafana-dashboard         Output pre-configured Grafana Dashboard JSON
         \\  -h, --help                      Show this help message
         \\

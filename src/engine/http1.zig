@@ -85,10 +85,15 @@ pub const Http1Conn = struct {
     last_status: u16 = 200,
     metrics_ptr: ?*metrics.WorkerMetrics = null,
     awaiting_rate: bool = false,
+    await_start_ns: u64 = 0,
+    await_last_ns: u64 = 0,
+    await_max_ns: u64 = 0,
     // 连接级指数退避与超时检测
     reconnect_attempts: u32 = 0,
     next_retry_ns: u64 = 0,
     last_activity_ns: u64 = 0,
+    stall_diag_logged: bool = false,
+    worker_tag: u16 = 0,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -200,6 +205,7 @@ pub const Http1Conn = struct {
         if (conn_fsm.gateReconnect(self, time.nanoTimestamp())) return;
         if (self.awaiting_rate) {
             self.awaiting_rate = false;
+            self.await_start_ns = 0;
             m.awaiting_rate_count -= 1;
         }
         self.cleanup(epoll_fd);
@@ -241,15 +247,21 @@ pub const Http1Conn = struct {
         switch (self.state) {
             .backoff => {
                 if (conn_fsm.backoffExpired(self, now)) {
-                    self.startConnect(epoll_fd, m) catch { swallowed.note(.http_connect); };
+                    self.startConnect(epoll_fd, m) catch {
+                        swallowed.note(.http_connect);
+                    };
                 }
             },
             .connecting_tcp, .tls_handshaking, .reading_response => {
                 const expecting = (self.state == .reading_response and self.in_flight > 0) or
                     self.state == .connecting_tcp or self.state == .tls_handshaking;
                 if (expecting and conn_fsm.isIdleTimeout(self, now, timeout_ns)) {
+                    self.logTcpDiag("H1_TIMEOUT_DIAG", m, now);
                     m.recordTimeoutErrorAt(time.nanoTimestamp());
                     self.scheduleReconnect(epoll_fd);
+                } else if (expecting and !self.stall_diag_logged and self.last_activity_ns != 0 and now > self.last_activity_ns + 500 * std.time.ns_per_ms) {
+                    self.stall_diag_logged = true;
+                    self.logTcpDiag("H1_STALL_DIAG", m, now);
                 }
             },
             else => {},
@@ -293,6 +305,55 @@ pub const Http1Conn = struct {
         }
     }
 
+    fn logTcpDiag(self: *Http1Conn, comptime tag: []const u8, m: *metrics.WorkerMetrics, now: u64) void {
+        _ = m;
+        var raw: [256]u8 = [_]u8{0} ** 256;
+        var opt_len: c.socklen_t = raw.len;
+        _ = c.getsockopt(self.fd, c.IPPROTO_TCP, c.TCP_INFO, &raw, &opt_len);
+        const r32 = struct {
+            fn get(buf: *const [256]u8, off: usize) u32 {
+                return std.mem.readInt(u32, buf[off..][0..4], .little);
+            }
+        }.get;
+        var sin: c.sockaddr_in = std.mem.zeroes(c.sockaddr_in);
+        var slen: c.socklen_t = @sizeOf(c.sockaddr_in);
+        _ = c.getsockname(self.fd, @ptrCast(&sin), &slen);
+        const local_port: u16 = std.mem.bigToNative(u16, sin.sin_port);
+        const idle_ms = if (self.last_activity_ns != 0 and now > self.last_activity_ns) (now - self.last_activity_ns) / std.time.ns_per_ms else 0;
+        const state_name: []const u8 = @tagName(self.state);
+        std.log.warn(tag ++ "|ts_ns={d}|worker={d}|conn={d}|state={s}|inflight={d}|samples={d}|request_len={d}|idle_ms={d}|tcp_state={d}|unacked={d}|retrans={d}|total_retrans={d}|backoff={d}|rto_us={d}|last_data_sent_ms={d}|last_ack_recv_ms={d}|last_data_recv_ms={d}|notsent={d}|snd_wnd={d}|rcv_wnd={d}|snd_cwnd={d}|segs_out={d}|data_segs_out={d}|bytes_sent={d}|bytes_acked={d}|bytes_retrans={d}|local_port={d}|await_max_ms={d}|await_last_ms={d}", .{
+            now,
+            self.worker_tag,
+            self.id,
+            state_name,
+            self.in_flight,
+            self.sample_count,
+            self.request_len,
+            idle_ms,
+            raw[0],
+            r32(&raw, 24),
+            r32(&raw, 36),
+            r32(&raw, 100),
+            raw[4],
+            r32(&raw, 8),
+            r32(&raw, 44),
+            r32(&raw, 56),
+            r32(&raw, 52),
+            r32(&raw, 144),
+            r32(&raw, 228),
+            r32(&raw, 232),
+            r32(&raw, 80),
+            r32(&raw, 136),
+            r32(&raw, 156),
+            std.mem.readInt(u64, raw[200..208], .little),
+            std.mem.readInt(u64, raw[120..128], .little),
+            std.mem.readInt(u64, raw[208..216], .little),
+            local_port,
+            self.await_max_ns / std.time.ns_per_ms,
+            self.await_last_ns / std.time.ns_per_ms,
+        });
+    }
+
     /// 迭代驱动连接状态机，支持基于管道（Pipelining）的连续请求调度
     pub fn driveLoop(self: *Http1Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) anyerror!void {
         drive: while (true) {
@@ -307,6 +368,7 @@ pub const Http1Conn = struct {
                         if (!session.beginPendingRequest(self, m)) {
                             if (!self.awaiting_rate) {
                                 self.awaiting_rate = true;
+                                self.await_start_ns = time.nanoTimestamp();
                                 m.awaiting_rate_count += 1;
                             }
                             if (self.in_flight > 0) {
@@ -489,7 +551,9 @@ pub const Http1Conn = struct {
     /// 空闲时由 Worker 调用，retry 因限速挂起的请求
     pub fn tick(self: *Http1Conn, epoll_fd: c_int, m: *metrics.WorkerMetrics) void {
         if (self.awaiting_rate) {
-            self.driveLoop(epoll_fd, m) catch { swallowed.note(.http_drive); };
+            self.driveLoop(epoll_fd, m) catch {
+                swallowed.note(.http_drive);
+            };
         }
     }
 

@@ -57,8 +57,7 @@ pub const Recorder = struct {
                 return;
             };
             defer self.allocator.free(raw);
-            var parsed = sample.parse(self.allocator, raw) catch |err| {
-                _ = err;
+            var parsed = sample.parse(self.allocator, raw) catch {
                 self.failed.store(true, .release);
                 return;
             };
