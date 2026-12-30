@@ -753,6 +753,28 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
 }
 
+const ImportedValidity = struct {
+    valid: bool,
+    reason: []const u8,
+};
+
+fn importedValidity(
+    source_valid: ?bool,
+    source_reason: ?[]const u8,
+    requests_completed: u64,
+    requests_failed: u64,
+    errors_connect: u64,
+    errors_timeout: u64,
+    errors_read_write: u64,
+) ImportedValidity {
+    const transport_clean = errors_connect == 0 and errors_timeout == 0 and errors_read_write == 0;
+    const valid = (source_valid orelse (requests_completed > 0 and requests_failed == 0)) and transport_clean;
+    return .{
+        .valid = valid,
+        .reason = source_reason orelse if (valid) "ok" else "request_or_transport_errors",
+    };
+}
+
 fn handleJsonReportConversion(allocator: std.mem.Allocator, input_path: []const u8, config: cli.Config) !void {
     const p_z = try std.fmt.allocPrintSentinel(allocator, "{s}", .{input_path}, 0);
     defer allocator.free(p_z);
@@ -930,6 +952,17 @@ fn handleJsonReportConversion(allocator: std.mem.Allocator, input_path: []const 
     if (root.object.get("errors_read_write")) |v| if (v == .integer) {
         agg.errors_read_write = @intCast(v.integer);
     };
+    // JSON imports must preserve the source run's fail-closed verdict. A report
+    // can have every request completed while transport errors or client
+    // saturation still make the sample invalid.
+    var imported_valid: ?bool = null;
+    var imported_reason: ?[]const u8 = null;
+    if (root.object.get("valid")) |v| {
+        if (v == .bool) imported_valid = v.bool;
+    }
+    if (root.object.get("validity_reason")) |v| {
+        if (v == .string) imported_reason = v.string;
+    }
 
     if (root.object.get("latency_ms")) |lat_obj| {
         if (lat_obj == .object) {
@@ -951,7 +984,17 @@ fn handleJsonReportConversion(allocator: std.mem.Allocator, input_path: []const 
             }
         }
     }
-    agg.valid = (agg.requests_completed > 0 and agg.requests_failed == 0);
+    const validity = importedValidity(
+        imported_valid,
+        imported_reason,
+        agg.requests_completed,
+        agg.requests_failed,
+        agg.errors_connect,
+        agg.errors_timeout,
+        agg.errors_read_write,
+    );
+    agg.valid = validity.valid;
+    agg.validity_reason = validity.reason;
 
     const meta = report.ReportMetadata{
         .target_url = "JSON Import",
@@ -981,7 +1024,7 @@ fn handleJsonReportConversion(allocator: std.mem.Allocator, input_path: []const 
             .concurrency = agg.concurrency,
             .workers = agg.total_workers,
             .valid = agg.valid,
-            .validity_reason = if (agg.valid) "ok" else "invalid",
+            .validity_reason = agg.validity_reason,
             .qps = agg.qps,
             .p99_ms = p99_ms,
             .requests_completed = agg.requests_completed,
@@ -1008,6 +1051,20 @@ test "main: ignoreSigPipe 让写已关闭管道返回 EPIPE 而不是打死进�
     const err: u16 = @intCast(std.c._errno().*); // @intCast 需要具名目标类型
     try std.testing.expectEqual(@as(u16, 32), err); // EPIPE
     _ = std.c.close(pfd[1]);
+}
+
+test "main: imported report preserves transport invalidity" {
+    const invalid = importedValidity(true, null, 3000, 0, 0, 0, 12);
+    try std.testing.expect(!invalid.valid);
+    try std.testing.expectEqualStrings("request_or_transport_errors", invalid.reason);
+
+    const source_reason = importedValidity(false, "client_cpu_saturated", 3000, 0, 0, 0, 0);
+    try std.testing.expect(!source_reason.valid);
+    try std.testing.expectEqualStrings("client_cpu_saturated", source_reason.reason);
+
+    const clean = importedValidity(null, null, 3000, 0, 0, 0, 0);
+    try std.testing.expect(clean.valid);
+    try std.testing.expectEqualStrings("ok", clean.reason);
 }
 
 test {
