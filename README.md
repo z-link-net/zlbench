@@ -76,7 +76,7 @@ zlbench/
 │   │   ├── cluster_agent.zig / cluster_deploy.zig / cluster_start.zig
 │   │   ├── cluster_live.zig / cluster_result.zig / cluster_types.zig
 │   │   ├── cluster_worker.zig / cluster_worker_exec.zig
-│   │   ├── agent_cluster.zig          # agent 集群调度与聚合
+│   │   ├── cluster_manager.zig          # agent 集群调度与聚合
 │   │   └── remote_args.zig / remote_exec.zig
 │   ├── doctor/
 │   │   └── doctor.zig                 # NUMA、大页、NIC 队列与 sysctl/ulimit 检查
@@ -94,7 +94,7 @@ zlbench/
 │   │   ├── metrics_aggregate.zig      # 多 worker / 多节点聚合
 │   │   ├── stdout.zig                 # --json 输出通道
 │   │   ├── environ.zig                # 环境元数据与 run_id
-│   │   ├── procsample.zig             # /proc 采样（RSS/fd/CPU tick/drop/重传）
+│   │   ├── proc_sample.zig             # /proc 采样（RSS/fd/CPU tick/drop/重传）
 │   │   ├── saturation.zig             # 发压端饱和判定
 │   │   ├── affinity.zig               # CPU 亲和
 │   │   ├── ddsketch.zig               # DDSketch 分位
@@ -136,12 +136,7 @@ zlbench/
 │   ├── h3_interop_smoke.sh            # H3 与 aioquic 的互操作冒烟（非门禁）
 │   └── h3_aioquic_server.py           # 上述冒烟用的 aioquic 服务端
 │
-├── ci/                                # 外部项目 CI 集成
-│   ├── curl_perf_gate.sh              # cURL 门禁脚本
-│   ├── github-action-perf-gate.yml    # GitHub Actions 模板
-│   └── gitlab-ci-perf-gate.yml        # GitLab CI 模板
-│
-├── plugins/                           # 被测服务调优与接入说明
+├── plugins/                           # 被测服务接入 Profile（文档，非代码插件）
 │   ├── README.md                      # 总览、接入流程与新增 profile 约定
 │   ├── nginx/README.md
 │   ├── envoy/README.md

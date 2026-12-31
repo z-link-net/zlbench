@@ -7,7 +7,7 @@ pub const worker = @import("../engine/worker.zig");
 pub const time = @import("../stats/time.zig");
 pub const websocket = @import("../engine/websocket.zig");
 pub const grpc = @import("../engine/grpc.zig");
-pub const procsample = @import("../stats/procsample.zig");
+pub const proc_sample = @import("../stats/proc_sample.zig");
 pub const timeseries = @import("../report/timeseries.zig");
 pub const saturation = @import("../stats/saturation.zig");
 
@@ -493,7 +493,7 @@ pub fn runEngineWithHook(
     var snap_prev = metrics.LatencyHistogram{};
     var have_snapshot = false;
     var histogram_window_valid = true;
-    var proc_sampler = procsample.Sampler.init();
+    var proc_sampler = proc_sample.Sampler.init();
     const sample_interval_ns: u64 = if (hook) |h|
         @intFromFloat(@max(h.interval_s, 0.2) * 1_000_000_000.0)
     else

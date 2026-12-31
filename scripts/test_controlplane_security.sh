@@ -56,22 +56,39 @@ fi
 say "=== 控制面安全门禁: ${BIN} ==="
 
 # ---------------------------------------------------------------------------
-# 1. 绑定面：非回环 + 无令牌允许启动并输出告警
+# 1. 绑定面：非回环 + 无令牌 = 拒绝启动（退出码 2），不是只告警
 # ---------------------------------------------------------------------------
-say "[1/8] 非回环绑定在无令牌时告警并允许启动"
+say "[1/8] 非回环绑定在无令牌时拒绝启动（fail-closed）"
 
 for cmd in ui agent; do
   out=$(timeout 2 "${BIN}" "${cmd}" --host 0.0.0.0 --port "$((PORT + 1))" 2>&1)
   rc=$?
-  if [ "${rc}" -eq 124 ]; then
-    pass "${cmd}: 非回环无令牌可启动（超时 124 表示在监听）"
+  if [ "${rc}" -eq 2 ]; then
+    pass "${cmd}: 非回环无令牌拒绝启动（退出码 2）"
   else
-    fail "${cmd}: 期望超时 124（正常监听），实际 ${rc}: ${out}"
+    fail "${cmd}: 期望退出码 2，实际 ${rc}: ${out}"
   fi
   if printf '%s' "${out}" | grep -q 'ZLBENCH_API_TOKEN'; then
-    pass "${cmd}: 告警提到 ZLBENCH_API_TOKEN"
+    pass "${cmd}: 拒绝原因提到 ZLBENCH_API_TOKEN"
   else
-    fail "${cmd}: 未打印 ZLBENCH_API_TOKEN 告警"
+    fail "${cmd}: 拒绝原因未提到 ZLBENCH_API_TOKEN"
+  fi
+done
+
+# 显式旁路：ZLBENCH_INSECURE_UNAUTH_BIND=1 允许启动（超时 124 表示在监听）。
+# 旁路必须打印 WARN，不能静默放行。
+for cmd in ui agent; do
+  out=$(ZLBENCH_INSECURE_UNAUTH_BIND=1 timeout 2 "${BIN}" "${cmd}" --host 0.0.0.0 --port "$((PORT + 3))" 2>&1)
+  rc=$?
+  if [ "${rc}" -eq 124 ]; then
+    pass "${cmd}: ZLBENCH_INSECURE_UNAUTH_BIND=1 显式旁路可启动"
+  else
+    fail "${cmd}: 旁路期望超时 124（在监听），实际 ${rc}: ${out}"
+  fi
+  if printf '%s' "${out}" | grep -q 'ZLBENCH_INSECURE_UNAUTH_BIND=1 已显式放行'; then
+    pass "${cmd}: 旁路打印 WARN 告警"
+  else
+    fail "${cmd}: 旁路未打印 WARN 告警"
   fi
 done
 
@@ -108,7 +125,9 @@ if [ "${ready}" -ne 1 ]; then
 fi
 
 post_job() {
-  curl -s -o /tmp/zlbench_sec_body -w '%{http_code}' -X POST "${BASE}/api/v1/jobs" "$@"
+  # /api/v1/jobs 等写路径要求 JSON Content-Type（内容类型门禁）；
+  # curl -d 默认是 x-www-form-urlencoded，会先被 415 挡住而测不到鉴权/目标面。
+  curl -s -o /tmp/zlbench_sec_body -w '%{http_code}' -X POST "${BASE}/api/v1/jobs" -H "Content-Type: application/json" "$@"
 }
 
 code=$(post_job -d '{"target_url":"http://127.0.0.1:8080/","concurrency":2,"duration_s":1}')
@@ -289,7 +308,7 @@ if "${BIN}" help agent 2>&1 | grep -q -- '--max-tasks'; then
 else
   fail "agent help 未列出 --max-tasks"
 fi
-if grep -q 'agent concurrency limit reached' "${REPO_ROOT}/src/agent/agent.zig"; then
+if grep -q 'agent concurrency limit reached' "${REPO_ROOT}/src/agent/agent_rpc.zig"; then
   pass "超限派发返回显式 429（不排队、不假装接受）"
 else
   fail "缺 429 并发闸门"
@@ -311,7 +330,7 @@ if [ "${ready}" -ne 1 ]; then
   fail "任务历史门禁：ui 未能在 ${JOBPORT} 启动"
 else
   # 指向一个必然连不上的端口：本段只验"落盘 + 重启可恢复"，与压测是否成功无关
-  jid=$(curl -s -X POST "${JOBBASE}/api/v1/jobs" -d '{"url":"http://127.0.0.1:1/","concurrency":1,"duration":"1s"}' |
+  jid=$(curl -s -X POST "${JOBBASE}/api/v1/jobs" -H "Content-Type: application/json" -d '{"url":"http://127.0.0.1:1/","concurrency":1,"duration":"1s"}' |
     sed -n 's/.*"job_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
   if [ -n "${jid}" ]; then
     pass "异步任务受理并回 job_id（${jid}）"
@@ -358,7 +377,7 @@ say "[8/8] webui 分层结构与依赖方向（#12 拆分的回归护栏）"
 
 WEBUI_DIR="${REPO_ROOT}/src/webui"
 # 拆分后各层文件必须存在，缺一层就说明有人把代码又堆回单文件
-for layer in futex http_util jobs routes webui; do
+for layer in futex http_util jobs jobs_baseline routes routes_dispatch job_spec webui; do
   if [ -f "${WEBUI_DIR}/${layer}.zig" ]; then
     pass "分层文件存在：src/webui/${layer}.zig"
   else
@@ -402,7 +421,7 @@ fi
 
 # 单文件行数上限：webui.zig 只该是 façade，层文件不许重新长成 1.8k 行巨兽
 max_lines_for() { case "$1" in webui) echo 400;; routes) echo 1100;; *) echo 900;; esac; }
-for layer in futex http_util jobs routes webui; do
+for layer in futex http_util jobs jobs_baseline routes webui; do
   f="${WEBUI_DIR}/${layer}.zig"
   [ -f "${f}" ] || continue
   n=$(wc -l < "${f}")
@@ -437,9 +456,10 @@ owns() { # owns <symbol> <expected layer>
     fail "${1} 定义不唯一或不在 ${2}.zig（实际:${where:- 无}，共 ${total} 处）"
   fi
 }
+# 位置坐标随 sanctioned 拆分更新：dispatch 归 routes_dispatch，spec 解析归 job_spec
 owns startServer webui
-owns handleClientThread routes
-owns parseJobSpecFromHttp jobs
+owns handleClientThread routes_dispatch
+owns parseJobSpecFromHttp job_spec
 owns sendJsonResponse http_util
 owns FutexMutex futex
 
@@ -461,7 +481,7 @@ no_upref http_util jobs routes webui
 
 # @import 必须真被使用：死 import 会把整层编译图绑死，拆分收益归零
 dead_import=""
-for layer in futex http_util jobs routes webui; do
+for layer in futex http_util jobs jobs_baseline routes webui; do
   f="${WEBUI_DIR}/${layer}.zig"
   [ -f "${f}" ] || continue
   for name in $(grep -oE '^(pub )?const [A-Za-z_][A-Za-z0-9_]* = @import' "${f}" |
@@ -476,7 +496,7 @@ else
 fi
 
 # 新层的 test 不会自动进测试图，必须在 main.zig 显式挂载（否则覆盖率静默塌陷）
-for layer in futex http_util jobs routes; do
+for layer in futex http_util jobs jobs_baseline routes; do
   if grep -qF "_ = @import(\"webui/${layer}.zig\")" "${REPO_ROOT}/src/main.zig"; then
     pass "main.zig 已把 ${layer}.zig 挂进测试图"
   else

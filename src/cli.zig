@@ -197,6 +197,16 @@ pub const Config = struct {
     /// CI 友好输出：CSV（数据分析）与 JUnit XML（Jenkins/GitLab 测试报告）
     csv_output: ?[]const u8 = null,
     junit_output: ?[]const u8 = null,
+    /// P7 D7.1 产物索引 manifest 路径（JSON）。
+    artifact_index_output: ?[]const u8 = null,
+    /// P7 D7.1 服务端 mgmt UDS 采样路径（查询 show app-runtime-json）。
+    server_mgmt_socket: ?[]const u8 = null,
+    /// 服务端采样原始 JSON 输出文件。
+    server_stats_output: ?[]const u8 = null,
+    /// 服务端逐秒采样 JSONL 输出文件。
+    server_timeseries_output: ?[]const u8 = null,
+    /// P7 D7.1 客户端逐秒窗口与服务端采样 JSONL 配对输出（JSONL）。
+    pair_output: ?[]const u8 = null,
     /// 区间时序导出（P3-2）：`.jsonl` 走 JSONL，其余按 CSV。
     /// 按秒记录 qps/requests/errors/p50/p99/rss/fds/cpu，用于定位拐点。
     timeseries_output: ?[]const u8 = null,

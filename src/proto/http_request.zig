@@ -9,7 +9,7 @@ const c = @cImport({
     @cInclude("unistd.h");
 });
 
-pub const Error = error{ Closed, TooLarge };
+pub const Error = error{ Closed, TooLarge, InvalidContentLength };
 
 pub fn header(req: []const u8, name: []const u8) ?[]const u8 {
     const header_end = std.mem.indexOf(u8, req, "\r\n\r\n") orelse req.len;
@@ -25,16 +25,24 @@ pub fn header(req: []const u8, name: []const u8) ?[]const u8 {
     return null;
 }
 
-fn contentLength(headers: []const u8) ?usize {
+fn contentLength(headers: []const u8) Error!?usize {
+    var found: ?usize = null;
     var it = std.mem.splitScalar(u8, headers, '\n');
+    _ = it.next();
     while (it.next()) |line| {
-        const t = std.mem.trimEnd(u8, line, "\r");
-        if (t.len >= 15 and std.ascii.eqlIgnoreCase(t[0..15], "content-length:")) {
-            const v = std.mem.trim(u8, t[15..], " ");
-            return std.fmt.parseInt(usize, v, 10) catch return null;
+        const t = std.mem.trim(u8, line, " \r\t");
+        const colon = std.mem.indexOfScalar(u8, t, ':') orelse continue;
+        const name = std.mem.trim(u8, t[0..colon], " \t");
+        if (!std.ascii.eqlIgnoreCase(name, "content-length")) continue;
+        const v = std.mem.trim(u8, t[colon + 1 ..], " \t");
+        const parsed = std.fmt.parseInt(usize, v, 10) catch return error.InvalidContentLength;
+        if (found) |prev| {
+            if (prev != parsed) return error.InvalidContentLength;
+        } else {
+            found = parsed;
         }
     }
-    return null;
+    return found;
 }
 
 /// 循环 recv 直到 buf 中出现 end-of-headers；返回 end-of-headers 偏移（含其后的 \r\n\r\n）。
@@ -53,7 +61,7 @@ fn recvUntilHeaders(fd: std.posix.fd_t, buf: []u8, n: *usize) Error!usize {
 pub fn readRequest(fd: std.posix.fd_t, buf: []u8) Error![]u8 {
     var n: usize = 0;
     const header_end = try recvUntilHeaders(fd, buf, &n);
-    if (contentLength(buf[0 .. header_end - 4])) |cl| {
+    if (try contentLength(buf[0 .. header_end - 4])) |cl| {
         if (cl > buf.len - header_end) return Error.TooLarge;
         while (n < header_end + cl) {
             const r = c.recv(fd, @ptrCast(&buf[n]), buf.len - n, 0);
@@ -68,7 +76,7 @@ pub fn readRequest(fd: std.posix.fd_t, buf: []u8) Error![]u8 {
 pub fn readResponse(fd: std.posix.fd_t, buf: []u8) Error![]u8 {
     var n: usize = 0;
     const header_end = try recvUntilHeaders(fd, buf, &n);
-    if (contentLength(buf[0 .. header_end - 4])) |cl| {
+    if (try contentLength(buf[0 .. header_end - 4])) |cl| {
         if (cl > buf.len - header_end) return Error.TooLarge;
         while (n < header_end + cl) {
             const r = c.recv(fd, @ptrCast(&buf[n]), buf.len - n, 0);
@@ -194,9 +202,11 @@ test "http_request: readResponse honors Content-Length and EOF mode" {
     _ = std.c.close(sp2[0]);
 }
 
-test "http_request: contentLength is case-insensitive and tolerant" {
-    try std.testing.expectEqual(@as(?usize, 42), contentLength("GET /x HTTP/1.1\r\nContent-Length: 42\r\n"));
-    try std.testing.expectEqual(@as(?usize, 7), contentLength("GET /x HTTP/1.1\r\ncoNTENT-leNGTH:7\r\n"));
-    try std.testing.expectEqual(@as(?usize, null), contentLength("GET /x HTTP/1.1\r\nConnection: close\r\n"));
-    try std.testing.expectEqual(@as(?usize, null), contentLength("GET /x HTTP/1.1\r\nContent-Length: notanumber\r\n"));
+test "http_request: contentLength is case-insensitive, strict and duplicate-aware" {
+    try std.testing.expectEqual(@as(?usize, 42), try contentLength("GET /x HTTP/1.1\r\nContent-Length: 42\r\n"));
+    try std.testing.expectEqual(@as(?usize, 7), try contentLength("GET /x HTTP/1.1\r\ncoNTENT-leNGTH:7\r\n"));
+    try std.testing.expectEqual(@as(?usize, null), try contentLength("GET /x HTTP/1.1\r\nConnection: close\r\n"));
+    try std.testing.expectError(Error.InvalidContentLength, contentLength("GET /x HTTP/1.1\r\nContent-Length: notanumber\r\n"));
+    try std.testing.expectError(Error.InvalidContentLength, contentLength("GET /x HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n"));
+    try std.testing.expectEqual(@as(?usize, 5), try contentLength("GET /x HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 5\r\n"));
 }

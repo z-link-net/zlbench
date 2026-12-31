@@ -1,11 +1,11 @@
-# 22 · 插件与被测服务接入指南
+# 22 · 被测服务接入 Profile（文档）
 
 `plugins/` 下各被测服务（SUT）的调优与接入方法。任何 HTTP/1.1/2/3 微服务都可以通过
 zlbench 的 REST API 接入性能门禁。
 
-## 1. 插件目录结构
+## 1. Profile 目录结构
 
-`plugins/` 下四个目录：`nginx/`（反代与 Web 压测配置调优）、`envoy/`（Envoy 压测配置）、
+`plugins/` 下四个目录为文档 Profile（非运行时代码插件）：`nginx/`（反代与 Web 压测配置调优）、`envoy/`（Envoy 压测配置）、
 `generic_http/`（任意 HTTP 微服务接入）、`zlstack/`（AF_XDP / DPDK 内核旁路栈诊断）。
 目录总览、统一接入流程与新增 profile 约定见 [`plugins/README.md`](../../plugins/README.md)。
 
@@ -167,10 +167,13 @@ curl -X POST http://<zlbench-host>:8091/api/v1/benchmark \
 
 ### 4.2 便携式 cURL 门禁
 
+仓库不再附带 `ci/curl_perf_gate.sh`，直接调用同一端点即可：
+
 ```bash
-# 语法: bash ci/curl_perf_gate.sh <项目名> <URL> <并发> <时长s> <P99上限ms>
-ZLBENCH_HOST="http://<zlbench>:8091" bash ci/curl_perf_gate.sh \
-  my-service http://<service>:8080/ 1000 10 20
+curl -s -o /dev/null -w '%{http_code}\n' -X POST "$ZLBENCH_HOST/api/v1/benchmark" \
+  -H 'Content-Type: application/json' \
+  -d '{"project":"my-service","url":"http://<service>:8080/","concurrency":1000,"duration_s":10,"sla_p99_ms":20}'
+# 200 = PASS；412 = FAIL
 ```
 
 ### 4.3 GitHub Actions 模板

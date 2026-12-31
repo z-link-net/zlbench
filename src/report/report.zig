@@ -7,6 +7,7 @@ pub const csv = @import("csv.zig");
 pub const metrics = @import("../stats/metrics.zig");
 pub const environ = @import("../stats/environ.zig");
 pub const timeseries = @import("timeseries.zig");
+pub const artifact_index = @import("artifact_index.zig");
 
 pub const Stability = struct {
     verdict: []const u8,

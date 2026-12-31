@@ -1,4 +1,4 @@
-import { escapeHtml, metric } from './core.js';
+import { apiFetch, escapeHtml, metric } from './core.js';
 import { t } from './i18n.js';
 import { state } from './state.js';
 
@@ -33,7 +33,7 @@ const evidenceRequests = new Map();
 export function fetchJobEvidence(jobId) {
   if (evidenceRequests.has(jobId)) return evidenceRequests.get(jobId);
   const path = '/api/v1/jobs/' + encodeURIComponent(jobId) + '/evidence';
-  const request = fetch(path, { signal: AbortSignal.timeout(3000) }).then(response => {
+  const request = apiFetch(path, { signal: AbortSignal.timeout(3000) }).then(response => {
     if (!response.ok) throw new Error(response.status);
     return response.json();
   }).then(({ evidence, nodes, run_config }) => {

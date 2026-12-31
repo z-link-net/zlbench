@@ -85,14 +85,18 @@ pub fn startAgentDaemon(allocator: std.mem.Allocator, bind_ip: []const u8, port:
         }
     }
     // --host 同时作用于 ui/agent：agent_bind_ip 此前是死配置（永远绑 ::），此处补齐口径。
-    const bind_all = std.mem.eql(u8, bind_ip, "0.0.0.0") or std.mem.eql(u8, bind_ip, "::") or bind_ip.len == 0; // allow-hardcoded: 全接口绑定语义判定
+    const bind_all = security.isWildcardBind(bind_ip);
 
     if (!security.isLoopbackBind(bind_ip) and global_agent_state.api_token == null) {
-        std.debug.print(
-            "Security:           [WARN] agent 绑定 {s} 但 ZLBENCH_API_TOKEN 未设置 —— RPC 处于未鉴权开放状态，仅限可信内网使用。\n" ++
-                "                    如需鉴权：export ZLBENCH_API_TOKEN=<token>\n",
-            .{if (bind_ip.len == 0) "::" else bind_ip},
-        );
+        if (!security.insecureBindOverride()) {
+            std.debug.print(
+                "Security:           [FATAL] agent 绑定 {s}（非回环）但 ZLBENCH_API_TOKEN 未设置，拒绝启动。\n" ++
+                    "                    修复：export ZLBENCH_API_TOKEN=<token>，或只绑回环（--host 127.0.0.1）。\n" ++
+                    "                    显式承担风险继续：export ZLBENCH_INSECURE_UNAUTH_BIND=1（仍不建议）。\n",
+                .{if (bind_ip.len == 0) "::" else bind_ip},
+            );
+            std.process.exit(2);
+        }
     }
 
     const sock_fd = c.socket(c.AF_INET6, c.SOCK_STREAM, 0);
@@ -160,7 +164,11 @@ pub fn startAgentDaemon(allocator: std.mem.Allocator, bind_ip: []const u8, port:
     if (global_agent_state.api_token != null) {
         std.debug.print("Security:           Bearer token auth ENABLED\n", .{});
     } else {
-        std.debug.print("Security:           token auth OFF (loopback-only bind)\n", .{});
+        const sec_msg = if (security.insecureBindOverride() and !security.isLoopbackBind(bind_ip))
+            "[WARN] ZLBENCH_INSECURE_UNAUTH_BIND=1 已显式放行未鉴权非回环绑定 —— agent RPC 处于未鉴权开放状态，仅限可信内网使用"
+        else
+            "token auth OFF (loopback bind)";
+        std.debug.print("Security:           {s}\n", .{sec_msg});
     }
     const allowlist = security.envAllowlist();
     if (allowlist.len == 0) {

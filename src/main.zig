@@ -23,6 +23,7 @@ const ZLBENCH_VERSION = build_options.version;
 pub const template = @import("scenarios/template.zig");
 pub const environ = @import("stats/environ.zig");
 pub const timeseries = @import("report/timeseries.zig");
+pub const dist_timeseries = @import("orchestrator/dist_timeseries.zig");
 pub const saturation = @import("stats/saturation.zig");
 pub const transaction = @import("scenarios/transaction.zig");
 const posix_c = @import("engine/csys.zig").c;
@@ -260,6 +261,28 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 return;
             }
 
+            if (config.pair_output) |pair_path| {
+                const client_path = config.timeseries_output orelse {
+                    std.debug.print("Error: --pair-output requires --timeseries <client.jsonl>\n", .{});
+                    return error.MissingArgumentValue;
+                };
+                const server_path = config.server_timeseries_output orelse {
+                    std.debug.print("Error: --pair-output requires --server-timeseries <server.jsonl>\n", .{});
+                    return error.MissingArgumentValue;
+                };
+                const pairing = @import("report/server_pairing.zig");
+                const result = pairing.exportPairing(allocator, client_path, server_path, pair_path) catch |err| {
+                    std.debug.print("Error: server pairing failed: {any}\n", .{err});
+                    std.process.exit(1);
+                };
+                if (!config.json_output) {
+                    std.debug.print("Server pairing: {s} ({d} windows, paired={d}, unpaired={d}, apps={d}, dropped_apps={d})\n", .{
+                        pair_path, result.windows, result.paired_windows, result.unpaired_windows, result.apps_emitted, result.dropped_apps,
+                    });
+                }
+                return;
+            }
+
             if (config.report_input_json) |input_path| {
                 try handleJsonReportConversion(allocator, input_path, config);
                 return;
@@ -276,9 +299,73 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
             if (config.max_steps) |m| zl_cfg.adaptive.max_steps = m;
 
+            const srv_rec_mod = @import("stats/server_sample_recorder.zig");
+            var ad_rec_stop = std.atomic.Value(bool).init(false);
+            var ad_rec_failed = std.atomic.Value(bool).init(false);
+            var ad_rec_samples = std.atomic.Value(u64).init(0);
+            var ad_rec_thread: ?std.Thread = null;
+            var ad_recorder: srv_rec_mod.Recorder = undefined;
+            if (config.server_mgmt_socket != null and config.server_timeseries_output != null) {
+                ad_recorder = .{
+                    .allocator = allocator,
+                    .socket_path = config.server_mgmt_socket.?,
+                    .output_path = config.server_timeseries_output.?,
+                    .stop = &ad_rec_stop,
+                    .failed = &ad_rec_failed,
+                    .samples = &ad_rec_samples,
+                };
+                ad_rec_thread = std.Thread.spawn(.{}, srv_rec_mod.Recorder.run, .{&ad_recorder}) catch null;
+            }
+            defer if (ad_rec_thread) |t| {
+                ad_rec_stop.store(true, .release);
+                t.join();
+            };
             const res = try adaptive.runAdaptive(allocator, zl_cfg, config);
+            if (ad_rec_thread) |t| {
+                ad_rec_stop.store(true, .release);
+                t.join();
+                ad_rec_thread = null;
+            }
+            if (config.server_timeseries_output) |sp| {
+                if (!config.json_output) std.debug.print("Server samples: {s} ({d} rows, failed={})\n", .{ sp, ad_rec_samples.load(.monotonic), ad_rec_failed.load(.acquire) });
+            }
             if (config.html_output != null or config.prom_output != null or config.markdown_output != null) {
                 try report.exportAdaptiveReports(allocator, config.html_output, config.prom_output, config.markdown_output, res);
+            }
+            if (config.artifact_index_output) |index_path| {
+                var coll = report.artifact_index.Collector{};
+                coll.add("html", config.html_output);
+                coll.add("prometheus", config.prom_output);
+                coll.add("markdown", config.markdown_output);
+                if (res.timeseries_written) coll.add("timeseries", config.timeseries_output);
+                if (config.server_timeseries_output != null and !ad_rec_failed.load(.acquire)) {
+                    coll.add("server_timeseries", config.server_timeseries_output);
+                }
+                const env = environ.Environment.capture(res.proto, "local", config.seed);
+                report.artifact_index.writeToFile(allocator, index_path, .{
+                    .run_id = env.run_id.slice(),
+                    .timestamp = env.timestamp_utc.slice(),
+                    .version = env.version.slice(),
+                    .git_sha = env.git_sha.slice(),
+                    .sut_sha = env.sut_sha.slice(),
+                    .nodes = env.nodes.slice(),
+                    .target_url = res.target_url,
+                    .proto = res.proto,
+                    .concurrency = res.peak_concurrency,
+                    .valid = !res.circuit_broken,
+                    .validity_reason = if (res.circuit_broken) "circuit_broken" else "ok",
+                    .qps = res.peak_qps,
+                    .p99_ms = res.knee_point_p99_ms,
+                    .requests_completed = 0,
+                    .requests_failed = 0,
+                    .status_2xx = 0,
+                    .errors_total = 0,
+                    .timeseries_rows = if (res.timeseries_written) res.timeseries_rows else 0,
+                    .artifacts = coll.slice(),
+                }) catch |err| {
+                    std.debug.print("warning: artifact index write failed ({s}): {any}\n", .{ index_path, err });
+                };
+                if (!config.json_output) std.debug.print("  [✓] Artifact index exported:        {s}\n", .{index_path});
             }
             return;
         },
@@ -410,13 +497,16 @@ pub fn main(init: std.process.Init.Minimal) !void {
             var zl_cfg = try config_mod.ZlbenchConfig.loadDefaultOrFile(allocator, config.config_file);
             defer zl_cfg.deinit();
 
-            // P3-2: 区间时序导出（CSV/JSONL）。分布式模式下各节点没有本地监控循环，
-            // 拿不到区间快照，直接跳过并告警——宁缺毋滥，不输出假曲线。
+            // P3-2: 区间时序导出（CSV/JSONL）。单机走本地 SampleRecorder；
+            // distributed 通过节点 live 遥测（SSH live-stderr / Agent sample_page）
+            // 在控制机汇总为逐节点 JSONL 或对齐窗口 CSV。
             var ts_sink: ?timeseries.Sink = null;
+            var dist_collector = dist_timeseries.Collector.init(allocator, config.timeseries_histogram);
+            defer dist_collector.deinit();
+            var dist_timeseries_written = false;
+            var dist_timeseries_rows: usize = 0;
             if (config.timeseries_output) |path| {
-                if (config.distributed) {
-                    std.debug.print("warning: --timeseries is ignored in distributed mode (interval sampling is local-only)\n", .{});
-                } else {
+                if (!config.distributed) {
                     ts_sink = if (config.timeseries_spool_bytes) |budget|
                         timeseries.Sink.openSpool(allocator, path, budget) catch null
                     else
@@ -440,8 +530,31 @@ pub fn main(init: std.process.Init.Minimal) !void {
             // 分布式模式没有本地区间采样：既不出时序，也不谎报客户端饱和
             const sample_hook: ?runner.SampleHook = if (config.distributed) null else recorder.hook(1.0);
 
-            var agg = if (config.distributed)
-                cluster.runDistributed(allocator, zl_cfg, effective_config, false, true) catch |err| switch (err) {
+            var server_rec_stop = std.atomic.Value(bool).init(false);
+            var server_rec_failed = std.atomic.Value(bool).init(false);
+            var server_rec_samples = std.atomic.Value(u64).init(0);
+            var server_rec_thread: ?std.Thread = null;
+            var server_recorder: @import("stats/server_sample_recorder.zig").Recorder = undefined;
+            if (config.server_mgmt_socket != null and config.server_timeseries_output != null) {
+                server_recorder = .{
+                    .allocator = allocator,
+                    .socket_path = config.server_mgmt_socket.?,
+                    .output_path = config.server_timeseries_output.?,
+                    .stop = &server_rec_stop,
+                    .failed = &server_rec_failed,
+                    .samples = &server_rec_samples,
+                };
+                server_rec_thread = std.Thread.spawn(.{}, @import("stats/server_sample_recorder.zig").Recorder.run, .{&server_recorder}) catch null;
+            }
+            defer {
+                if (server_rec_thread) |t| {
+                    server_rec_stop.store(true, .release);
+                    t.join();
+                }
+            }
+            var agg = if (config.distributed) blk: {
+                const dist_obs = if (config.timeseries_output != null) dist_collector.observer() else null;
+                break :blk cluster.runDistributedObserved(allocator, zl_cfg, effective_config, false, true, dist_obs) catch |err| switch (err) {
                     // 分发前置门（构建一致性 sha）拒绝是"运维可预期失败"：runDistributed
                     // 已经打印了带修复建议的 Error 行，再甩一段 Zig 栈回溯只会让人以为
                     // 工具自己崩了，把真正的原因淹没在噪声里。其余错误仍照常上抛。
@@ -451,9 +564,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
                         std.process.exit(1);
                     },
                     else => return err,
-                }
-            else
-                try runner.runEngineWithHook(allocator, effective_config, false, sample_hook);
+                };
+            } else try runner.runEngineWithHook(allocator, effective_config, false, sample_hook);
 
             // 分布式采集路径（collect_per_node=true）把每 endpoint 明细挂在 agg.per_node 上，
             // host/bind_ip 借用 zl_cfg、error_msg 是独立 dupe；打印完成后必须显式释放堆。
@@ -462,7 +574,35 @@ pub fn main(init: std.process.Init.Minimal) !void {
             // 把客户端侧结论并入聚合结果：critical 直接推翻样例有效性，
             // 因为这些数字测的是发压机的天花板，不是被测系统的能力。
             if (!config.distributed) sat_monitor.applyTo(&agg);
+            if (server_rec_thread) |t| {
+                server_rec_stop.store(true, .release);
+                t.join();
+                server_rec_thread = null;
+                if (config.server_timeseries_output) |out_path| {
+                    if (!config.json_output) {
+                        std.debug.print("Server samples: {s} ({d} rows)\n", .{ out_path, server_rec_samples.load(.monotonic) });
+                    }
+                }
+            }
 
+            if (config.distributed) {
+                if (config.timeseries_output) |path| {
+                    if (dist_collector.writeToFile(path, config.timeseries_histogram)) |res| {
+                        dist_timeseries_written = true;
+                        dist_timeseries_rows = res.rows;
+                        if (!config.json_output) {
+                            std.debug.print("Timeseries:     {s} ({d} rows, {d} nodes, {d} duplicate samples, {d} write errors)\n", .{
+                                path, res.rows, res.nodes, res.duplicate_samples, res.write_errors,
+                            });
+                        }
+                        if (res.write_errors > 0) {
+                            std.debug.print("warning: distributed timeseries write errors: {d}\n", .{res.write_errors});
+                        }
+                    } else |err| {
+                        std.debug.print("warning: distributed timeseries write failed ({s}): {any}\n", .{ path, err });
+                    }
+                }
+            }
             if (ts_sink) |*s| {
                 if (!config.json_output) {
                     std.debug.print("Timeseries:     {s} ({d} rows, {d} write errors)\n", .{
@@ -471,6 +611,25 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 }
                 if (s.write_errors > 0) {
                     std.debug.print("warning: {d} timeseries rows failed to write\n", .{s.write_errors});
+                }
+            }
+            var server_pair_written = false;
+            if (config.pair_output) |pair_path| {
+                const client_is_jsonl = config.timeseries_output != null and timeseries.formatForPath(config.timeseries_output.?) == .jsonl;
+                if (client_is_jsonl and config.server_timeseries_output != null) {
+                    const pairing = @import("report/server_pairing.zig");
+                    if (pairing.exportPairing(allocator, config.timeseries_output.?, config.server_timeseries_output.?, pair_path)) |pair_res| {
+                        server_pair_written = true;
+                        if (!config.json_output) {
+                            std.debug.print("Server pairs:   {s} ({d} windows, paired={d}, unpaired={d}, apps={d}, dropped_apps={d})\n", .{
+                                pair_path, pair_res.windows, pair_res.paired_windows, pair_res.unpaired_windows, pair_res.apps_emitted, pair_res.dropped_apps,
+                            });
+                        }
+                    } else |err| {
+                        std.debug.print("warning: server pairing failed: {any}\n", .{err});
+                    }
+                } else if (!config.json_output) {
+                    std.debug.print("warning: --pair-output requires --timeseries <client.jsonl> and --server-timeseries\n", .{});
                 }
             }
 
@@ -507,10 +666,113 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 };
                 try report.exportRunReportsFull(allocator, config.html_output, config.prom_output, config.markdown_output, config.csv_output, config.junit_output, meta, &agg);
             }
+            var server_sample_written = false;
+            if (config.server_mgmt_socket) |sock_path| {
+                const server_client = @import("stats/server_sample_client.zig");
+                const server_parser = @import("stats/server_sample.zig");
+                if (server_client.fetchAppRuntimeJson(allocator, sock_path, 2_000)) |raw_json| {
+                    defer allocator.free(raw_json);
+                    if (server_parser.parse(allocator, raw_json)) |parsed_sample| {
+                        var sample = parsed_sample;
+                        sample.deinit(allocator);
+                        if (config.server_stats_output) |out_path| {
+                            report.saveBufferToFile(allocator, out_path, raw_json) catch |err| {
+                                std.debug.print("warning: server stats write failed ({s}): {any}\n", .{ out_path, err });
+                            };
+                            server_sample_written = true;
+                        }
+                    } else |err| {
+                        std.debug.print("warning: server sample schema invalid from {s}: {any}\n", .{ sock_path, err });
+                    }
+                } else |err| {
+                    std.debug.print("warning: server sample fetch failed from {s}: {any}\n", .{ sock_path, err });
+                }
+            }
+            if (config.artifact_index_output) |index_path| {
+                var artifacts_buf: [16]report.artifact_index.Artifact = undefined;
+                var artifact_count: usize = 0;
+                const add_artifact = struct {
+                    fn add(buf: *[16]report.artifact_index.Artifact, count: *usize, kind: []const u8, path: ?[]const u8) void {
+                        if (path) |p| {
+                            if (p.len > 0 and count.* < buf.len) {
+                                buf[count.*] = .{ .kind = kind, .path = p };
+                                count.* += 1;
+                            }
+                        }
+                    }
+                }.add;
+                add_artifact(&artifacts_buf, &artifact_count, "html", config.html_output);
+                add_artifact(&artifacts_buf, &artifact_count, "prometheus", config.prom_output);
+                add_artifact(&artifacts_buf, &artifact_count, "markdown", config.markdown_output);
+                add_artifact(&artifacts_buf, &artifact_count, "csv", config.csv_output);
+                add_artifact(&artifacts_buf, &artifact_count, "junit", config.junit_output);
+                add_artifact(&artifacts_buf, &artifact_count, "timeseries", config.timeseries_output);
+                if (server_sample_written) add_artifact(&artifacts_buf, &artifact_count, "server_stats", config.server_stats_output);
+                if (config.server_timeseries_output != null and !server_rec_failed.load(.acquire)) {
+                    add_artifact(&artifacts_buf, &artifact_count, "server_timeseries", config.server_timeseries_output);
+                }
+                if (server_pair_written) add_artifact(&artifacts_buf, &artifact_count, "server_pairs", config.pair_output);
+                const errors_total = agg.errors_connect + agg.errors_timeout + agg.errors_read_write + agg.requests_failed;
+                const p99_ms = if (agg.requests_completed > 0)
+                    @as(f64, @floatFromInt(agg.latency.percentile(99.0))) / 1_000_000.0
+                else
+                    0.0;
+                const ts_rows: usize = if (ts_sink) |*s| s.rows else if (dist_timeseries_written) dist_timeseries_rows else 0;
+                report.artifact_index.writeToFile(allocator, index_path, .{
+                    .run_id = env.run_id.slice(),
+                    .timestamp = env.timestamp_utc.slice(),
+                    .version = env.version.slice(),
+                    .git_sha = env.git_sha.slice(),
+                    .sut_sha = env.sut_sha.slice(),
+                    .nodes = env.nodes.slice(),
+                    .target_url = config.raw_url,
+                    .proto = @tagName(config.proto),
+                    .duration_s = config.duration_s,
+                    .concurrency = config.connections,
+                    .workers = effective_config.threads,
+                    .valid = agg.valid,
+                    .validity_reason = agg.validity_reason,
+                    .qps = agg.qps,
+                    .p99_ms = p99_ms,
+                    .requests_completed = agg.requests_completed,
+                    .requests_failed = agg.requests_failed,
+                    .status_2xx = agg.status_2xx,
+                    .errors_total = errors_total,
+                    .timeseries_rows = ts_rows,
+                    .artifacts = artifacts_buf[0..artifact_count],
+                }) catch |err| {
+                    std.debug.print("warning: artifact index write failed ({s}): {any}\n", .{ index_path, err });
+                };
+                if (!config.json_output) {
+                    std.debug.print("  [✓] Artifact index exported:        {s}\n", .{index_path});
+                }
+            }
 
             if (!agg.valid) std.process.exit(2);
         },
     }
+}
+
+const ImportedValidity = struct {
+    valid: bool,
+    reason: []const u8,
+};
+
+fn importedValidity(
+    source_valid: ?bool,
+    source_reason: ?[]const u8,
+    requests_completed: u64,
+    requests_failed: u64,
+    errors_connect: u64,
+    errors_timeout: u64,
+    errors_read_write: u64,
+) ImportedValidity {
+    const transport_clean = errors_connect == 0 and errors_timeout == 0 and errors_read_write == 0;
+    const valid = (source_valid orelse (requests_completed > 0 and requests_failed == 0)) and transport_clean;
+    return .{
+        .valid = valid,
+        .reason = source_reason orelse if (valid) "ok" else "request_or_transport_errors",
+    };
 }
 
 fn handleJsonReportConversion(allocator: std.mem.Allocator, input_path: []const u8, config: cli.Config) !void {
@@ -614,6 +876,34 @@ fn handleJsonReportConversion(allocator: std.mem.Allocator, input_path: []const 
                 .sla_verdict = "PASS",
             };
             try report.exportLadderReports(allocator, config.html_output, config.prom_output, config.markdown_output, meta, steps_list.items);
+            if (config.artifact_index_output) |index_path| {
+                var peak_qps: f64 = 0;
+                var max_p99: f64 = 0;
+                var total_errors: u64 = 0;
+                var all_pass = true;
+                for (steps_list.items) |step| {
+                    peak_qps = @max(peak_qps, step.qps);
+                    max_p99 = @max(max_p99, step.p99_ms);
+                    total_errors +%= step.errors;
+                    if (!step.sla_pass) all_pass = false;
+                }
+                var coll = report.artifact_index.Collector{};
+                coll.add("html", config.html_output);
+                coll.add("prometheus", config.prom_output);
+                coll.add("markdown", config.markdown_output);
+                try report.artifact_index.writeToFile(allocator, index_path, .{
+                    .target_url = "JSON Import",
+                    .proto = "Auto",
+                    .valid = all_pass,
+                    .validity_reason = if (all_pass) "ok" else "ladder_sla_fail",
+                    .qps = peak_qps,
+                    .p99_ms = max_p99,
+                    .errors_total = total_errors,
+                    .requests_failed = total_errors,
+                    .artifacts = coll.slice(),
+                });
+                if (!config.json_output) std.debug.print("  [\u{2713}] Artifact index exported:        {s}\n", .{index_path});
+            }
             return;
         }
     }
@@ -662,6 +952,17 @@ fn handleJsonReportConversion(allocator: std.mem.Allocator, input_path: []const 
     if (root.object.get("errors_read_write")) |v| if (v == .integer) {
         agg.errors_read_write = @intCast(v.integer);
     };
+    // JSON imports must preserve the source run's fail-closed verdict. A report
+    // can have every request completed while transport errors or client
+    // saturation still make the sample invalid.
+    var imported_valid: ?bool = null;
+    var imported_reason: ?[]const u8 = null;
+    if (root.object.get("valid")) |v| {
+        if (v == .bool) imported_valid = v.bool;
+    }
+    if (root.object.get("validity_reason")) |v| {
+        if (v == .string) imported_reason = v.string;
+    }
 
     if (root.object.get("latency_ms")) |lat_obj| {
         if (lat_obj == .object) {
@@ -683,7 +984,17 @@ fn handleJsonReportConversion(allocator: std.mem.Allocator, input_path: []const 
             }
         }
     }
-    agg.valid = (agg.requests_completed > 0 and agg.requests_failed == 0);
+    const validity = importedValidity(
+        imported_valid,
+        imported_reason,
+        agg.requests_completed,
+        agg.requests_failed,
+        agg.errors_connect,
+        agg.errors_timeout,
+        agg.errors_read_write,
+    );
+    agg.valid = validity.valid;
+    agg.validity_reason = validity.reason;
 
     const meta = report.ReportMetadata{
         .target_url = "JSON Import",
@@ -695,6 +1006,35 @@ fn handleJsonReportConversion(allocator: std.mem.Allocator, input_path: []const 
         .sla_verdict = if (agg.valid) "PASS" else "FAIL",
     };
     try report.exportRunReports(allocator, config.html_output, config.prom_output, config.markdown_output, meta, &agg);
+    if (config.artifact_index_output) |index_path| {
+        var coll = report.artifact_index.Collector{};
+        coll.add("html", config.html_output);
+        coll.add("prometheus", config.prom_output);
+        coll.add("markdown", config.markdown_output);
+        coll.add("csv", config.csv_output);
+        coll.add("junit", config.junit_output);
+        const p99_ms = if (agg.requests_completed > 0)
+            @as(f64, @floatFromInt(agg.latency.percentile(99.0))) / 1_000_000.0
+        else
+            0.0;
+        try report.artifact_index.writeToFile(allocator, index_path, .{
+            .target_url = "JSON Import",
+            .proto = "Auto",
+            .duration_s = agg.duration_s,
+            .concurrency = agg.concurrency,
+            .workers = agg.total_workers,
+            .valid = agg.valid,
+            .validity_reason = agg.validity_reason,
+            .qps = agg.qps,
+            .p99_ms = p99_ms,
+            .requests_completed = agg.requests_completed,
+            .requests_failed = agg.requests_failed,
+            .status_2xx = agg.status_2xx,
+            .errors_total = agg.errors_connect + agg.errors_timeout + agg.errors_read_write + agg.requests_failed,
+            .artifacts = coll.slice(),
+        });
+        if (!config.json_output) std.debug.print("  [\u{2713}] Artifact index exported:        {s}\n", .{index_path});
+    }
 }
 
 test "main: ignoreSigPipe 让写已关闭管道返回 EPIPE 而不是打死进程" {
@@ -713,12 +1053,26 @@ test "main: ignoreSigPipe 让写已关闭管道返回 EPIPE 而不是打死进�
     _ = std.c.close(pfd[1]);
 }
 
+test "main: imported report preserves transport invalidity" {
+    const invalid = importedValidity(true, null, 3000, 0, 0, 0, 12);
+    try std.testing.expect(!invalid.valid);
+    try std.testing.expectEqualStrings("request_or_transport_errors", invalid.reason);
+
+    const source_reason = importedValidity(false, "client_cpu_saturated", 3000, 0, 0, 0, 0);
+    try std.testing.expect(!source_reason.valid);
+    try std.testing.expectEqualStrings("client_cpu_saturated", source_reason.reason);
+
+    const clean = importedValidity(null, null, 3000, 0, 0, 0, 0);
+    try std.testing.expect(clean.valid);
+    try std.testing.expectEqualStrings("ok", clean.reason);
+}
+
 test {
     _ = @import("cli.zig");
     _ = @import("stats/metrics.zig");
     _ = @import("stats/ddsketch.zig");
     _ = @import("stats/environ.zig");
-    _ = @import("stats/procsample.zig");
+    _ = @import("stats/proc_sample.zig");
     _ = @import("stats/saturation.zig");
     _ = @import("report/timeseries.zig");
     _ = @import("config/toml.zig");
@@ -740,9 +1094,14 @@ test {
     if (comptime build_options.orchestrator) {
         _ = @import("orchestrator/cluster.zig");
         _ = @import("orchestrator/remote_exec.zig");
-        _ = @import("orchestrator/agent_cluster.zig");
+        _ = @import("orchestrator/cluster_manager.zig");
     }
     _ = @import("report/report.zig");
+    _ = @import("report/artifact_index.zig");
+    _ = @import("stats/server_sample.zig");
+    _ = @import("stats/server_sample_client.zig");
+    _ = @import("report/server_pairing.zig");
+    _ = @import("orchestrator/dist_timeseries.zig");
     _ = @import("report/csv.zig");
     _ = @import("proto/address.zig");
     _ = @import("proto/http_request.zig");
@@ -755,6 +1114,7 @@ test {
         _ = @import("webui/futex.zig");
         _ = @import("webui/http_util.zig");
         _ = @import("webui/jobs.zig");
+        _ = @import("webui/jobs_baseline.zig");
         _ = @import("webui/routes.zig");
         _ = @import("webui/live_aggregate.zig");
     }

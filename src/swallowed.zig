@@ -11,6 +11,7 @@ pub const Site = enum(u8) {
     http_connect,
     http_drive,
     qpack_feed,
+    post_handshake_crypto,
     ws_connect,
     worker_drive,
     sched_setaffinity,

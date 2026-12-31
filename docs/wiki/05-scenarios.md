@@ -10,7 +10,7 @@
 - 按协议路由到 H1/H2/H3（`engine/worker.zig`）或 WS/gRPC（`WsGrpcThreadCtx` 多线程池）。
 - **H1/H2/H3 路径**：`threads` 个 Worker 线程，每线程独立 epoll 与连接子集；
   连接按 `connections / threads` 向上取整分配，余数分给前几个 Worker；
-  控制线程周期采样 `procsample`(/proc) 与区间直方图快照，写入 `report/timeseries`；
+  控制线程周期采样 `proc_sample`(/proc) 与区间直方图快照，写入 `report/timeseries`；
   支持可选 `SampleHook` 回调（soak 用它做区间取样，不重建引擎）。
 - **WS/gRPC 路径**：`runWsGrpcMultiThreaded` 启动 `threads` 个 `WsGrpcThreadCtx` 线程，
   每线程一个独立 `runWebSocketEngine`/`runGrpcEngine` 实例（独立 epoll 与连接子集）；
@@ -46,7 +46,7 @@
 
 - `duration_s` 总时长、`interval_s` 采样周期、`concurrency` 并发、`cooldown_s` 阶段冷却。
 - `max_rss_growth_pct`：RSS 增长门禁阈值（0 表示只报告不门禁）。
-- 采样由 `stats/procsample.zig` 读 `/proc` 的 RSS/fd/CPU tick。
+- 采样由 `stats/proc_sample.zig` 读 `/proc` 的 RSS/fd/CPU tick。
 
 ## 4. `baseline` —— 基线捕获与回归对比
 

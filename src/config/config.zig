@@ -45,8 +45,8 @@ pub const ClusterConfig = struct {
     agent_port: u16 = 9091,
     /// 分发前远端构建 sha 一致性门（fail-closed）；仅开发机自证场景可关
     sha_check: bool = true,
-    /// ssh StrictHostKeyChecking: no | accept-new | yes | strict；未知值回落 no
-    host_key_policy: []const u8 = "no",
+    /// ssh StrictHostKeyChecking: no | accept-new | yes | strict；未知值回落 accept-new
+    host_key_policy: []const u8 = "accept-new",
 
     pub fn getEndpoints(self: *const ClusterConfig, allocator: std.mem.Allocator) ![]Endpoint {
         var list: std.ArrayListUnmanaged(Endpoint) = .empty;

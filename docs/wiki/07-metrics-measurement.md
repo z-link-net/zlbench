@@ -46,7 +46,7 @@ HTML 报表同时绘制吞吐与区间 P99。
 
 > 分布式模式下各节点只做本地区间采样，`--timeseries` 自动跳过并告警。
 
-## 5. /proc 采样（`stats/procsample.zig`）
+## 5. /proc 采样（`stats/proc_sample.zig`）
 
 控制线程周期采 `/proc`：
 
@@ -79,6 +79,82 @@ requests_drained_failed + requests_aborted_at_stop`。排空上限后仍未终�
 不适用上述 HTTP 排空计数。
 
 ## 7. 重复与置信区间（ladder）
+
+### 固定速率对比的额外证据门禁
+
+`valid=true` 不代表发生器已经达到目标速率，更不代表不同 SUT 的响应等价。
+`scripts/validate_efficiency_pair.py` 是独立离线门禁，不改变通用 CLI 的 validity 语义，
+也不启动/停止服务或变更网卡。现有 `report/server_pairing.zig` 配对 App 管理计数，
+不能替代下述进程/系统 CPU 采样。
+
+在 SUT 上先启动只读采样（时长必须覆盖建连、完整测量和结束边界）：
+
+```bash
+python3 scripts/sample_sut_resources.py --pid "$SUT_PID" --interval-ms 50 \
+  --duration-s 45 --output sut-resources.jsonl
+```
+
+多个目标进程重复 `--pid`。输出独占创建，缺 PID、PID 重用、计数/时钟回退时非零退出，
+不补零；SIGINT/SIGTERM 返回 130/143，保留已写行仅供诊断。整机 CPU 单列记录，包含其他
+工作负载，不能归属于 SUT；guest 不重复计算。iowait 下降也会拒绝该窗口。
+
+两臂均保存 `curl` 或其他协议客户端取得的原始头与解码后的正文（探测协议、URL、Host、
+配置、环境必须与负载相同，不跟随重定向）；配置文件、生成器 hash 与 zlbench JSON 同时归档。
+配对 manifest 路径相对于 manifest 自身目录，例如：
+
+```json
+{
+  "schema_version": 2,
+  "generator_sha256": "<64位小写sha256>",
+  "response_sha256": "<预先固定正文的64位小写sha256>",
+  "min_rate_ratio": 0.99,
+  "max_clock_error_ns": 1000000,
+  "max_boundary_gap_ns": 100000000,
+  "arms": [
+    {
+      "name": "kernel",
+      "config": "kernel.toml",
+      "config_sha256": "<kernel.toml的64位小写sha256>",
+      "h3_enabled": false,
+      "resource_samples": "kernel-resources.jsonl",
+      "server_processes": "kernel/lifecycle-owned.json",
+      "clients": [{
+        "report": "kernel-client1.json",
+        "request_url": "http://sut.example/__d71_fixture",
+        "pipeline": 1,
+        "response_headers": "kernel.headers",
+        "response_body": "kernel.body"
+      }]
+    }
+  ]
+}
+```
+
+示例只展开一臂；真实输入必须填入 2 或 3 臂，以及每臂所有发生器的对应 client 记录。
+`python3 scripts/validate_efficiency_pair.py pair.json` 成功返回 0，否则返回 1 和机器可读原因。
+它检查固定负载形状、逐发生器实际发送/成功速率均达到目标至少 99%、无失败/重传/drop、
+生成器 hash、存档配置 hash、H3 开关、响应状态/正文 hash/除 Date 外全部头部一致。
+每个 probe 必须是单个最终 200 响应；H1/H2/H3 分开建立配对，不能跨协议混合。
+
+`python3 scripts/summarize_three_arm.py RUN_DIRECTORY` 可重验已归档的三臂 runner 产物并向标准输出
+写 JSON。报告按预定顺序保留每个轮次，逐发生器列出成功 QPS 和 p99，并报告每臂 CPU 上下界。
+任一预定轮次缺失、无效或缺完成标记，命令返回 1，对应阶段汇总留空。runner 完整执行后还会写入
+`summary.json`。表内最大 p99 取各发生器的 p99 最大值。容量阶段的吞吐适用于计划中指定的并发。
+正式三臂运行默认 6 组、每组 30 秒。组数需为 6、9 或 12，以均衡每臂的出场位置。
+新版 `run_three_arm.py` 使用 v2 manifest。`server_processes` 指向对应臂的生命周期记录，包含 PID、
+启动 tick（`starttime`）和可执行文件路径。采样器通过 `--server-processes` 逐样本检查 PID 和启动 tick，
+首条样本写入后 runner 才启动发生器。离线门禁也核对这些身份，并使用校正时钟后的客户端窗口计算 CPU 上下界。
+历史 v1 目录仍可汇总。`formal_sampling_complete` 要求 v2 身份证据、效率和容量阶段全部通过，以及组数与时长达标。
+速率分母用纳秒测量窗口，不能使用 JSON 内舍入到两位小数的 `duration_s`；至少两个客户端
+采样点才接受零重传/drop 观测。pipeline 为 runner 必填声明，不用 streams 猜测 H1 在途深度。
+
+采样必须包围每臂全部 client 窗口；发生器起止错位与资源采样缺口受显式预算限制。
+CPU 仅按外包围/内包含快照输出累计 ticks 上下界（附 tick 量化余量），不线性插值为精确值。
+两机时钟误差预算必须有实际同步证据；工具能检查本地双时钟跳变，但不能自行证明跨机时钟偏差。
+同样，配置的有效环境、probe 与负载的关联仍需 runner 归档核对，不因 manifest 写了声明就已证明。
+
+这些是必要证据检查，不替代启动/恢复 runner、配对交替顺序、重复轮次与噪声分析，
+也不收集 perf instructions/cycles；没有精确配对窗口的旧 perf 总数不得除以新窗口请求数。
 
 单次测量分不清"提升 3%"和跑动噪声。`ladder` 默认 `repeat=3`：
 

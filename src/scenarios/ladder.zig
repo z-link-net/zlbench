@@ -9,6 +9,7 @@ pub const config_mod = @import("../config/config.zig");
 pub const ZlbenchConfig = config_mod.ZlbenchConfig;
 pub const time = @import("../stats/time.zig");
 pub const environ = @import("../stats/environ.zig");
+pub const dist_timeseries = @import("../orchestrator/dist_timeseries.zig");
 
 pub const LadderStep = struct {
     concurrency: usize,
@@ -200,6 +201,33 @@ pub fn runLadder(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli_c
         std.debug.print("===================================================================\n\n", .{});
     }
 
+    const srv_rec_mod = @import("../stats/server_sample_recorder.zig");
+    var srv_stop = std.atomic.Value(bool).init(false);
+    var srv_failed = std.atomic.Value(bool).init(false);
+    var srv_samples = std.atomic.Value(u64).init(0);
+    var srv_thread: ?std.Thread = null;
+    var srv_recorder: srv_rec_mod.Recorder = undefined;
+    if (base_cli_cfg.server_mgmt_socket != null and base_cli_cfg.server_timeseries_output != null) {
+        srv_recorder = .{
+            .allocator = allocator,
+            .socket_path = base_cli_cfg.server_mgmt_socket.?,
+            .output_path = base_cli_cfg.server_timeseries_output.?,
+            .stop = &srv_stop,
+            .failed = &srv_failed,
+            .samples = &srv_samples,
+        };
+        srv_thread = std.Thread.spawn(.{}, srv_rec_mod.Recorder.run, .{&srv_recorder}) catch null;
+    }
+    defer if (srv_thread) |t| {
+        srv_stop.store(true, .release);
+        t.join();
+    };
+    var dist_collector = dist_timeseries.Collector.init(allocator, base_cli_cfg.timeseries_histogram);
+    defer dist_collector.deinit();
+    dist_collector.normalize_t_s = true;
+    var dist_timeseries_written = false;
+    var dist_timeseries_rows: usize = 0;
+
     var results: std.ArrayListUnmanaged(LadderStep) = .empty;
     defer results.deinit(allocator);
 
@@ -239,10 +267,13 @@ pub fn runLadder(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli_c
                 time.sleepNs(@as(u64, @intFromFloat(cooldown_s * 1_000_000_000.0)));
             }
 
-            const agg = if (base_cli_cfg.distributed)
-                try cluster.runDistributed(allocator, zl_cfg, step_cfg, true, false)
-            else
-                try runner.runEngine(allocator, step_cfg, true);
+            const agg = if (base_cli_cfg.distributed) blk: {
+                const dist_obs = if (base_cli_cfg.timeseries_output != null) blk2: {
+                    dist_collector.setStage(idx + 1, r + 1);
+                    break :blk2 dist_collector.observer();
+                } else null;
+                break :blk try cluster.runDistributedObserved(allocator, zl_cfg, step_cfg, true, false, dist_obs);
+            } else try runner.runEngine(allocator, step_cfg, true);
 
             const run_errors = agg.requests_failed + agg.errors_connect + agg.errors_timeout + agg.errors_read_write;
             qps_vals[r] = agg.qps;
@@ -459,7 +490,31 @@ pub fn runLadder(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli_c
         }
     }
 
-    if (base_cli_cfg.html_output != null or base_cli_cfg.prom_output != null or base_cli_cfg.markdown_output != null) {
+    if (srv_thread) |t| {
+        srv_stop.store(true, .release);
+        t.join();
+        srv_thread = null;
+        if (base_cli_cfg.server_timeseries_output) |sp| {
+            if (!base_cli_cfg.json_output) std.debug.print("Server samples: {s} ({d} rows, failed={})\n", .{ sp, srv_samples.load(.monotonic), srv_failed.load(.acquire) });
+        }
+    }
+    if (base_cli_cfg.distributed) {
+        if (base_cli_cfg.timeseries_output) |path| {
+            if (dist_collector.writeToFile(path, base_cli_cfg.timeseries_histogram)) |res| {
+                dist_timeseries_written = true;
+                dist_timeseries_rows = res.rows;
+                if (!base_cli_cfg.json_output) {
+                    std.debug.print("Timeseries: {s} ({d} rows, {d} nodes, {d} duplicate samples, {d} write errors)\n", .{
+                        path, res.rows, res.nodes, res.duplicate_samples, res.write_errors,
+                    });
+                }
+            } else |err| {
+                std.debug.print("warning: distributed timeseries write failed ({s}): {any}\n", .{ path, err });
+            }
+        }
+    }
+
+    if (base_cli_cfg.html_output != null or base_cli_cfg.prom_output != null or base_cli_cfg.markdown_output != null or base_cli_cfg.artifact_index_output != null) {
         const report = @import("../report/report.zig");
         const nodes_owned = if (base_cli_cfg.distributed) cluster.nodesDescription(allocator, &zl_cfg) catch null else null;
         defer if (nodes_owned) |n| allocator.free(n);
@@ -495,6 +550,51 @@ pub fn runLadder(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli_c
             };
         }
         try report.exportLadderReports(allocator, base_cli_cfg.html_output, base_cli_cfg.prom_output, base_cli_cfg.markdown_output, meta, step_data);
+        if (base_cli_cfg.artifact_index_output) |index_path| {
+            var peak_qps: f64 = 0;
+            var max_p99: f64 = 0;
+            var total_errors: u64 = 0;
+            var total_completed: u64 = 0;
+            for (results.items) |it| {
+                peak_qps = @max(peak_qps, it.qps);
+                max_p99 = @max(max_p99, it.p99_ms);
+                total_errors +%= it.errors;
+                total_completed +%= @as(u64, @intFromFloat(@max(0, it.qps * duration_s * @as(f64, @floatFromInt(it.repeats)))));
+            }
+            var coll = report.artifact_index.Collector{};
+            coll.add("html", base_cli_cfg.html_output);
+            coll.add("prometheus", base_cli_cfg.prom_output);
+            coll.add("markdown", base_cli_cfg.markdown_output);
+            if (dist_timeseries_written) coll.add("timeseries", base_cli_cfg.timeseries_output);
+            if (base_cli_cfg.server_timeseries_output != null and !srv_failed.load(.acquire)) {
+                coll.add("server_timeseries", base_cli_cfg.server_timeseries_output);
+            }
+            report.artifact_index.writeToFile(allocator, index_path, .{
+                .run_id = env.run_id.slice(),
+                .timestamp = env.timestamp_utc.slice(),
+                .version = env.version.slice(),
+                .git_sha = env.git_sha.slice(),
+                .sut_sha = env.sut_sha.slice(),
+                .nodes = env.nodes.slice(),
+                .target_url = base_cli_cfg.raw_url,
+                .proto = @tagName(base_cli_cfg.proto),
+                .concurrency = if (results.items.len > 0) results.items[results.items.len - 1].concurrency else 0,
+                .workers = zl_cfg.ladder.threads,
+                .valid = all_passed,
+                .validity_reason = if (all_passed) "ok" else "ladder_sla_fail",
+                .qps = peak_qps,
+                .p99_ms = max_p99,
+                .requests_completed = total_completed,
+                .requests_failed = total_errors,
+                .status_2xx = total_completed -| total_errors,
+                .errors_total = total_errors,
+                .timeseries_rows = if (dist_timeseries_written) dist_timeseries_rows else 0,
+                .artifacts = coll.slice(),
+            }) catch |err| {
+                std.debug.print("warning: artifact index write failed ({s}): {any}\n", .{ index_path, err });
+            };
+            if (!base_cli_cfg.json_output) std.debug.print("  [✓] Artifact index exported:        {s}\n", .{index_path});
+        }
     }
 
     if (!all_passed) std.process.exit(3);

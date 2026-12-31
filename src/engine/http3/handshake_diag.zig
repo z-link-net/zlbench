@@ -1,4 +1,5 @@
 //! HTTP/3 QUIC/TLS 握手的可选诊断。
+//! debug-print-surface: 仅由 ZLBENCH_H3_HANDSHAKE_DIAG 显式开启的 stderr 诊断输出。
 const std = @import("std");
 const c = @cImport({
     @cInclude("stdlib.h");

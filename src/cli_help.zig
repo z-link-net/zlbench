@@ -52,7 +52,7 @@ pub fn printHelp() void {
         \\      --warmup <time>       Warmup duration before timed measurement (default: 0)
         \\      --timeout <time>      Per-connection inactivity timeout (default: 10s)
         \\  -b, --bind <ip>            Source IPv4 address to bind (for multi-IP routing)
-        \\      --host <ip>            Control-plane bind address for ui/agent (default: 127.0.0.1; external binds warn without ZLBENCH_API_TOKEN)
+        \\      --host <ip>            Control-plane bind address for ui/agent (default: 127.0.0.1; non-loopback binds require ZLBENCH_API_TOKEN, else startup is refused)
         \\      --max-tasks <int>  [agent] concurrent benchmark tasks per agent process (default: 1, max: 16; env ZLBENCH_AGENT_MAX_TASKS)
         \\      --cpu-offset <int>     Starting CPU core ID for worker affinity (default: 0)
         \\  -H, --header <string>      Custom header (e.g. "Authorization: Bearer ...")
@@ -66,7 +66,7 @@ pub fn printHelp() void {
         \\      --latency              Print detailed percentile latency table
         \\      --tolerate-errors      Keep counting but relax fail-closed gating
         \\      --json                 Output machine-readable JSON metrics report
-        \\      --timeseries <path>    Per-interval timeseries export (.csv / .jsonl: qps,p50,p99,rss,fds,cpu)
+        \\      --timeseries <path>    Per-interval timeseries export (.csv / .jsonl: qps,p50,p99,rss,fds,cpu,success/error; distributed: per-node JSONL / window-aggregated CSV)
         \\      --sock-buf <KB>        Socket buffer size in KB (0 = kernel autotune; raise for high-BDP links)
         \\  -h, --help                 Display this help message
         \\  -v, --version              Display version
@@ -240,6 +240,12 @@ pub fn printReportHelp() void {
         \\      --prom <file.prom>          Alias for --export-prometheus
         \\      --markdown <file.md>        Export GitHub/GitLab PR summary markdown
         \\      --md <file.md>              Alias for --markdown
+        \\      --artifact-index <file>     Write JSON artifact index manifest
+        \\      --server-mgmt-socket <path> Sample zlstack mgmt UDS (show app-runtime-json)
+        \\      --server-stats-output <f>   Write server app-runtime sample JSON
+        \\      --server-timeseries <f>     Write periodic server app-runtime JSONL
+        \\      --pair-output <f>           Pair client JSONL windows with server samples
+        \\      --timeseries <f>            Client timeseries JSONL input for --pair-output
         \\      --grafana-dashboard         Output pre-configured Grafana Dashboard JSON
         \\  -h, --help                      Show this help message
         \\

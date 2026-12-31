@@ -9,7 +9,7 @@ zlbench 是单二进制 Zig 程序，运行时不依赖外部脚本。代码全�
 | 场景编排 | `scenarios/` | run 走 `runner.zig`；ladder/soak/baseline/adaptive/capacity/chaos/transaction 各自成文件 |
 | 协议引擎 | `engine/` | http1/http2/http3 + websocket/grpc，共用 `conn_fsm.zig` 与 `worker.zig` |
 | 协议编解码 | `proto/` | `address`、`hpack`、`qpack`、`qpack_dyn`、`protobuf`、`websocket_frame`、`quic_client_tls`、`quic_peer_verify` |
-| 度量统计 | `stats/` | `metrics_types`（`LatencyHistogram`/`HistogramSnapshot`）、`metrics_worker`、`metrics_aggregate`、`stdout`、`environ`、`procsample`、`saturation`、`affinity`、`ddsketch`、`time` |
+| 度量统计 | `stats/` | `metrics_types`（`LatencyHistogram`/`HistogramSnapshot`）、`metrics_worker`、`metrics_aggregate`、`stdout`、`environ`、`proc_sample`、`saturation`、`affinity`、`ddsketch`、`time` |
 | 分布式编排 | `orchestrator/`、`agent/` | `cluster` 与 `cluster_*`、`agent` 与 `agent_*` 按职责拆分 |
 | 报表输出 | `report/` | `report`（含 Grafana 模板）、`html`、`markdown`、`prometheus`、`csv`、`timeseries` |
 | 配置与诊断 | `config/`、`doctor/` | TOML 解析与校验、`init` 模板；`doctor` 体检 |
@@ -30,10 +30,10 @@ zlbench 是单二进制 Zig 程序，运行时不依赖外部脚本。代码全�
 | `src/proto/` | 协议状态机与编解码 | `address.zig`, `hpack.zig`, `qpack*.zig`, `protobuf.zig`, `websocket_frame.zig`, `quic_client_tls.zig`, `quic_peer_verify.zig` |
 | `src/scenarios/` | 场景编排 + 统一执行抽象 | `runner.zig`, `ladder.zig`, `soak.zig`, `baseline.zig`, `adaptive.zig`, `capacity.zig`, `chaos.zig`, `template.zig`, `transaction.zig` |
 | `src/agent/` | 常驻 Daemon Agent（默认 9091，RPC 控制面，多任务槽可配） | `agent.zig`, `agent_rpc.zig`, `agent_http.zig`, `agent_task.zig`, `agent_task_spec.zig`, `agent_lifecycle.zig`, `agent_state.zig`, `sample_spool.zig` |
-| `src/orchestrator/` | 跨节点集群协同：节点发现、SSH 部署、分布式发流、T0 屏障 | `cluster.zig`, `cluster_*.zig`（agent/deploy/start/live/result/types/worker/worker_exec）, `agent_cluster.zig`, `remote_args.zig`, `remote_exec.zig` |
+| `src/orchestrator/` | 跨节点集群协同：节点发现、SSH 部署、分布式发流、T0 屏障 | `cluster.zig`, `cluster_*.zig`（agent/deploy/start/live/result/types/worker/worker_exec）, `cluster_manager.zig`, `remote_args.zig`, `remote_exec.zig` |
 | `src/doctor/` | 环境与硬件诊断（NUMA、大页、NIC 队列、系统调优） | `doctor.zig` |
 | `src/report/` | 报表输出；Grafana 模板在 `report.zig` | `report.zig`, `html.zig`, `markdown.zig`, `prometheus.zig`, `csv.zig`, `timeseries.zig` |
-| `src/stats/` | 时延/吞吐度量、区间直方图、环境与进程采样 | `metrics.zig`（再导出）、`metrics_types.zig`（`LatencyHistogram` + `HistogramSnapshot`）、`metrics_worker.zig`、`metrics_aggregate.zig`、`stdout.zig`、`ddsketch.zig`、`environ.zig`、`procsample.zig`、`saturation.zig`、`affinity.zig`, `time.zig` |
+| `src/stats/` | 时延/吞吐度量、区间直方图、环境与进程采样 | `metrics.zig`（再导出）、`metrics_types.zig`（`LatencyHistogram` + `HistogramSnapshot`）、`metrics_worker.zig`、`metrics_aggregate.zig`、`stdout.zig`、`ddsketch.zig`、`environ.zig`、`proc_sample.zig`、`saturation.zig`、`affinity.zig`, `time.zig` |
 | `src/security/` | 控制面访问控制 | `guard.zig` |
 | `src/webui/` | 嵌入式 Web 控制台与 CI/CD API（按层拆分） | 见 §4 |
 
@@ -114,7 +114,7 @@ main.zig
       └─ scenarios/runner.zig         按协议路由：
           ├─ 探测 CPU 核数 → 起 N 个 Worker 线程（engine/worker.zig）
           ├─ 每 Worker 独立 epoll，运行对应引擎主循环
-          ├─ 控制线程周期采样：procsample(/proc) + 区间直方图快照 → timeseries
+          ├─ 控制线程周期采样：proc_sample(/proc) + 区间直方图快照 → timeseries
           ├─ signals 置位或到期 → 各 Worker 在 tick 点收尾
           └─ 聚合 WorkerMetrics → 应用 SLA/基线判定
               └─ report.exportRunReportsFull()  按需落 HTML/Prom/MD/CSV/JUnit

@@ -2,6 +2,7 @@
 // 自 routes.zig 拆分（2026-12-08）：按 job/detail/export 聚合，降低 routes.zig 体积。
 const std = @import("std");
 const jobs = @import("jobs.zig");
+const jobs_baseline = @import("jobs_baseline.zig");
 const http_util = @import("http_util.zig");
 const report_mod = @import("../report/report.zig");
 
@@ -25,7 +26,7 @@ pub fn sendJobListJson(allocator: std.mem.Allocator, fd: c_int) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const baseline_records = try jobs.loadBaselines(scratch);
+    const baseline_records = try jobs_baseline.loadBaselines(scratch);
     const jobs_snapshot = try scratch.alloc(BenchmarkJob, jobs.MAX_JOBS + baseline_records.len);
     var count: usize = 0;
     var start_slot: usize = 0;
@@ -204,7 +205,7 @@ pub fn handleJobDetailRoute(allocator: std.mem.Allocator, fd: c_int, path: []con
     var evidence_arena = std.heap.ArenaAllocator.init(allocator);
     defer evidence_arena.deinit();
     const scratch = evidence_arena.allocator();
-    const job = (try jobs.snapshotJob(scratch, req_id)) orelse return sendNotFound(fd);
+    const job = (try jobs_baseline.snapshotJob(scratch, req_id)) orelse return sendNotFound(fd);
     const evidence = if (is_md or is_html) try jobEvidenceJson(scratch, &job) else null;
     const soak_source = job.soak_json;
 
@@ -419,7 +420,7 @@ pub fn copyJobJson(allocator: std.mem.Allocator, id: []const u8, field: enum { e
     }
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const job = (try jobs.snapshotJob(arena.allocator(), id)) orelse return null;
+    const job = (try jobs_baseline.snapshotJob(arena.allocator(), id)) orelse return null;
     const value = switch (field) {
         .endpoints => job.endpoint_json,
         .run_config => job.run_config_json,

@@ -1,10 +1,10 @@
-import { escapeHtml, writeApi } from './core.js';
+import { apiFetch, escapeHtml, writeApi } from './core.js';
 import { onLanguageChange, t } from './i18n.js';
 import { state } from './state.js';
 
 export async function fetchClusterNodes() {
   try {
-    const resp = await fetch('/api/cluster/nodes');
+    const resp = await apiFetch('/api/cluster/nodes');
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
     state.clusterNodes = data.nodes || [];

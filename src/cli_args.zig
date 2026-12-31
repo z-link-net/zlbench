@@ -104,6 +104,7 @@ pub fn parse(
                 .capacity => ConfigT.printCapacityHelp(),
                 .doctor => ConfigT.printDoctorHelp(),
                 .chaos => ConfigT.printChaosHelp(),
+                .report => ConfigT.printReportHelp(),
                 .agent => ConfigT.printAgentHelp(),
                 else => ConfigT.printHelp(),
             }
@@ -292,6 +293,21 @@ pub fn parse(
         } else if (std.mem.eql(u8, arg, "--junit")) {
             _ = try nextArg(args, &i);
             config.junit_output = args[i];
+        } else if (std.mem.eql(u8, arg, "--artifact-index")) {
+            _ = try nextArg(args, &i);
+            config.artifact_index_output = args[i];
+        } else if (std.mem.eql(u8, arg, "--server-mgmt-socket")) {
+            _ = try nextArg(args, &i);
+            config.server_mgmt_socket = args[i];
+        } else if (std.mem.eql(u8, arg, "--server-stats-output")) {
+            _ = try nextArg(args, &i);
+            config.server_stats_output = args[i];
+        } else if (std.mem.eql(u8, arg, "--server-timeseries")) {
+            _ = try nextArg(args, &i);
+            config.server_timeseries_output = args[i];
+        } else if (std.mem.eql(u8, arg, "--pair-output")) {
+            _ = try nextArg(args, &i);
+            config.pair_output = args[i];
         } else if (std.mem.eql(u8, arg, "--timeseries")) {
             _ = try nextArg(args, &i);
             config.timeseries_output = args[i];

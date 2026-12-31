@@ -16,7 +16,7 @@
 | 接 CI/CD 门禁 | [10 CI/CD 集成](wiki/10-cicd-integration.md) · [21 WebUI API](wiki/21-webui-api.md) |
 | 调内核参数、体检环境 | [15 环境诊断与调优](wiki/15-doctor-tuning.md) |
 | 装 systemd 服务 | [11 systemd 部署](wiki/11-deployment.md) |
-| 接入被测服务 | [22 插件与被测服务接入](wiki/22-plugins-sut-guide.md) |
+| 接入被测服务 | [22 被测服务接入 Profile（文档）](wiki/22-plugins-sut-guide.md) |
 | 搞清楚度量口径 | [07 度量与测量](wiki/07-metrics-measurement.md) |
 | 导出 HTML/Prometheus/CSV/Grafana | [08 报表与监控](wiki/08-reports-monitoring.md) |
 | 了解安全护栏 | [09 安全](wiki/09-security.md) |
@@ -53,7 +53,7 @@
 | 19 | [引擎内部机制](wiki/19-engine-internals.md) | Worker 模型、各引擎状态机与热路径 |
 | 20 | [Agent 协议](wiki/20-agent-protocol.md) | RPC 端点、任务状态机、多任务槽、T0 屏障 |
 | 21 | [WebUI API](wiki/21-webui-api.md) | REST 端点、作业、WebSocket、鉴权、cURL 示例 |
-| 22 | [插件与被测服务接入](wiki/22-plugins-sut-guide.md) | nginx/Envoy/generic_http/zlstack 调优与接入 |
+| 22 | [被测服务接入 Profile（文档）](wiki/22-plugins-sut-guide.md) | nginx/Envoy/generic_http/zlstack 调优与接入说明 |
 | 23 | [代码约定](wiki/23-code-conventions.md) | 零分配、fail-closed、comptime、Zig 0.16、审查清单 |
 
 ## 相关文件

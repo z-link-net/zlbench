@@ -8,6 +8,7 @@ pub const config_mod = @import("../config/config.zig");
 pub const ZlbenchConfig = config_mod.ZlbenchConfig;
 pub const report_mod = @import("../report/report.zig");
 pub const time = @import("../stats/time.zig");
+pub const dist_timeseries = @import("../orchestrator/dist_timeseries.zig");
 
 pub const AdaptiveSample = struct {
     step_idx: usize,
@@ -39,7 +40,10 @@ pub const AdaptiveResult = struct {
     cliff_concurrency: usize,
     /// 是否因为 max_steps 上限而提前收敛（结果区间可能未覆盖真实拐点）
     step_limit_hit: bool = false,
-    samples: []const AdaptiveSample,
+    samples: []AdaptiveSample,
+    timeseries_written: bool = false,
+    timeseries_rows: usize = 0,
+    timeseries_nodes: usize = 0,
 };
 
 pub fn runAdaptive(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli_cfg: cli.Config) !AdaptiveResult {
@@ -71,6 +75,12 @@ pub fn runAdaptive(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli
 
     var samples_list: std.ArrayListUnmanaged(AdaptiveSample) = .empty;
     defer samples_list.deinit(allocator);
+    var dist_collector = dist_timeseries.Collector.init(allocator, base_cli_cfg.timeseries_histogram);
+    defer dist_collector.deinit();
+    dist_collector.normalize_t_s = true;
+    var dist_timeseries_written = false;
+    var dist_timeseries_rows: usize = 0;
+    var dist_timeseries_nodes: usize = 0;
 
     var curr_conns: usize = init_concurrency;
     var step_idx: usize = 0;
@@ -92,10 +102,13 @@ pub fn runAdaptive(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli
         step_cfg.connections = curr_conns;
         step_cfg.duration_s = step_duration_s;
 
-        const agg = if (base_cli_cfg.distributed)
-            try cluster.runDistributed(allocator, zl_cfg, step_cfg, true, false)
-        else
-            try runner.runEngine(allocator, step_cfg, true);
+        const agg = if (base_cli_cfg.distributed) blk: {
+            const dist_obs = if (base_cli_cfg.timeseries_output != null) blk2: {
+                dist_collector.setStage(step_idx + 1, null);
+                break :blk2 dist_collector.observer();
+            } else null;
+            break :blk try cluster.runDistributedObserved(allocator, zl_cfg, step_cfg, true, false, dist_obs);
+        } else try runner.runEngine(allocator, step_cfg, true);
 
         const p50_ms = if (agg.requests_completed > 0) @as(f64, @floatFromInt(agg.latency.percentile(50.0))) / 1_000_000.0 else 0.0;
         const p90_ms = if (agg.requests_completed > 0) @as(f64, @floatFromInt(agg.latency.percentile(90.0))) / 1_000_000.0 else 0.0;
@@ -189,7 +202,8 @@ pub fn runAdaptive(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli
         if (knee_idx != null) {
             // 已探测到拐点：进行一次退避验证
             if (p99_ms >= max_p99_ms or step_failed) {
-                const backoff_conns = @as(usize, @intFromFloat(@as(f64, @floatFromInt(curr_conns)) * backoff_ratio));
+                // 低并发起步（如 1 conns）回退不得落到 0 导致下一次探测直接 InsufficientConnections。
+                const backoff_conns = @max(@as(usize, 1), @as(usize, @intFromFloat(@as(f64, @floatFromInt(curr_conns)) * backoff_ratio)));
                 if (backoff_conns < curr_conns) {
                     curr_conns = backoff_conns;
                 } else {
@@ -241,6 +255,23 @@ pub fn runAdaptive(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli
 
     const safe_conns = @max(10, @as(usize, @intFromFloat(@as(f64, @floatFromInt(final_knee_conns)) * 0.70)));
 
+    if (base_cli_cfg.distributed) {
+        if (base_cli_cfg.timeseries_output) |path| {
+            if (dist_collector.writeToFile(path, base_cli_cfg.timeseries_histogram)) |res| {
+                dist_timeseries_written = true;
+                dist_timeseries_rows = res.rows;
+                dist_timeseries_nodes = res.nodes;
+                if (!base_cli_cfg.json_output) {
+                    std.debug.print("Timeseries: {s} ({d} rows, {d} nodes, {d} duplicate samples, {d} write errors)\n", .{
+                        path, res.rows, res.nodes, res.duplicate_samples, res.write_errors,
+                    });
+                }
+            } else |err| {
+                std.debug.print("warning: distributed timeseries write failed ({s}): {any}\n", .{ path, err });
+            }
+        }
+    }
+
     const result = AdaptiveResult{
         .target_url = base_cli_cfg.url.host,
         .proto = base_cli_cfg.url.scheme,
@@ -255,6 +286,9 @@ pub fn runAdaptive(allocator: std.mem.Allocator, zl_cfg: ZlbenchConfig, base_cli
         .cliff_concurrency = cliff_concurrency,
         .step_limit_hit = step_limit_hit,
         .samples = try samples_list.toOwnedSlice(allocator),
+        .timeseries_written = dist_timeseries_written,
+        .timeseries_rows = dist_timeseries_rows,
+        .timeseries_nodes = dist_timeseries_nodes,
     };
 
     if (!base_cli_cfg.json_output) {

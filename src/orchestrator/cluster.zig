@@ -525,8 +525,8 @@ test "cluster: normalizeHostKeyPolicy accepts ssh vocabulary and falls back" {
     try std.testing.expectEqualStrings("accept-new", normalizeHostKeyPolicy("accept-new"));
     try std.testing.expectEqualStrings("yes", normalizeHostKeyPolicy("yes"));
     try std.testing.expectEqualStrings("no", normalizeHostKeyPolicy("no"));
-    try std.testing.expectEqualStrings("no", normalizeHostKeyPolicy("trust-everyone"));
-    try std.testing.expectEqualStrings("no", normalizeHostKeyPolicy(""));
+    try std.testing.expectEqualStrings("accept-new", normalizeHostKeyPolicy("trust-everyone"));
+    try std.testing.expectEqualStrings("accept-new", normalizeHostKeyPolicy(""));
 }
 
 test "cluster: buildRemoteCommand keeps flag/value pairing and quotes hostile args" {

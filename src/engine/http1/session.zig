@@ -31,6 +31,7 @@ pub fn resetForNewRequest(self: *Http1Conn, epoll_fd: c_int, m: *metrics.WorkerM
     self.chunk_state = .size;
     self.interim_1xx = false;
     self.no_body = false;
+    self.stall_diag_logged = false;
     self.start_time_ns = time.nanoTimestamp();
 }
 
@@ -40,6 +41,13 @@ pub fn beginPendingRequest(self: *Http1Conn, m: *metrics.WorkerMetrics) bool {
     if (self.awaiting_rate) {
         self.awaiting_rate = false;
         m.awaiting_rate_count -= 1;
+        const now = time.nanoTimestamp();
+        if (self.await_start_ns != 0 and now > self.await_start_ns) {
+            const dur = now - self.await_start_ns;
+            self.await_last_ns = dur;
+            if (dur > self.await_max_ns) self.await_max_ns = dur;
+        }
+        self.await_start_ns = 0;
     }
     self.pending_request = true;
     self.pending_start_ns = time.nanoTimestamp();

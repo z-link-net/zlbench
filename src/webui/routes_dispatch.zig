@@ -6,6 +6,7 @@ const routes_jobs = @import("routes_jobs.zig");
 const static = routes.static;
 const http_util = @import("http_util.zig");
 const jobs = @import("jobs.zig");
+const jobs_baseline = @import("jobs_baseline.zig");
 const http_request = @import("../proto/http_request.zig");
 const swallowed = @import("../swallowed.zig");
 
@@ -21,6 +22,7 @@ const c = @cImport({
 });
 
 const authorized = http_util.authorized;
+const requiresAuthForGet = http_util.requiresAuthForGet;
 const contentTypeForPath = http_util.contentTypeForPath;
 const loadHtmlFromAssets = http_util.loadHtmlFromAssets;
 const loadStaticAsset = http_util.loadStaticAsset;
@@ -47,7 +49,7 @@ const requestJobStop = routes_jobs.requestJobStop;
 pub fn handleClientThread(allocator: std.mem.Allocator, fd: c_int) void {
     defer {
         _ = c.close(fd);
-        _ = http_util.g_concurrent_requests.fetchSub(1, .release);
+        _ = http_util.g_conn_gate.active.fetchSub(1, .release);
     }
     handleClient(allocator, fd) catch |err| {
         std.debug.print("WebUI API error: {any}\n", .{err});
@@ -61,6 +63,9 @@ pub fn handleClient(allocator: std.mem.Allocator, fd: c_int) !void {
     const req = http_request.readRequest(fd, &req_buf) catch |err| {
         if (err == error.TooLarge) {
             const msg = "HTTP/1.1 413 Content Too Large\r\nConnection: close\r\n\r\n";
+            _ = c.send(fd, msg.ptr, msg.len, 0);
+        } else if (err == error.InvalidContentLength) {
+            const msg = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
             _ = c.send(fd, msg.ptr, msg.len, 0);
         }
         return;
@@ -96,7 +101,20 @@ pub fn handleClient(allocator: std.mem.Allocator, fd: c_int) !void {
                 try sendNotFound(fd);
             }
             return;
-        } else if (std.mem.startsWith(u8, raw_path, "/api/status")) {
+        }
+        if (requiresAuthForGet(raw_path) and !http_util.requestHostAllowed(req)) {
+            try sendJsonResponse(fd, 403, "{\"status\":\"error\",\"message\":\"forbidden host\"}");
+            return;
+        }
+        if (requiresAuthForGet(raw_path) and !authorized(req)) {
+            if (std.mem.startsWith(u8, raw_path, "/api/status")) {
+                try sendJsonResponse(fd, 200, "{\"running\":false,\"stopping\":false,\"auth_required\":true,\"job_id\":\"\",\"latest_job_id\":\"\",\"live_endpoints\":[]}");
+            } else {
+                try sendJsonResponse(fd, 401, "{\"status\":\"error\",\"message\":\"unauthorized\"}");
+            }
+            return;
+        }
+        if (std.mem.startsWith(u8, raw_path, "/api/status")) {
             try sendStatusJson(allocator, fd);
             return;
         } else if (std.mem.eql(u8, raw_path, "/api/scenarios")) {
@@ -106,6 +124,11 @@ pub fn handleClient(allocator: std.mem.Allocator, fd: c_int) !void {
             try sendClusterNodesJson(allocator, fd);
             return;
         } else if (std.mem.eql(u8, raw_path, "/api/v1/jobs/import") or std.mem.eql(u8, raw_path, "/api/jobs/import")) {
+            // 导入会写入任务历史与持久化存储，必须与 POST 写端点一致做鉴权
+            if (!authorized(req)) {
+                try sendJsonResponse(fd, 401, "{\"status\":\"error\",\"message\":\"unauthorized\"}");
+                return;
+            }
             try handleJobImport(allocator, fd, req);
             return;
         } else if (std.mem.eql(u8, raw_path, "/api/v1/jobs") or std.mem.eql(u8, raw_path, "/api/jobs")) {
@@ -130,6 +153,14 @@ pub fn handleClient(allocator: std.mem.Allocator, fd: c_int) !void {
             return;
         }
     } else if (std.mem.eql(u8, method, "POST")) {
+        if (!http_util.requestHostAllowed(req) or !http_util.sameOriginAllowed(req)) {
+            try sendJsonResponse(fd, 403, "{\"status\":\"error\",\"message\":\"forbidden origin\"}");
+            return;
+        }
+        if (http_util.requiresJsonContentType(raw_path) and !http_util.jsonContentTypeAllowed(req)) {
+            try sendJsonResponse(fd, 415, "{\"status\":\"error\",\"message\":\"unsupported media type\"}");
+            return;
+        }
         // 所有写操作端点统一鉴权
         if (!authorized(req)) {
             try sendJsonResponse(fd, 401, "{\"status\":\"error\",\"message\":\"unauthorized\"}");
@@ -149,7 +180,7 @@ pub fn handleClient(allocator: std.mem.Allocator, fd: c_int) !void {
             if (raw_path.len <= "/api/v1/jobs/".len + suffix) return sendNotFound(fd);
             const id = raw_path["/api/v1/jobs/".len .. raw_path.len - suffix];
             if (id.len == 0 or std.mem.indexOfScalar(u8, id, '/') != null) return sendNotFound(fd);
-            jobs.changeBaseline(allocator, id, if (pin) .pin else .unpin) catch |err| switch (err) {
+            jobs_baseline.changeBaseline(allocator, id, if (pin) .pin else .unpin) catch |err| switch (err) {
                 error.JobNotFound => return sendNotFound(fd),
                 error.InvalidBaseline => return sendJsonResponse(fd, 409, "{\"message\":\"Only completed, valid jobs with saved evidence can be pinned\"}"),
                 error.BaselineLimit => return sendJsonResponse(fd, 409, "{\"message\":\"The baseline archive is full\"}"),
