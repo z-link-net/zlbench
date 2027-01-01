@@ -8,7 +8,7 @@ WebSocket、gRPC；可以单机跑，也可以由一台控制机通过 agent 在
 带 SLA 判定的接口用 HTTP 状态码返回结果，便于接进 CI。
 
 运行时不需要 Python 或 shell 脚本。仓库里的 `scripts/` 是测试用门禁脚本，`ci/` 是给外部
-项目用的流水线模板，两者都不参与运行时。完整文档见 [docs/wiki/Home.md](docs/wiki/Home.md)。
+项目用的流水线模板，两者都不参与运行时。完整文档见 [docs/wiki/Home.md](docs/wiki/Home.md)；架构图见 [docs/archify/zlbench-architecture.html](docs/archify/zlbench-architecture.html)。
 
 ---
 

@@ -1,5 +1,7 @@
 # zlbench 文档索引
 
+> 架构图：[archify/zlbench-architecture.html](archify/zlbench-architecture.html)
+
 `docs/wiki/` 下全部页面的索引。Wiki 首页见 [Home](wiki/Home.md)。
 
 ## 按任务查
