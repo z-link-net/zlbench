@@ -7,7 +7,7 @@
 
 ```bash
 ./zig-out/bin/zlbench ui --port 8091                                  # 默认只监听 127.0.0.1
-ZLBENCH_API_TOKEN=<token> ./zig-out/bin/zlbench ui --port 8091 --host 0.0.0.0   # 跨机（建议带令牌）
+ZLBENCH_API_TOKEN=<token> ./zig-out/bin/zlbench ui --port 8091 --host 0.0.0.0   # 跨机（必须带令牌，否则拒绝启动）
 ```
 
 - 页面可在线下发与终止压测、查看实时指标和日志，波形用 Canvas 绘制。
@@ -37,9 +37,10 @@ ZLBENCH_API_TOKEN=<token> ./zig-out/bin/zlbench ui --port 8091 --host 0.0.0.0   
 | `/api/cluster/preflight` | POST | 分布式端点预检（失败返回 409 与逐端点原因） |
 | `/api/stop` | POST | 请求停止当前任务 |
 
-- 鉴权：所有 POST 写操作端点走 `authorized()` 校验（`ZLBENCH_API_TOKEN` +
-  `Bearer` / `X-API-Token`，常量时间比较），未通过返回 401。未设令牌时 `authorized()`
-  直接放行，非回环绑定只在启动时告警。见 [安全姿态](09-security.md)。
+- 鉴权：所有 POST 写操作端点与敏感 GET（`/api/*`、`/metrics`、`/ws/realtime`、`/api/jobs/import`）
+  走 `authorized()` 校验（`ZLBENCH_API_TOKEN` + `Bearer` / `X-API-Token`，常量时间比较），未通过返回 401。
+  未设令牌时非回环绑定 fail-closed 拒绝启动（退出码 2，仅 `ZLBENCH_INSECURE_UNAUTH_BIND=1` 旁路）。
+  另校验 Host（403）、POST 同源（403）与 JSON Content-Type（415）。见 [安全姿态](09-security.md)。
 - `/api/v1/benchmark` 在压测时长内保持连接，实现上用 `Thread.spawn` 放到工作线程，
   不占用 accept 线程，否则其余请求会被一起挂住。
 

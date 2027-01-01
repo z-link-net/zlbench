@@ -102,7 +102,7 @@ CI 用退出码 2 阻断流水线；REST API 用 HTTP 412 表达同一语义。�
 
 | 症状 | 根因 | 修复 |
 |:---|:---|:---|
-| `ui`/`agent` 启动打印 `[WARN] ... ZLBENCH_API_TOKEN 未设置` | 绑定非回环却无令牌，写操作未鉴权 | `export ZLBENCH_API_TOKEN=<token>` 后重启，或改回 `127.0.0.1` |
+| `ui`/`agent` 启动失败：`[FATAL] ... ZLBENCH_API_TOKEN 未设置`（退出码 2） | 绑定非回环却无令牌，fail-closed 拒绝启动 | `export ZLBENCH_API_TOKEN=<token>` 后重启，或改回 `127.0.0.1`；仅在可信内网时显式 `ZLBENCH_INSECURE_UNAUTH_BIND=1` |
 | POST `/api/*` 返回 401 | 未带令牌或令牌不符 | 加 `Authorization: Bearer <token>` 或 `X-API-Token` |
 | 派发返回 `target rejected: host not in ZLBENCH_TARGET_ALLOWLIST` | 白名单未含该目标 | 配 `ZLBENCH_TARGET_ALLOWLIST`（支持 `10.*`、`*` 等） |
 | `target rejected: cloud metadata / link-local endpoint blocked` | 目标是 `169.254.*`/`fe80::/10`/`metadata` | 始终拒绝，改目标 |

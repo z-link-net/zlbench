@@ -52,6 +52,32 @@ HTML 报表同时绘制吞吐与区间 P99。
 
 - 进程侧：RSS、fd 数、CPU tick。
 - 内核侧：`softnet` drop、TCP `RetransSegs`。后者是累计计数器，只有首末差值有意义。
+- 该模块由旧名 `procsample.zig` 重命名（2026-12-20，commit `6e03614`），基线管理拆分到 `webui/jobs_baseline.zig`。
+
+## 5.1 服务端采样（`stats/server_sample*.zig`）
+
+2026-12-27 起（commit `71c3fc9`）新增服务端（`zlstackd`）指标采集：
+
+- `--server-mgmt-socket <path>`：经管理面 UDS 调 `show app-runtime-json` 获取每 App 的
+  runtime 数据（静态解析 + 周期轮询），默认 127.0.0.1 下也可显式开启；
+- `--server-stats-output <file>`：运行结束写最终服务端 app-runtime 采样 JSON；
+- `--server-timeseries <file>`：周期性写服务端 app-runtime 采样 JSONL（`server_sample_recorder.zig`）；
+- 采样解析失败不再静默忽略，而是标记失败状态（`a6de601` 修复）。
+
+## 5.2 客户端/服务端时序配对（`report/server_pairing.zig`）
+
+`zlbench report --timeseries <client.jsonl> --server-timeseries <server.jsonl> --pair-output <pairs.jsonl>`
+（或运行场景时同时指定三者；commit `a6de601`）按 REALTIME
+墙钟把客户端逐秒窗口（带 `window_start_ns`/`window_end_ns`）与服务端周期累计快照对齐，
+对累计计数器线性插值得到窗口增量；窗口覆盖不足或计数回退时显式标记/丢弃（不伪造配对）。
+分布式模式由 `orchestrator/dist_timeseries.zig` 汇总各节点时序并附节点标识。
+
+## 5.3 产物索引（`report/artifact_index.zig`）
+
+`--artifact-index <manifest.json>`（commit `71c3fc9`）输出 JSON manifest：
+运行元数据（`run_id`/timestamp/version/git_sha/sut_sha/nodes/target_url/proto/duration/concurrency/workers）、
+结果摘要（`valid`/`validity_reason`/指标）与关联产物路径（HTML/Prom/Markdown/CSV/JUnit/
+client timeseries/server_stats/server_pairs 等，最多 8 项）。导入 JSON 报告时保留源有效性判定（`ea2fec1`）。
 
 ## 6. 客户端饱和检测（`stats/saturation.zig`）
 

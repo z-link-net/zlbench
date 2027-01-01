@@ -111,7 +111,12 @@ H3 报告保留 `client_retrans_segs` 作为宿主 TCP 诊断，H3 饱和判定�
 |:---|:---|
 | `--json` | 机器可读 JSON 指标报告 |
 | `--latency` | 打印详细分位延迟表 |
-| `--timeseries <path>` | 区间时序导出（`.csv` / `.jsonl`：qps,p50,p99,rss,fds,cpu） |
+| `--timeseries <path>` | 客户端区间时序导出（`.csv` / `.jsonl`：qps,requests/errors/success、p50,p99,rss,fds,cpu 等）；`report` 子命令中作为 `--pair-output` 的客户端 JSONL 输入 |
+| `--server-mgmt-socket <path>` | 采样 zlstack 管理面 UDS（`show app-runtime-json`），需服务端在跑 |
+| `--server-stats-output <file>` | 写入最终服务端 app-runtime 采样 JSON |
+| `--server-timeseries <file>` | 周期性写入服务端 app-runtime JSONL |
+| `--pair-output <file>` | 将客户端 `--timeseries` JSONL 窗口与服务端 `--server-timeseries` 采样按时间配对输出（`report` 子命令要求同时提供两者） |
+| `--artifact-index <file>` | 写入 JSON manifest（运行元数据、结果摘要、关联产物路径） |
 | `--timeseries-spool <path> <bytes>` | 时序边写边落盘的上限字节数，同时打开直方图列 |
 | `--timeseries-histogram` | 时序里额外输出区间直方图列 |
 | `--live-stderr` | 压测中把实时进度打到 stderr |
@@ -175,7 +180,8 @@ https://192.168.2.148:8443/api/test
 
 | 变量 | 用途 |
 |:---|:---|
-| `ZLBENCH_API_TOKEN` | ui/agent 控制面鉴权令牌；不设置则写操作不鉴权，非回环绑定只告警 |
+| `ZLBENCH_API_TOKEN` | ui/agent 控制面鉴权令牌；未设置时非回环绑定 fail-closed 拒绝启动（退出码 2） |
+| `ZLBENCH_INSECURE_UNAUTH_BIND` | 设为 `1` 时显式旁路未鉴权非回环绑定的启动拒绝（仅限可信内网，告警） |
 | `ZLBENCH_TARGET_ALLOWLIST` | 派发目标白名单（逗号分隔，支持 `host`、`host:port`、`10.*`、`*`） |
 | `ZLBENCH_AGENT_MAX_TASKS` | agent 并发任务数（等价 `--max-tasks`） |
 | `ZLBENCH_AGENT_HOST` | agent 绑定地址（systemd env 场景） |

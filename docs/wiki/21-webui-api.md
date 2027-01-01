@@ -10,7 +10,7 @@
 ZLBENCH_API_TOKEN=<token> ./zig-out/bin/zlbench ui --port 8091 --host 0.0.0.0  # 跨机（需令牌）
 ```
 
-- 默认只监听 `127.0.0.1`；非回环绑定且无令牌时启动只打印 `[WARN]`，写操作不做鉴权。
+- 默认只监听 `127.0.0.1`；非回环绑定且无令牌时 **拒绝启动（退出码 2）**，显式 `ZLBENCH_INSECURE_UNAUTH_BIND=1` 才告警放行（见 [安全姿态](09-security.md) §1）。
 - 静态资源优先从文件系统读取，失败回退嵌入版本。
 
 ## 2. 鉴权
@@ -20,9 +20,8 @@ ZLBENCH_API_TOKEN=<token> ./zig-out/bin/zlbench ui --port 8091 --host 0.0.0.0  #
 | Bearer Token | `Authorization: Bearer <token>` |
 | API Token | `X-API-Token: <token>` |
 
-- 令牌由 `ZLBENCH_API_TOKEN` 配置；未配置时 `authorized()` 直接放行，不作鉴权。
-- 所有 POST 写操作端点走 `authorized()` 校验，未通过返回 401。比较为常量时间
-  （`security/guard.zig::tokenEquals`），长度不同也走完整比对。
+- 令牌由 `ZLBENCH_API_TOKEN` 配置；未配置时 `authorized()` 放行，但非回环启动已被 fail-closed 拦截（§1 旁路除外）。
+- 所有 POST 写操作端点、敏感 GET（`/api/*`、`/metrics`、`/ws/realtime`）与 `GET /api/jobs/import` 走 `authorized()` 校验，未通过返回 401；POST 另校验 Host/同源（403）与 JSON Content-Type（415）。比较为常量时间（`security/guard.zig::tokenEquals`），长度不同也走完整比对。
 
 ## 3. 端点一览
 

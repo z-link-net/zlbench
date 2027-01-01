@@ -38,9 +38,9 @@
 | 04 | [协议引擎](wiki/04-protocols.md) | conn_fsm、H1/H2/H3/WS/gRPC、HPACK/QPACK/Protobuf、双栈 |
 | 05 | [场景编排](wiki/05-scenarios.md) | runner 执行抽象与八个场景 |
 | 06 | [分布式与集群](wiki/06-distributed-cluster.md) | SSH 与 Agent 模式、拓扑配置、cluster 子命令、聚合口径 |
-| 07 | [度量与测量](wiki/07-metrics-measurement.md) | 直方图、区间分位、/proc 采样、饱和检测、置信区间、run_id |
+| 07 | [度量与测量](wiki/07-metrics-measurement.md) | 直方图、区间分位、/proc 采样、服务端采样、客户端/服务端时序配对、产物索引、饱和检测、置信区间、run_id |
 | 08 | [报表与监控](wiki/08-reports-monitoring.md) | HTML/Markdown/Prometheus/CSV/JUnit/Grafana/时序/终端/JSON |
-| 09 | [安全](wiki/09-security.md) | 回环绑定、令牌、SSRF 白名单、注入防护、413、XSS、TLS |
+| 09 | [安全](wiki/09-security.md) | 回环绑定、无令牌 fail-closed、Host/同源/Content-Type 访问控制、导入鉴权、SSRF 白名单、注入防护、413、XSS、SSH accept-new |
 | 10 | [CI/CD 集成](wiki/10-cicd-integration.md) | 端点、作业模型、cURL 脚本、Actions/GitLab 模板、阻塞与异步 |
 | 11 | [systemd 部署](wiki/11-deployment.md) | 单元安装、env 0600、状态持久、硬化、停机语义 |
 | 12 | [已知限制与实验特性](wiki/12-known-limitations.md) | H3、事务链、TLS 默认关闭、聚合近似、Agent 上限 |
