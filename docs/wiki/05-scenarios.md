@@ -47,6 +47,7 @@
 - `duration_s` 总时长、`interval_s` 采样周期、`concurrency` 并发、`cooldown_s` 阶段冷却。
 - `max_rss_growth_pct`：RSS 增长门禁阈值（0 表示只报告不门禁）。
 - 采样由 `stats/proc_sample.zig` 读 `/proc` 的 RSS/fd/CPU tick。
+- 服务端采样（2026-12-27 起）：`--server-mgmt-socket` / `--server-timeseries` 可周期采集 zlstack 管理面 `show app-runtime-json`；`--pair-output` 将客户端窗口与服务端累计快照配对，`--artifact-index` 写产物 manifest（见 [07 度量](07-metrics-measurement.md) §5.1-5.3）。
 
 ## 4. `baseline` —— 基线捕获与回归对比
 

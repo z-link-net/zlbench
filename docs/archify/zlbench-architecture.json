@@ -1,0 +1,292 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "zlbench 架构",
+    "locale": "zh-CN",
+    "output": "docs/archify/zlbench-architecture.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/z-link-net/zlbench",
+      "provider": "github",
+      "revision": "05c186d7c9db4823c33647ab966444e514484410"
+    },
+    "views": [
+      {
+        "id": "run",
+        "label": "单次 run",
+        "focus": [
+          "user",
+          "cli",
+          "scenarios",
+          "engine",
+          "proto",
+          "stats",
+          "report"
+        ],
+        "note": "单机压测执行与报表。"
+      },
+      {
+        "id": "cluster",
+        "label": "分布式",
+        "focus": [
+          "orchestrator",
+          "engine",
+          "webui",
+          "sut"
+        ],
+        "note": "集群编排、WebUI 与 SUT。"
+      }
+    ]
+  },
+  "layout": {
+    "mode": "auto"
+  },
+  "components": [
+    {
+      "id": "user",
+      "type": "external",
+      "label": "压测用户 / CI",
+      "sublabel": "CLI / WebUI"
+    },
+    {
+      "id": "cli",
+      "type": "frontend",
+      "label": "入口与控制面",
+      "sublabel": "main · cli · signals",
+      "emphasis": true,
+      "sources": [
+        {
+          "path": "docs/wiki/01-architecture.md",
+          "line": 3
+        },
+        {
+          "path": "src/main.zig",
+          "line": 2
+        }
+      ]
+    },
+    {
+      "id": "scenarios",
+      "type": "backend",
+      "label": "场景编排",
+      "sublabel": "ladder · soak · baseline · adaptive",
+      "sources": [
+        {
+          "path": "docs/wiki/01-architecture.md",
+          "line": 3
+        }
+      ]
+    },
+    {
+      "id": "engine",
+      "type": "backend",
+      "label": "协议引擎",
+      "sublabel": "H1/H2/H3 · WS/gRPC · worker",
+      "sources": [
+        {
+          "path": "docs/wiki/01-architecture.md",
+          "line": 44
+        }
+      ]
+    },
+    {
+      "id": "proto",
+      "type": "backend",
+      "label": "协议编解码",
+      "sublabel": "HPACK · QPACK · protobuf",
+      "sources": [
+        {
+          "path": "docs/wiki/01-architecture.md",
+          "line": 20
+        }
+      ]
+    },
+    {
+      "id": "stats",
+      "type": "backend",
+      "label": "度量统计",
+      "sublabel": "histogram · aggregate · proc_sample",
+      "sources": [
+        {
+          "path": "docs/wiki/01-architecture.md",
+          "line": 20
+        }
+      ]
+    },
+    {
+      "id": "orchestrator",
+      "type": "backend",
+      "label": "分布式编排",
+      "sublabel": "cluster · agent · remote_exec",
+      "sources": [
+        {
+          "path": "docs/wiki/01-architecture.md",
+          "line": 20
+        }
+      ]
+    },
+    {
+      "id": "report",
+      "type": "backend",
+      "label": "报表输出",
+      "sublabel": "HTML · Markdown · Prometheus · CSV",
+      "sources": [
+        {
+          "path": "docs/wiki/01-architecture.md",
+          "line": 20
+        }
+      ]
+    },
+    {
+      "id": "webui",
+      "type": "security",
+      "label": "Web 控制台",
+      "sublabel": "routes · jobs · guard",
+      "sources": [
+        {
+          "path": "docs/wiki/01-architecture.md",
+          "line": 70
+        }
+      ]
+    },
+    {
+      "id": "sut",
+      "type": "external",
+      "label": "被测服务 SUT",
+      "sublabel": "zlwebserver / zlstack"
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "zlbench",
+      "wraps": [
+        "cli",
+        "scenarios",
+        "engine",
+        "proto",
+        "stats",
+        "orchestrator",
+        "report",
+        "webui"
+      ]
+    },
+    {
+      "kind": "region",
+      "label": "外部",
+      "wraps": [
+        "user",
+        "sut"
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "id": "user-cli",
+      "from": "user",
+      "to": "cli",
+      "label": "子命令 / 参数",
+      "variant": "emphasis"
+    },
+    {
+      "id": "cli-scenarios",
+      "from": "cli",
+      "to": "scenarios",
+      "label": "run / ladder / soak",
+      "variant": "default"
+    },
+    {
+      "id": "scenarios-engine",
+      "from": "scenarios",
+      "to": "engine",
+      "label": "发压任务",
+      "variant": "emphasis"
+    },
+    {
+      "id": "engine-proto",
+      "from": "engine",
+      "to": "proto",
+      "label": "帧编解码",
+      "variant": "default"
+    },
+    {
+      "id": "engine-stats",
+      "from": "engine",
+      "to": "stats",
+      "label": "指标上报",
+      "variant": "default"
+    },
+    {
+      "id": "scenarios-stats",
+      "from": "scenarios",
+      "to": "stats",
+      "label": "聚合",
+      "variant": "default"
+    },
+    {
+      "id": "orchestrator-engine",
+      "from": "orchestrator",
+      "to": "engine",
+      "label": "远程 worker",
+      "variant": "default"
+    },
+    {
+      "id": "stats-report",
+      "from": "stats",
+      "to": "report",
+      "label": "时序 / 汇总",
+      "variant": "default"
+    },
+    {
+      "id": "report-user",
+      "from": "report",
+      "to": "user",
+      "label": "报告文件",
+      "variant": "default"
+    },
+    {
+      "id": "webui-scenarios",
+      "from": "webui",
+      "to": "scenarios",
+      "label": "job 触发",
+      "variant": "default"
+    },
+    {
+      "id": "engine-sut",
+      "from": "engine",
+      "to": "sut",
+      "label": "H1/H2/H3 流量",
+      "variant": "emphasis"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "单二进制分层",
+      "items": [
+        "入口与控制面 / 场景编排 / 协议引擎 / 协议编解码 / 度量统计",
+        "分布式编排 / 报表输出 / 配置与诊断 / 安全与 WebUI",
+        "依赖方向自下而上，禁止反向依赖"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "多协议引擎",
+      "items": [
+        "H1/H2/H3 共享 conn_fsm 与 worker",
+        "每个协议独立引擎与状态机",
+        "comptime 特化避免运行时虚表"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "分布式与报告",
+      "items": [
+        "orchestrator 负责节点发现、SSH 部署、分布式发流与 T0 屏障",
+        "agent 常驻 daemon RPC 控制面",
+        "report 输出 HTML/Markdown/Prometheus/CSV/timeseries"
+      ]
+    }
+  ]
+}

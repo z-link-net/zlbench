@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "f7bb9662-1377-4152-8517-8993a4f94684",
+  "status": "current",
+  "command": "deliver",
+  "type": "architecture",
+  "input": "/root/work1/z-link-net/zlbench/docs/archify/zlbench-architecture.json",
+  "output": "/root/work1/z-link-net/zlbench/docs/archify/zlbench-architecture.html",
+  "specification": {
+    "sha256": "1f32113cb39090053e1dc11224ee8914b19e16db775099af360989251a3ecc6a",
+    "bytes": 6342
+  },
+  "artifact": {
+    "sha256": "04b406cd50f9e54fb1079612dd6a2285137814e1d0709cd4032d4813b20988c5",
+    "bytes": 1230818
+  }
+}

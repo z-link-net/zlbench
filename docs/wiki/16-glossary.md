@@ -49,7 +49,7 @@ HTTP/2 头部压缩编解码（RFC 7541），`proto/hpack.zig` 做零堆分配�
 安全容量取拐点的约 70%。见 [场景编排](05-scenarios.md) §5。
 
 **Loopback Bind（回环绑定）**
-`ui`/`agent` 默认只监听 `127.0.0.1`；绑非回环且无令牌时只告警，写操作不鉴权。
+`ui`/`agent` 默认只监听 `127.0.0.1`；绑非回环且无令牌时 fail-closed 拒绝启动（退出码 2），仅 `ZLBENCH_INSECURE_UNAUTH_BIND=1` 可显式旁路。
 见 [安全](09-security.md) §1。
 
 ## P–Q

@@ -1,15 +1,14 @@
 # zlbench
 
-> 状态：CURRENT（2026-12-11 源码核查）。`src/` 103 个 `.zig`、32,130 行；顶层测试 250 项命名
->
-> - 2 项匿名（静态声明数）；Wiki 24 页。
+> 状态：CURRENT（2026-12-31 源码核查）。`src/` 110 个 `.zig`、35,128 行；顶层测试 272 项命名 + 2 项匿名
+>（静态声明数）；Wiki 24 页。
 
 用 Zig 0.16 写的压测客户端。单个二进制，支持 HTTP/1.1、HTTP/2、HTTP/3（实验性）、
 WebSocket、gRPC；可以单机跑，也可以由一台控制机通过 agent 在多台发压机上同时起压。
 带 SLA 判定的接口用 HTTP 状态码返回结果，便于接进 CI。
 
 运行时不需要 Python 或 shell 脚本。仓库里的 `scripts/` 是测试用门禁脚本，`ci/` 是给外部
-项目用的流水线模板，两者都不参与运行时。完整文档见 [docs/wiki/Home.md](docs/wiki/Home.md)。
+项目用的流水线模板，两者都不参与运行时。完整文档见 [docs/wiki/Home.md](docs/wiki/Home.md)；架构图见 [docs/archify/zlbench-architecture.html](docs/archify/zlbench-architecture.html)。
 
 ---
 
@@ -160,7 +159,7 @@ zlbench/
 | 分布式  | 两种模式：agent 常驻进程 RPC 调度；或 SSH 拉进程。T0 屏障用墙钟给各发压端下发同一个发射时刻 | 聚合 QPS/分位为各节点窗口值的加权合并，是近似值，非全局重算（`cluster.zig` 注释已标注）                        |
 | 自适应  | `adaptive` 用 AIMD 加压，拐点后按 70% 并发给安全容量                                        | 单项并发上限由 `--max-conns` 控制                                                                              |
 | 报表    | HTML、Markdown、Prometheus、CSV、JUnit、Grafana JSON、时序 CSV/JSONL、终端                  | HTML 无外部 CDN 依赖；分布式下时序导出与饱和检测自动跳过并告警                                                 |
-| WebUI   | 单二进制内置 HTTP 服务，可提交、终止、看实时指标与日志                                      | 默认只监听 `127.0.0.1`；跨机建议设 `ZLBENCH_API_TOKEN` 并显式 `--host`，未设令牌只告警且写操作不鉴权           |
+| WebUI   | 单二进制内置 HTTP 服务，可提交、终止、看实时指标与日志                                      | 默认只监听 `127.0.0.1`；非回环绑定必须设 `ZLBENCH_API_TOKEN`，否则拒绝启动（退出码 2）                  |
 | CI 门禁 | 同步接口 `POST /api/v1/benchmark` 与异步作业 `/api/v1/jobs`；SLA 通过返回 200，违规返回 412 | 412 即 fail-closed，调用方据状态码中断流水线                                                                   |
 
 WebUI 的同步和异步入口接受相同的任务参数。支持吞吐压测 `scenario: "blast"` 和持续压测 `scenario: "soak"`。持续压测入口可从 `GET /api/scenarios` 载入 TOML 中的时长、并发和 SLA。长稳报告按 `[soak]` 的 `interval_s` 汇集各发压端的连续采样，显示区间 QPS、请求错误率、RSS、FD 数和首次超限。分布式长稳只用所有选定端点的对齐区间判定集群 `min_qps`。可在 `[soak]` 中配置 `endpoint_min_qps` 单独检查各端点，默认 0 表示关闭。错误率和 `max_rss_growth_pct` 继续逐端点检查。历史页和 `GET /api/v1/jobs/<id>/soak` 保留最近 128 个明细点，并为每个端点保留最多 32 个覆盖全程采样的趋势桶，记录最低区间 QPS 和资源峰值。
@@ -246,7 +245,7 @@ sudo bash scripts/install_zlbench_units.sh --component agent --no-start
   单元里 `Environment=` 给默认值、`EnvironmentFile=` 覆盖，`ExecStart` 不带密钥
   （命令行会被 `ps` / `systemctl show` 读到）。
 - 单元默认 `127.0.0.1`。跨机互联要显式改 `ZLBENCH_AGENT_HOST` 并配 `ZLBENCH_API_TOKEN`；
-  未设令牌时进程仍启动，只打印 `[WARN]`，控制面处于未鉴权状态（仅限可信内网）。这条策略只在代码里实现，单元不复制。
+  非回环且未设令牌时进程 **fail-closed 拒绝启动（退出码 2）**（仅 `ZLBENCH_INSECURE_UNAUTH_BIND=1` 可显式旁路，仍告警）。这条策略在代码里实现，单元不复制。
 - `StateDirectory` + `WorkingDirectory=/var/lib/zlbench-{ui,agent}`，报表与任务历史
   （`ZLBENCH_JOB_STORE`）落在状态目录，重启不丢。单元带 `ProtectSystem=full`/`PrivateTmp`/
   `NoNewPrivileges`，在此环境下 agent 仍能派生 engine 子进程出指标。
@@ -282,17 +281,24 @@ SSH 发压端在 `zlbench version --json` 声明 `ssh_live_telemetry: 1` 时上�
   HTTP/3 同样支持 `--verify-tls`；实验性 ML-DSA-65 证书（自签、叶+CA 或中间 CA 链）需额外传
   `--ca-file <pem>` 与 `--allow-mldsa`，服务端下发 OCSP staple 时一并校验；`--crl-file <pem>`
   启用 CRL 吊销检查。
-- **控制面默认回环**：`zlbench ui` 与 `zlbench agent` 默认只监听 `127.0.0.1`。
-  显式 `--host` 绑定非回环地址却未设置 `ZLBENCH_API_TOKEN` 时只打印 `[WARN]` 并继续启动，
-  此时写操作不做鉴权。`--host` 同时作用于 ui 与 agent。
+- **控制面默认回环 / 无令牌拒启**：`zlbench ui` 与 `zlbench agent` 默认只监听 `127.0.0.1`。
+  显式 `--host` 绑定非回环地址却未设置 `ZLBENCH_API_TOKEN` 时 **fail-closed 拒绝启动（退出码 2）**；
+  显式旁路仅 `ZLBENCH_INSECURE_UNAUTH_BIND=1`（仍会打印 WARN）。`--host` 同时作用于 ui 与 agent。
+- **请求面访问控制**：WebUI 校验 Host 白名单（`requestHostAllowed`）、POST 校验同源（`sameOriginAllowed`）
+  与 JSON Content-Type（`requiresJsonContentType`/`jsonContentTypeAllowed`，不匹配 415）；
+  GET `/api/*`、`/metrics`、`/ws/realtime` 在配置令牌后也要求鉴权；`GET /api/jobs/import`
+  与 POST 写端点一致要求令牌。
+- **SSH 主机密钥策略**：`host_key_policy` 默认 `accept-new`（`StrictHostKeyChecking=accept-new`），
+  不再默认 `no`。
+- **服务端采样与产物**：`--server-mgmt-socket`、`--server-stats-output`、`--server-timeseries`、
+  `--pair-output`、`--artifact-index` 支持采集 zlstack 服务端 app-runtime 指标、客户端/服务端
+  时序配对与产物 manifest；见 `docs/wiki/07-metrics-measurement.md`。
 - **Agent 并发任务数可配**：`zlbench agent --max-tasks <N>`（或 `ZLBENCH_AGENT_MAX_TASKS`，
   默认 1，上限 16）允许单个 agent 同时承载 N 个任务，每个任务占独立任务槽。
   额度用满时 `task/dispatch` 返回 429（带 `busy_tasks`/`max_tasks`，不排队）。
   派发响应带 `task_id`，`task/status?task=<id>` 与 `task/stop?task=<id>` 可精确寻址；
   不带 id 的 status 读「最近一次分配的槽」，`max_tasks=1` 时与单槽实现等价。
-- **REST API 鉴权**：设置 `ZLBENCH_API_TOKEN` 后，所有写操作端点要求
-  `Authorization: Bearer <token>`（或 `X-API-Token`），比较为常量时间
-  （`security/guard.zig::tokenEquals`）。未配置令牌时仅回环可达。
+- **REST API 鉴权**：设置 `ZLBENCH_API_TOKEN` 后，所有 POST 写端点与敏感 GET（`/api/*`、`/metrics`、`/ws/realtime`、`/api/jobs/import`）要求 `Authorization: Bearer <token>`（或 `X-API-Token`），比较为常量时间（`security/guard.zig::tokenEquals`）；未配置令牌时仅回环可达（或显式 `ZLBENCH_INSECURE_UNAUTH_BIND=1` 旁路）。
 - **目标白名单**：`ZLBENCH_TARGET_ALLOWLIST`（逗号分隔，支持 `host`、`host:port`、`10.*`
   前缀通配、`*`）收敛可派发目标；无论白名单如何配置，云元数据与链路本地地址
   （`169.254.0.0/16`、`fe80::/10`、`metadata.google.internal` 等）始终拒绝。UI 与 Agent
